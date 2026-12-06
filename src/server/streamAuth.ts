@@ -1,0 +1,330 @@
+import type { AccountStore } from './accountStore.ts';
+import { getSupabaseServiceClient, type RequestAuthContext } from './supabaseAdmin.ts';
+import { getServerSupabaseConfig } from './supabaseVerifier.ts';
+
+export type StreamFriendshipVerifierOverride = (
+  userIdA: string,
+  userIdB: string,
+) => Promise<boolean> | boolean;
+
+export type StreamFriendListVerifierOverride = (
+  userId: string,
+) => Promise<string[]> | string[];
+
+let friendshipVerifierOverride: StreamFriendshipVerifierOverride | null = null;
+let friendListVerifierOverride: StreamFriendListVerifierOverride | null = null;
+
+/**
+ * Test-only hook matching setSupabaseVerifierOverride / setOwnerVerifierOverride.
+ * Never used in production paths unless explicitly set by automated tests.
+ */
+export function setStreamFriendshipVerifierOverride(
+  pairFn: StreamFriendshipVerifierOverride | null,
+  listFn?: StreamFriendListVerifierOverride | null,
+): void {
+  friendshipVerifierOverride = pairFn;
+  friendListVerifierOverride = listFn ?? null;
+  pairCache.clear();
+}
+
+const PAIR_CACHE_TTL_MS = 5_000;
+const pairCache = new Map<string, { allowed: boolean; expiresAt: number }>();
+
+function makePairKey(userIdA: string, userIdB: string): string {
+  return userIdA < userIdB ? `${userIdA}::${userIdB}` : `${userIdB}::${userIdA}`;
+}
+
+export function invalidateFriendshipCacheForPair(
+  userIdA: string,
+  userIdB: string,
+): void {
+  if (!userIdA || !userIdB) return;
+  pairCache.delete(makePairKey(userIdA, userIdB));
+}
+
+export function invalidateFriendshipCacheForUser(userId: string): void {
+  if (!userId) return;
+  for (const key of Array.from(pairCache.keys())) {
+    if (key.startsWith(`${userId}::`) || key.endsWith(`::${userId}`)) {
+      pairCache.delete(key);
+    }
+  }
+}
+
+function getSupabaseRestConfig(): { url: string; apiKey: string } | null {
+  const { url, publishableKey } = getServerSupabaseConfig();
+  if (!url || !publishableKey) return null;
+  return { url, apiKey: publishableKey };
+}
+
+function isSafeUuidOrId(value: string): boolean {
+  return /^[a-zA-Z0-9_-]{4,128}$/.test(value);
+}
+
+async function querySupabaseFriendshipPair(
+  userIdA: string,
+  userIdB: string,
+  callerSupabaseToken?: string,
+): Promise<boolean> {
+  if (!isSafeUuidOrId(userIdA) || !isSafeUuidOrId(userIdB)) {
+    return false;
+  }
+  const [low, high] = userIdA < userIdB ? [userIdA, userIdB] : [userIdB, userIdA];
+
+  // Primary path: service-role client (bypasses RLS, authoritative for server-side checks)
+  const svc = getSupabaseServiceClient();
+  if (svc) {
+    try {
+      const { data, error } = await svc
+        .from('friendships')
+        .select('user_a, user_b')
+        .eq('user_a', low)
+        .eq('user_b', high)
+        .limit(1);
+      if (error) {
+        return false;
+      }
+      return Array.isArray(data) && data.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // Fallback path when privileged service client is absent:
+  // Query PostgREST using the caller's already-verified Supabase Bearer JWT.
+  // Existing RLS policy `friendships_select_participant` allows auth.uid() = user_a or user_b.
+  const cfg = getSupabaseRestConfig();
+  if (!cfg || !callerSupabaseToken) {
+    return false;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    let res: Response;
+    try {
+      const endpoint =
+        `${cfg.url}/rest/v1/friendships` +
+        `?select=user_a,user_b` +
+        `&user_a=eq.${encodeURIComponent(low)}` +
+        `&user_b=eq.${encodeURIComponent(high)}` +
+        `&limit=1`;
+      res = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          apikey: cfg.apiKey,
+          Authorization: `Bearer ${callerSupabaseToken}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!res.ok) return false;
+    const rows = (await res.json()) as unknown;
+    return Array.isArray(rows) && rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function querySupabaseFriendIds(
+  userId: string,
+  callerSupabaseToken?: string,
+): Promise<Set<string>> {
+  const result = new Set<string>();
+  if (!isSafeUuidOrId(userId)) {
+    return result;
+  }
+
+  const svc = getSupabaseServiceClient();
+  if (svc) {
+    try {
+      const { data, error } = await svc
+        .from('friendships')
+        .select('user_a, user_b')
+        .or(`user_a.eq.${userId},user_b.eq.${userId}`);
+      if (error || !Array.isArray(data)) {
+        return result;
+      }
+      for (const row of data as Array<{ user_a?: string; user_b?: string }>) {
+        if (row.user_a === userId && typeof row.user_b === 'string') {
+          result.add(row.user_b);
+        } else if (row.user_b === userId && typeof row.user_a === 'string') {
+          result.add(row.user_a);
+        }
+      }
+      return result;
+    } catch {
+      return result;
+    }
+  }
+
+  const cfg = getSupabaseRestConfig();
+  if (!cfg || !callerSupabaseToken) {
+    return result;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    let res: Response;
+    try {
+      const orExpr = encodeURIComponent(`(user_a.eq.${userId},user_b.eq.${userId})`);
+      const endpoint = `${cfg.url}/rest/v1/friendships?select=user_a,user_b&or=${orExpr}`;
+      res = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          apikey: cfg.apiKey,
+          Authorization: `Bearer ${callerSupabaseToken}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!res.ok) return result;
+    const rows = (await res.json()) as unknown;
+    if (!Array.isArray(rows)) return result;
+    for (const row of rows as Array<{ user_a?: string; user_b?: string }>) {
+      if (row.user_a === userId && typeof row.user_b === 'string') {
+        result.add(row.user_b);
+      } else if (row.user_b === userId && typeof row.user_a === 'string') {
+        result.add(row.user_a);
+      }
+    }
+    return result;
+  } catch {
+    return result;
+  }
+}
+
+/**
+ * Authoritative server-side check: are `viewerAuth.userId` and `hostUserId`
+ * either the exact same user OR mutually accepted friends?
+ * Pending friend requests never grant access. Always fails closed on errors.
+ */
+export async function canUserAccessHostStream(
+  viewerAuth: RequestAuthContext,
+  hostUserId: string,
+  accountStore: AccountStore,
+  options?: { bypassCache?: boolean },
+): Promise<boolean> {
+  if (!viewerAuth?.userId || !hostUserId) return false;
+  if (viewerAuth.userId === hostUserId) return true;
+
+  if (friendshipVerifierOverride) {
+    try {
+      return Boolean(await friendshipVerifierOverride(viewerAuth.userId, hostUserId));
+    } catch {
+      return false;
+    }
+  }
+
+  // Local mode: instant, authoritative check against AccountStore's accepted friends list
+  if (viewerAuth.source === 'local') {
+    const friends = accountStore.getFriendIds(viewerAuth.userId);
+    return friends.includes(hostUserId);
+  }
+
+  // Supabase mode: check short-TTL cache only when explicitly allowed (hot-path signaling)
+  const pairKey = makePairKey(viewerAuth.userId, hostUserId);
+  if (!options?.bypassCache) {
+    const cached = pairCache.get(pairKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.allowed;
+    }
+  }
+
+  const allowed = await querySupabaseFriendshipPair(
+    viewerAuth.userId,
+    hostUserId,
+    viewerAuth.supabaseToken,
+  );
+  pairCache.set(pairKey, {
+    allowed,
+    expiresAt: Date.now() + PAIR_CACHE_TTL_MS,
+  });
+  return allowed;
+}
+
+/**
+ * Server-side pair check for background reconciliation, P2P signaling, and
+ * revocation validation (when we have user IDs + optional auth token).
+ */
+export async function areUsersAcceptedFriendsServerSide(
+  userIdA: string,
+  userIdB: string,
+  authSource: 'local' | 'supabase',
+  accountStore: AccountStore,
+  options?: {
+    bypassCache?: boolean;
+    supabaseToken?: string;
+  },
+): Promise<boolean> {
+  if (!userIdA || !userIdB) return false;
+  if (userIdA === userIdB) return true;
+
+  if (friendshipVerifierOverride) {
+    try {
+      return Boolean(await friendshipVerifierOverride(userIdA, userIdB));
+    } catch {
+      return false;
+    }
+  }
+
+  if (authSource === 'local') {
+    const friendsA = accountStore.getFriendIds(userIdA);
+    const friendsB = accountStore.getFriendIds(userIdB);
+    return friendsA.includes(userIdB) && friendsB.includes(userIdA);
+  }
+
+  const pairKey = makePairKey(userIdA, userIdB);
+  if (!options?.bypassCache) {
+    const cached = pairCache.get(pairKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.allowed;
+    }
+  }
+
+  const allowed = await querySupabaseFriendshipPair(
+    userIdA,
+    userIdB,
+    options?.supabaseToken,
+  );
+  pairCache.set(pairKey, {
+    allowed,
+    expiresAt: Date.now() + PAIR_CACHE_TTL_MS,
+  });
+  return allowed;
+}
+
+/**
+ * Returns the complete set of accepted friend userIds for `auth.userId`.
+ * Pending requests are never included. Fails closed (empty Set) on error.
+ */
+export async function getAcceptedFriendIdsForUser(
+  auth: RequestAuthContext,
+  accountStore: AccountStore,
+): Promise<Set<string>> {
+  if (!auth?.userId) return new Set<string>();
+
+  if (friendListVerifierOverride) {
+    try {
+      const list = await friendListVerifierOverride(auth.userId);
+      return new Set(Array.isArray(list) ? list : []);
+    } catch {
+      return new Set<string>();
+    }
+  }
+
+  if (auth.source === 'local') {
+    return new Set(accountStore.getFriendIds(auth.userId));
+  }
+
+  return querySupabaseFriendIds(auth.userId, auth.supabaseToken);
+}

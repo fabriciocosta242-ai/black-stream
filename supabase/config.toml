@@ -1,0 +1,8 @@
+# BLACK STREAM — Supabase Edge Functions Configuration
+# Explicit fail-closed authentication is enforced inside the function code using
+# BLACK_STREAM_BOOTSTRAP_SECRET via constant-time comparison, avoiding any mismatch
+# between server-side sb_secret_* keys and the auto-injected Edge Function service_role key.
+# SUPABASE_SERVICE_ROLE_KEY is used strictly internally inside the Edge Function.
+
+[functions.register-exclusive-owner]
+verify_jwt = false

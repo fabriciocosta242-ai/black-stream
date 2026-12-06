@@ -1,0 +1,899 @@
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import type { P2PSignalingBootstrap } from '../shared/types';
+import { resolveApiWsUrl } from './apiBase';
+import { getSupabaseClient, isSupabaseConfigured } from './supabaseClient';
+
+export type P2PSignalKind =
+  | 'peer-hello'
+  | 'peer-bye'
+  | 'offer'
+  | 'answer'
+  | 'ice-candidate'
+  | 'room-ended'
+  | 'room-revoked';
+
+export interface P2PSignalEnvelope {
+  kind: P2PSignalKind;
+  roomName: string;
+  channelId: string;
+  fromPeerId: string;
+  fromRole: 'host' | 'viewer';
+  fromPublishing?: boolean;
+  /** Optional target peer ID; omitted for room-wide hello/bye */
+  toPeerId?: string;
+  /** Optional unique message ID used to deduplicate dual-bus signaling envelopes */
+  msgId?: string;
+  /** Optional flag requesting explicit ICE restart / fresh renegotiation */
+  forceRestart?: boolean;
+  /** Set when peer access was revoked (e.g., friendship removed) */
+  revoked?: boolean;
+  reason?: string;
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+  signalingToken?: string;
+  sentAt: number;
+}
+
+export interface P2PSignalingTransport {
+  readonly provider: 'supabase-realtime' | 'backend-ws' | 'hybrid-dual' | 'in-memory';
+  connect(): Promise<void>;
+  send(envelope: P2PSignalEnvelope): Promise<void>;
+  onMessage(handler: (envelope: P2PSignalEnvelope) => void): () => void;
+  onStatusChange?(handler: (connected: boolean) => void): () => void;
+  disconnect(): Promise<void>;
+}
+
+const SUPABASE_SUBSCRIBE_TIMEOUT_MS = 5500;
+const MAX_PENDING_OUTGOING = 60;
+const MAX_SEEN_SIGNAL_KEYS = 500;
+
+function computeSignalDedupKey(env: P2PSignalEnvelope): string {
+  if (env.msgId && typeof env.msgId === 'string') {
+    return `id:${env.msgId}`;
+  }
+  return [
+    env.kind,
+    env.fromPeerId,
+    env.toPeerId ?? '',
+    String(env.sentAt ?? 0),
+    env.sdp?.type ?? '',
+    env.candidate?.candidate ?? '',
+    env.forceRestart ? '1' : '0',
+  ].join('|');
+}
+
+/**
+ * Primary signaling transport using Supabase Realtime Broadcast.
+ * Requires zero database tables or migrations: peers exchange SDP/ICE/presence
+ * directly over an isolated, high-entropy channel (`bs-p2p:<channelId>`).
+ * Includes automatic exponential-backoff resubscribe and outgoing queue.
+ */
+export class SupabaseRealtimeSignalingTransport implements P2PSignalingTransport {
+  readonly provider = 'supabase-realtime' as const;
+  private readonly channelId: string;
+  private readonly roomName: string;
+  private readonly peerId: string;
+  private channel: RealtimeChannel | null = null;
+  private listeners = new Set<(env: P2PSignalEnvelope) => void>();
+  private statusListeners = new Set<(connected: boolean) => void>();
+  private pendingOutgoing: P2PSignalEnvelope[] = [];
+  private connected = false;
+  private closedByUser = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private onlineHandler: (() => void) | null = null;
+
+  constructor(params: { roomName: string; channelId: string; peerId: string }) {
+    this.roomName = params.roomName;
+    this.channelId = params.channelId;
+    this.peerId = params.peerId;
+  }
+
+  onMessage(handler: (envelope: P2PSignalEnvelope) => void): () => void {
+    this.listeners.add(handler);
+    return () => {
+      this.listeners.delete(handler);
+    };
+  }
+
+  onStatusChange(handler: (connected: boolean) => void): () => void {
+    this.statusListeners.add(handler);
+    return () => {
+      this.statusListeners.delete(handler);
+    };
+  }
+
+  private emitStatus(next: boolean): void {
+    if (this.connected === next) return;
+    this.connected = next;
+    for (const cb of this.statusListeners) {
+      try {
+        cb(next);
+      } catch {
+        // ignore listener error
+      }
+    }
+  }
+
+  private attachOnlineListener(): void {
+    if (this.onlineHandler || typeof window === 'undefined') return;
+    this.onlineHandler = () => {
+      if (this.closedByUser || this.connected) return;
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.reconnectAttempt = 0;
+      void this.subscribeChannel(false).catch(() => undefined);
+    };
+    window.addEventListener('online', this.onlineHandler);
+  }
+
+  private detachOnlineListener(): void {
+    if (this.onlineHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closedByUser || this.reconnectTimer !== null) return;
+    const delay = Math.min(8000, 900 * Math.pow(1.6, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedByUser && !this.connected) {
+        void this.subscribeChannel(false).catch(() => {
+          this.scheduleReconnect();
+        });
+      }
+    }, delay);
+  }
+
+  private async cleanupCurrentChannel(): Promise<void> {
+    const client = getSupabaseClient();
+    const ch = this.channel;
+    this.channel = null;
+    if (ch && client) {
+      try {
+        await client.removeChannel(ch);
+      } catch {
+        try {
+          await ch.unsubscribe();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  async connect(): Promise<void> {
+    this.closedByUser = false;
+    this.reconnectAttempt = 0;
+    this.attachOnlineListener();
+    await this.subscribeChannel(true);
+  }
+
+  private async subscribeChannel(isInitial: boolean): Promise<void> {
+    const client = getSupabaseClient();
+    if (!client) {
+      throw new Error('Supabase Realtime não está configurado neste ambiente.');
+    }
+
+    await this.cleanupCurrentChannel();
+    if (this.closedByUser) return;
+
+    const topic = `bs-p2p:${this.channelId}`;
+    const channel = client.channel(topic, {
+      config: {
+        broadcast: {
+          self: false,
+          ack: false,
+        },
+      },
+    });
+    this.channel = channel;
+
+    channel.on('broadcast', { event: 'p2p-signal' }, (msg) => {
+      const env = msg?.payload as P2PSignalEnvelope | undefined;
+      if (!env || typeof env !== 'object') return;
+      if (env.channelId !== this.channelId || env.roomName !== this.roomName) {
+        return;
+      }
+      if (env.fromPeerId === this.peerId) return;
+      if (env.toPeerId && env.toPeerId !== this.peerId) return;
+      for (const cb of this.listeners) {
+        try {
+          cb(env);
+        } catch {
+          // ignore listener error
+        }
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error('Tempo limite ao conectar ao canal Supabase Realtime.'));
+        }
+      }, SUPABASE_SUBSCRIBE_TIMEOUT_MS);
+
+      channel.subscribe((status) => {
+        if (this.channel !== channel) return;
+        if (status === 'SUBSCRIBED') {
+          this.reconnectAttempt = 0;
+          this.emitStatus(true);
+          const queued = this.pendingOutgoing.splice(0);
+          for (const env of queued) {
+            void this.sendRaw(env);
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          }
+        } else if (
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
+          this.emitStatus(false);
+          if (!settled && isInitial) {
+            settled = true;
+            clearTimeout(timer);
+            reject(
+              new Error(`Falha no canal Supabase Realtime (${status}).`),
+            );
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`Canal Supabase Realtime interrompido (${status}).`));
+          }
+          if (!this.closedByUser) {
+            this.scheduleReconnect();
+          }
+        }
+      });
+    });
+  }
+
+  private async sendRaw(envelope: P2PSignalEnvelope): Promise<void> {
+    if (!this.channel || !this.connected) {
+      this.pendingOutgoing.push(envelope);
+      if (this.pendingOutgoing.length > MAX_PENDING_OUTGOING) {
+        this.pendingOutgoing.shift();
+      }
+      return;
+    }
+    try {
+      await this.channel.send({
+        type: 'broadcast',
+        event: 'p2p-signal',
+        payload: envelope,
+      });
+    } catch {
+      this.pendingOutgoing.push(envelope);
+      if (this.pendingOutgoing.length > MAX_PENDING_OUTGOING) {
+        this.pendingOutgoing.shift();
+      }
+    }
+  }
+
+  async send(envelope: P2PSignalEnvelope): Promise<void> {
+    await this.sendRaw(envelope);
+  }
+
+  async disconnect(): Promise<void> {
+    this.closedByUser = true;
+    this.detachOnlineListener();
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.pendingOutgoing = [];
+    this.emitStatus(false);
+    await this.cleanupCurrentChannel();
+    this.listeners.clear();
+    this.statusListeners.clear();
+  }
+}
+
+/**
+ * Authenticated backend WebSocket signaling transport (`/api/ws`).
+ * Runs over same-origin TLS (443 in production), enforcing server-verified
+ * HMAC room tickets, automatic exponential backoff, and online recovery.
+ */
+export class BackendWebSocketSignalingTransport implements P2PSignalingTransport {
+  readonly provider = 'backend-ws' as const;
+  private readonly roomName: string;
+  private readonly channelId: string;
+  private readonly peerId: string;
+  private readonly signalingToken: string;
+  private readonly wsEndpointUrl?: string;
+  private ws: WebSocket | null = null;
+  private listeners = new Set<(env: P2PSignalEnvelope) => void>();
+  private statusListeners = new Set<(connected: boolean) => void>();
+  private pendingOutgoing: P2PSignalEnvelope[] = [];
+  private connected = false;
+  private closedByUser = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private onlineHandler: (() => void) | null = null;
+
+  constructor(params: {
+    roomName: string;
+    channelId: string;
+    peerId: string;
+    signalingToken: string;
+    wsEndpointUrl?: string;
+  }) {
+    this.roomName = params.roomName;
+    this.channelId = params.channelId;
+    this.peerId = params.peerId;
+    this.signalingToken = params.signalingToken;
+    this.wsEndpointUrl = params.wsEndpointUrl;
+  }
+
+  onMessage(handler: (envelope: P2PSignalEnvelope) => void): () => void {
+    this.listeners.add(handler);
+    return () => {
+      this.listeners.delete(handler);
+    };
+  }
+
+  onStatusChange(handler: (connected: boolean) => void): () => void {
+    this.statusListeners.add(handler);
+    return () => {
+      this.statusListeners.delete(handler);
+    };
+  }
+
+  private emitStatus(connected: boolean): void {
+    if (this.connected === connected) return;
+    this.connected = connected;
+    for (const cb of this.statusListeners) {
+      try {
+        cb(connected);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private attachOnlineListener(): void {
+    if (this.onlineHandler || typeof window === 'undefined') return;
+    this.onlineHandler = () => {
+      if (this.closedByUser || this.connected) return;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.reconnectAttempt = 0;
+      void this.openSocket(false).catch(() => undefined);
+    };
+    window.addEventListener('online', this.onlineHandler);
+  }
+
+  private detachOnlineListener(): void {
+    if (this.onlineHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
+  }
+
+  private resolveWsUrl(): string {
+    const qs = new URLSearchParams({
+      p2pToken: this.signalingToken,
+    });
+    if (this.wsEndpointUrl) {
+      if (this.wsEndpointUrl.includes('p2pToken=')) return this.wsEndpointUrl;
+      const sep = this.wsEndpointUrl.includes('?') ? '&' : '?';
+      return `${this.wsEndpointUrl}${sep}${qs.toString()}`;
+    }
+    const resolved = resolveApiWsUrl(`/api/ws?${qs.toString()}`);
+    if (resolved) return resolved;
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${protocol}//${window.location.host}/api/ws?${qs.toString()}`;
+  }
+
+  async connect(): Promise<void> {
+    this.closedByUser = false;
+    this.reconnectAttempt = 0;
+    this.attachOnlineListener();
+    await this.openSocket(true);
+  }
+
+  private openSocket(isInitial: boolean): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const url = this.resolveWsUrl();
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error('Tempo limite ao conectar à sinalização P2P.'));
+        }
+      }, 6000);
+
+      ws.onopen = () => {
+        this.reconnectAttempt = 0;
+        ws.send(
+          JSON.stringify({
+            type: 'p2p:join',
+            roomName: this.roomName,
+            channelId: this.channelId,
+            peerId: this.peerId,
+            token: this.signalingToken,
+          }),
+        );
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data || '{}')) as {
+            type?: string;
+            error?: string;
+            envelope?: P2PSignalEnvelope;
+          };
+          if (parsed.type === 'p2p:joined') {
+            this.emitStatus(true);
+            const queued = this.pendingOutgoing.splice(0);
+            for (const env of queued) {
+              this.sendRaw(env);
+            }
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            }
+            return;
+          }
+          if (parsed.type === 'p2p:revoked') {
+            this.closedByUser = true;
+            this.emitStatus(false);
+            const reason =
+              parsed.error ||
+              'Seu acesso a esta transmissão foi encerrado porque a amizade foi removida.';
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error(reason));
+            }
+            const revokedEnv: P2PSignalEnvelope = {
+              kind: 'room-revoked',
+              roomName: this.roomName,
+              channelId: this.channelId,
+              fromPeerId: 'server',
+              fromRole: 'host',
+              revoked: true,
+              reason,
+              sentAt: Date.now(),
+            };
+            for (const cb of this.listeners) {
+              try {
+                cb(revokedEnv);
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
+          if (parsed.type === 'p2p:error') {
+            this.closedByUser = true;
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(
+                new Error(parsed.error || 'Sinalização P2P não autorizada.'),
+              );
+            }
+            return;
+          }
+          if (parsed.type === 'p2p:signal' && parsed.envelope) {
+            const env = parsed.envelope;
+            if (env.channelId !== this.channelId || env.roomName !== this.roomName) {
+              return;
+            }
+            if (env.fromPeerId === this.peerId) return;
+            if (env.toPeerId && env.toPeerId !== this.peerId) return;
+            for (const cb of this.listeners) {
+              try {
+                cb(env);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled && isInitial) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('Erro na conexão WebSocket de sinalização P2P.'));
+        }
+      };
+
+      ws.onclose = (closeEvent) => {
+        if (this.ws === ws) {
+          this.emitStatus(false);
+        }
+        if (closeEvent.code === 4003 || closeEvent.code === 4004) {
+          this.closedByUser = true;
+        }
+        if (!settled && isInitial) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('Conexão de sinalização P2P encerrada.'));
+          return;
+        }
+        if (!this.closedByUser && this.ws === ws) {
+          const delay = Math.min(5000, 750 * Math.pow(1.6, this.reconnectAttempt));
+          this.reconnectAttempt += 1;
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (!this.closedByUser) {
+              void this.openSocket(false).catch(() => undefined);
+            }
+          }, delay);
+        }
+      };
+    });
+  }
+
+  private sendRaw(envelope: P2PSignalEnvelope): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'p2p:signal',
+          roomName: this.roomName,
+          channelId: this.channelId,
+          envelope,
+        }),
+      );
+    } else {
+      this.pendingOutgoing.push(envelope);
+      if (this.pendingOutgoing.length > MAX_PENDING_OUTGOING) {
+        this.pendingOutgoing.shift();
+      }
+    }
+  }
+
+  async send(envelope: P2PSignalEnvelope): Promise<void> {
+    this.sendRaw(envelope);
+  }
+
+  async disconnect(): Promise<void> {
+    this.closedByUser = true;
+    this.detachOnlineListener();
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.pendingOutgoing = [];
+    this.emitStatus(false);
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      try {
+        if (sock.readyState === WebSocket.OPEN) {
+          sock.send(
+            JSON.stringify({
+              type: 'p2p:leave',
+              roomName: this.roomName,
+              channelId: this.channelId,
+              peerId: this.peerId,
+            }),
+          );
+        }
+        sock.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.listeners.clear();
+    this.statusListeners.clear();
+  }
+}
+
+/**
+ * Dual-bus signaling bridge (`hybrid-dual`) that runs Supabase Realtime Broadcast
+ * AND the authenticated backend `/api/ws` WebSocket concurrently.
+ *
+ * Eliminates signaling split-brain: if one participant can only reach `/api/ws`
+ * (e.g. corporate/mobile network blocking Supabase Realtime) while the other
+ * connects to both, every SDP/ICE/hello signal is delivered cleanly and
+ * deduplicated exactly once via `msgId`.
+ */
+export class DualBridgeSignalingTransport implements P2PSignalingTransport {
+  readonly provider = 'hybrid-dual' as const;
+  private readonly transports: P2PSignalingTransport[];
+  private readonly peerId: string;
+  private listeners = new Set<(env: P2PSignalEnvelope) => void>();
+  private statusListeners = new Set<(connected: boolean) => void>();
+  private unsubs: Array<() => void> = [];
+  private connectedIndices = new Set<number>();
+  private pendingOutgoing: P2PSignalEnvelope[] = [];
+  private seenKeys = new Set<string>();
+  private seenOrder: string[] = [];
+  private retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private retryAttempts = new Map<number, number>();
+  private closedByUser = false;
+  private aggregateConnected = false;
+  private msgSeq = 0;
+
+  constructor(params: { peerId: string; transports: P2PSignalingTransport[] }) {
+    this.peerId = params.peerId;
+    this.transports = params.transports;
+  }
+
+  getConnectedTransportCount(): number {
+    return this.connectedIndices.size;
+  }
+
+  onMessage(handler: (envelope: P2PSignalEnvelope) => void): () => void {
+    this.listeners.add(handler);
+    return () => {
+      this.listeners.delete(handler);
+    };
+  }
+
+  onStatusChange(handler: (connected: boolean) => void): () => void {
+    this.statusListeners.add(handler);
+    return () => {
+      this.statusListeners.delete(handler);
+    };
+  }
+
+  private emitAggregateStatus(): void {
+    const next = this.connectedIndices.size > 0;
+    if (this.aggregateConnected === next) return;
+    this.aggregateConnected = next;
+    for (const cb of this.statusListeners) {
+      try {
+        cb(next);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private recordAndCheckDuplicate(env: P2PSignalEnvelope): boolean {
+    const key = computeSignalDedupKey(env);
+    if (this.seenKeys.has(key)) {
+      return true;
+    }
+    this.seenKeys.add(key);
+    this.seenOrder.push(key);
+    if (this.seenOrder.length > MAX_SEEN_SIGNAL_KEYS) {
+      const oldest = this.seenOrder.shift();
+      if (oldest) this.seenKeys.delete(oldest);
+    }
+    return false;
+  }
+
+  private flushPendingToConnected(): void {
+    if (this.connectedIndices.size === 0 || this.pendingOutgoing.length === 0) {
+      return;
+    }
+    const queued = this.pendingOutgoing.splice(0);
+    for (const env of queued) {
+      void this.sendToConnected(env);
+    }
+  }
+
+  private scheduleChildRetry(index: number): void {
+    if (this.closedByUser || this.connectedIndices.has(index)) return;
+    if (this.retryTimers.has(index)) return;
+    const attempt = this.retryAttempts.get(index) ?? 0;
+    const delay = Math.min(12_000, 1500 * Math.pow(1.7, attempt));
+    this.retryAttempts.set(index, attempt + 1);
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(index);
+      if (this.closedByUser || this.connectedIndices.has(index)) return;
+      const transport = this.transports[index];
+      if (!transport) return;
+      void transport
+        .connect()
+        .then(() => {
+          if (this.closedByUser) return;
+          this.retryAttempts.set(index, 0);
+          this.connectedIndices.add(index);
+          this.emitAggregateStatus();
+          this.flushPendingToConnected();
+        })
+        .catch(() => {
+          this.scheduleChildRetry(index);
+        });
+    }, delay);
+    this.retryTimers.set(index, timer);
+  }
+
+  async connect(): Promise<void> {
+    if (this.transports.length === 0) {
+      throw new Error('Nenhum transporte de sinalização P2P disponível.');
+    }
+    this.closedByUser = false;
+
+    this.transports.forEach((transport, index) => {
+      const unsubMsg = transport.onMessage((env) => {
+        if (this.closedByUser) return;
+        if (this.recordAndCheckDuplicate(env)) return;
+        for (const cb of this.listeners) {
+          try {
+            cb(env);
+          } catch {
+            // ignore
+          }
+        }
+      });
+      this.unsubs.push(unsubMsg);
+
+      if (transport.onStatusChange) {
+        const unsubStatus = transport.onStatusChange((isConnected) => {
+          if (this.closedByUser) return;
+          if (isConnected) {
+            this.retryAttempts.set(index, 0);
+            const timer = this.retryTimers.get(index);
+            if (timer) {
+              clearTimeout(timer);
+              this.retryTimers.delete(index);
+            }
+            this.connectedIndices.add(index);
+            this.emitAggregateStatus();
+            this.flushPendingToConnected();
+          } else {
+            this.connectedIndices.delete(index);
+            this.emitAggregateStatus();
+          }
+        });
+        this.unsubs.push(unsubStatus);
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let failures = 0;
+      const errors: string[] = [];
+
+      this.transports.forEach((transport, index) => {
+        void transport
+          .connect()
+          .then(() => {
+            if (this.closedByUser) return;
+            this.retryAttempts.set(index, 0);
+            this.connectedIndices.add(index);
+            this.emitAggregateStatus();
+            this.flushPendingToConnected();
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          })
+          .catch((err) => {
+            failures += 1;
+            errors.push(
+              `${transport.provider}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            if (!this.closedByUser) {
+              this.scheduleChildRetry(index);
+            }
+            if (failures >= this.transports.length && !settled) {
+              settled = true;
+              reject(
+                new Error(
+                  `Falha em todos os canais de sinalização P2P (${errors.join(' | ')}).`,
+                ),
+              );
+            }
+          });
+      });
+    });
+  }
+
+  private async sendToConnected(envelope: P2PSignalEnvelope): Promise<void> {
+    const active = Array.from(this.connectedIndices)
+      .map((i) => this.transports[i])
+      .filter((t): t is P2PSignalingTransport => Boolean(t));
+    if (active.length === 0) {
+      this.pendingOutgoing.push(envelope);
+      if (this.pendingOutgoing.length > MAX_PENDING_OUTGOING) {
+        this.pendingOutgoing.shift();
+      }
+      return;
+    }
+    await Promise.allSettled(active.map((t) => t.send(envelope)));
+  }
+
+  async send(envelope: P2PSignalEnvelope): Promise<void> {
+    const stamped: P2PSignalEnvelope = envelope.msgId
+      ? envelope
+      : {
+          ...envelope,
+          msgId: `${this.peerId}-${Date.now()}-${++this.msgSeq}`,
+        };
+    await this.sendToConnected(stamped);
+  }
+
+  async disconnect(): Promise<void> {
+    this.closedByUser = true;
+    for (const timer of this.retryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+    this.retryAttempts.clear();
+    for (const unsub of this.unsubs) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    }
+    this.unsubs = [];
+    this.connectedIndices.clear();
+    this.pendingOutgoing = [];
+    this.seenKeys.clear();
+    this.seenOrder = [];
+    this.emitAggregateStatus();
+    await Promise.allSettled(this.transports.map((t) => t.disconnect()));
+    this.listeners.clear();
+    this.statusListeners.clear();
+  }
+}
+
+/**
+ * Connects using the dual-bus signaling bridge (`Supabase Realtime + /api/ws`)
+ * whenever Supabase is configured so peers never suffer split-brain signaling.
+ * Falls back cleanly to `/api/ws` alone when Supabase is not configured.
+ */
+export async function connectP2PSignalingTransport(params: {
+  roomName: string;
+  bootstrap: P2PSignalingBootstrap;
+  wsEndpointUrl?: string;
+}): Promise<P2PSignalingTransport> {
+  const { roomName, bootstrap, wsEndpointUrl } = params;
+
+  const wsTransport = new BackendWebSocketSignalingTransport({
+    roomName,
+    channelId: bootstrap.channelId,
+    peerId: bootstrap.peerId,
+    signalingToken: bootstrap.signalingToken,
+    wsEndpointUrl,
+  });
+
+  if (
+    (bootstrap.signalingProvider === 'hybrid-dual' ||
+      bootstrap.signalingProvider === 'supabase-realtime') &&
+    isSupabaseConfigured()
+  ) {
+    const supaTransport = new SupabaseRealtimeSignalingTransport({
+      roomName,
+      channelId: bootstrap.channelId,
+      peerId: bootstrap.peerId,
+    });
+    const dual = new DualBridgeSignalingTransport({
+      peerId: bootstrap.peerId,
+      transports: [supaTransport, wsTransport],
+    });
+    await dual.connect();
+    return dual;
+  }
+
+  await wsTransport.connect();
+  return wsTransport;
+}

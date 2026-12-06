@@ -1,0 +1,4333 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ConnectionQuality,
+  ConnectionState,
+  DefaultReconnectPolicy,
+  DisconnectReason,
+  Room,
+  RoomEvent,
+  Track,
+  VideoQuality,
+  type RemoteAudioTrack,
+  type RemoteTrack,
+  type RemoteTrackPublication,
+} from 'livekit-client';
+import {
+  AlertCircle,
+  ArrowLeft,
+  CornerUpLeft,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+  Wifi,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { MiniBlackDocumentPip } from '../components/MiniBlackDocumentPip';
+import { MiniPlayerOverlay } from '../components/MiniPlayerOverlay';
+import {
+  copyStylesIntoPiPWindow,
+  detectBrowserOverlayCapabilities,
+  getDocumentPiPApi,
+  type DocumentPiPWindowLike,
+} from '../lib/browserCapabilities';
+import {
+  isMediaStreamTrackAttachedToElement,
+  StableVideoStage,
+} from '../components/StableVideoStage';
+import {
+  DEFAULT_MINI_BLACK_HOTKEY,
+  isEditableKeyboardTarget,
+  matchesOverlayHotkey,
+  type OverlayHotkeyConfig,
+} from '../lib/overlayHotkey';
+import {
+  matchesShortcutBinding,
+  type ShortcutActionId,
+  type ShortcutMap,
+} from '../lib/shortcuts';
+import {
+  encodeCanvasToDataUrlAsync,
+  MiniBlackFrameScheduler,
+} from '../lib/miniBlackFrameScheduler';
+import {
+  AdvancedViewerAdaptiveController,
+  applyReceiverHardwareCodecPreference,
+  applySyncPlayoutDelay,
+  computeWatchdogCooldownMs,
+  detectViewerDecodeCapabilities,
+  diagnoseViewerPlaybackLimitation,
+  diffPublicationPreferences,
+  evaluateViewerActiveDeliveryState,
+  evaluateViewerBlackScreenState,
+  evaluateViewerQualityAvailability,
+  getPublicationCapabilitiesSignature,
+  inferActiveLayerLabel,
+  inspectPublicationCapabilities,
+  isVideoTrackInPictureInPicture,
+  resolveLayerForQualityChoice,
+  resolveViewportQualityCap,
+  type FpsCapValue,
+  type PublicationLayerCapabilities,
+  type PublicationPreferenceSnapshot,
+  type ViewerDecodeCapabilitiesReport,
+  type ViewerInternalTelemetry,
+} from '../lib/viewerOptimization';
+import {
+  collectViewerAudioTelemetry,
+  type ViewerAudioPrevSnapshot,
+  type ViewerAudioTelemetry,
+} from '../lib/audioOptimization';
+import {
+  JoinStreamError,
+  joinStreamSession,
+  leaveStreamSession,
+  subscribeStreamEvents,
+} from '../lib/streamClient';
+import {
+  recordRouteTransition,
+  recordStreamLifecycleEvent,
+  resolveStreamLifecycleEvents,
+  updateViewerDiagnostics,
+} from '../lib/diagnosticsRegistry';
+import {
+  BlackNetworkEngine,
+  BlackViewerLayerRecoveryController,
+  buildBlackHardwareProfileFromReport,
+  buildViewerUniversalSnapshot,
+  diagnoseUniversalViewerDelivery,
+} from '../lib/blackEngine';
+import {
+  createP2PRemoteTrackAdapter,
+  P2PRoomSession,
+  type P2PSessionTelemetry,
+} from '../lib/p2pStreamEngine';
+import {
+  computeP2pReconnectBackoffMs,
+  VideoContinuityGuard,
+  type InterruptionCause,
+} from '../lib/streamContinuity';
+import {
+  QUALITY_PRESETS,
+  type JoinStreamResponse,
+  type OriginAudioTelemetry,
+  type PublicStream,
+  type StreamMode,
+  type StreamServerEvent,
+  type StreamTransport,
+  type VideoRecoveryEvent,
+} from '../shared/types';
+
+interface WatchViewProps {
+  roomName: string;
+  initialJoinResponse?: JoinStreamResponse;
+  streamMode?: StreamMode;
+  defaultMuted?: boolean;
+  miniBlackHotkey?: OverlayHotkeyConfig;
+  shortcutMap?: ShortcutMap;
+  onRegisterShortcutHandlers?: (
+    handlers: Partial<Record<ShortcutActionId, () => void>>,
+  ) => void;
+  onOpenAccount?: () => void;
+  onBackHome: () => void;
+}
+
+type ViewerQualityChoice = 'auto' | '480p' | '720p' | '1080p' | '1440p';
+type ViewerFpsChoice = 'auto' | 30 | 60 | 90 | 120;
+
+interface ReceivedStats {
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  receivedFps: number | null;
+  decodedFps: number | null;
+  renderedFps: number | null;
+  bitrateBps: number | null;
+  availableIncomingBitrateBps: number | null;
+  lossRate: number | null;
+  framesDroppedTotal: number | null;
+  packetsDiscardedTotal: number | null;
+  codec: string | null;
+  decoderMode: 'hardware' | 'software' | 'unknown';
+  decoderImplementation: string | null;
+  layerLabel: string | null;
+  decodeTimeMs: number | null;
+}
+
+const EMPTY_RECEIVED_STATS: ReceivedStats = {
+  width: null,
+  height: null,
+  fps: null,
+  receivedFps: null,
+  decodedFps: null,
+  renderedFps: null,
+  bitrateBps: null,
+  availableIncomingBitrateBps: null,
+  lossRate: null,
+  framesDroppedTotal: null,
+  packetsDiscardedTotal: null,
+  codec: null,
+  decoderMode: 'unknown',
+  decoderImplementation: null,
+  layerLabel: null,
+  decodeTimeMs: null,
+};
+
+function formatBitrate(bps: number | null): string {
+  if (bps === null || !Number.isFinite(bps) || bps <= 0) return 'Indisponível';
+  if (bps >= 1_000_000) {
+    return `${(bps / 1_000_000).toFixed(2).replace('.', ',')} Mbps`;
+  }
+  return `${Math.round(bps / 1000)} kbps`;
+}
+
+function formatDecoderModeLabel(mode: 'hardware' | 'software' | 'unknown'): string {
+  if (mode === 'hardware') return 'Hardware (GPU)';
+  if (mode === 'software') return 'Software (CPU)';
+  return 'Indisponível';
+}
+
+function formatOriginLimitationShort(reason: string | null | undefined): string | null {
+  if (!reason || reason === 'none') return null;
+  if (reason === 'cpu') return 'CPU';
+  if (reason === 'bandwidth') return 'Rede / Banda';
+  if (reason === 'other') return 'Sistema / Encoder';
+  return reason;
+}
+
+function formatOriginBottleneckShort(
+  bottleneck: string | null | undefined,
+): string | null {
+  if (!bottleneck || bottleneck === 'unknown') return null;
+  if (bottleneck === 'none') return 'Sem gargalo';
+  if (bottleneck === 'capture') return 'Captura';
+  if (bottleneck === 'cpu-encode') return 'CPU Encode';
+  if (bottleneck === 'gpu-encode') return 'GPU Encode';
+  if (bottleneck === 'network') return 'Rede';
+  return null;
+}
+
+function formatAudioSampleAndChannels(
+  sampleRate: number | null,
+  channelCount: number | null,
+  stereoSignaled: boolean | null,
+): string {
+  const sr =
+    sampleRate !== null && sampleRate > 0
+      ? `${(sampleRate / 1000).toFixed(sampleRate % 1000 === 0 ? 0 : 1)} kHz`
+      : null;
+  const ch =
+    channelCount === 2
+      ? 'Estéreo (2 ch)'
+      : channelCount === 1
+        ? 'Mono (1 ch)'
+        : channelCount !== null && channelCount > 0
+          ? `${channelCount} ch`
+          : stereoSignaled === true
+            ? 'Estéreo (SDP)'
+            : null;
+  if (sr && ch) return `${sr} · ${ch}`;
+  return sr || ch || 'Indisponível';
+}
+
+function formatOriginSurfaceAndApm(audio?: OriginAudioTelemetry | null): string {
+  if (!audio) return 'Origem: Indisponível';
+  const surface =
+    audio.displaySurface === 'browser'
+      ? 'Guia do Chrome'
+      : audio.displaySurface === 'window'
+        ? 'Janela'
+        : audio.displaySurface === 'monitor'
+          ? 'Tela inteira'
+          : 'Origem indisp.';
+  const apm: string[] = [];
+  if (audio.echoCancellation !== null) {
+    apm.push(`AEC ${audio.echoCancellation ? 'Ativo' : 'Off'}`);
+  }
+  if (audio.noiseSuppression !== null) {
+    apm.push(`NS ${audio.noiseSuppression ? 'Ativo' : 'Off'}`);
+  }
+  if (audio.autoGainControl !== null) {
+    apm.push(`AGC ${audio.autoGainControl ? 'Ativo' : 'Off'}`);
+  }
+  return apm.length > 0 ? `${surface} · ${apm.join(' · ')}` : surface;
+}
+
+const QUALITY_OPTIONS: { value: ViewerQualityChoice; label: string }[] = [
+  { value: 'auto', label: 'Automático' },
+  { value: '480p', label: '480p' },
+  { value: '720p', label: '720p' },
+  { value: '1080p', label: '1080p' },
+  { value: '1440p', label: '2K' },
+];
+
+const FPS_OPTIONS: { value: ViewerFpsChoice; label: string }[] = [
+  { value: 'auto', label: 'Automático' },
+  { value: 30, label: '30 FPS' },
+  { value: 60, label: '60 FPS' },
+  { value: 90, label: '90 FPS' },
+  { value: 120, label: '120 FPS' },
+];
+
+function getConnectionLabel(
+  state: ConnectionState,
+  quality: ConnectionQuality,
+): { label: string; tone: 'ok' | 'warn' | 'err' } {
+  if (state === ConnectionState.Reconnecting) {
+    return { label: 'Reconectando...', tone: 'warn' };
+  }
+  if (state === ConnectionState.Connecting) {
+    return { label: 'Conectando...', tone: 'warn' };
+  }
+  if (state === ConnectionState.Disconnected) {
+    return { label: 'Desconectado', tone: 'err' };
+  }
+  if (quality === ConnectionQuality.Poor) {
+    return { label: 'Conexão instável', tone: 'warn' };
+  }
+  return { label: 'Conectado', tone: 'ok' };
+}
+
+function pubCapsSourceHeight(pub: RemoteTrackPublication | null): number {
+  const caps = inspectPublicationCapabilities(pub);
+  if (caps.sourceHeight && caps.sourceHeight > 0) return caps.sourceHeight;
+  const maxLayer = caps.layers.reduce((m, l) => Math.max(m, l.height), 0);
+  return maxLayer;
+}
+
+function getSourceMaxHeight(
+  streamInfo: PublicStream | null,
+  pub: RemoteTrackPublication | null,
+): number {
+  const presetCap = streamInfo?.quality
+    ? QUALITY_PRESETS[streamInfo.quality].height
+    : 0;
+  const pubH = pubCapsSourceHeight(pub);
+  const capHeight =
+    streamInfo?.actualHeight && streamInfo.actualHeight > 0
+      ? streamInfo.actualHeight
+      : 0;
+  const reported = Math.max(pubH, capHeight) || presetCap || 1080;
+
+  if (presetCap > 0) {
+    return Math.min(reported, presetCap);
+  }
+  return reported;
+}
+
+function getSourceMaxFps(streamInfo: PublicStream | null): number {
+  if (!streamInfo) return 60;
+  const configured = streamInfo.fps;
+  const actual = streamInfo.actualFps;
+  if (actual && actual > 0) {
+    return Math.min(actual, configured);
+  }
+  return configured || 60;
+}
+
+const PLAYER_SCALE_STEPS = [70, 85, 100, 115, 130] as const;
+type PlayerScalePercent = (typeof PLAYER_SCALE_STEPS)[number];
+
+export function WatchView({
+  roomName,
+  initialJoinResponse,
+  streamMode,
+  defaultMuted = false,
+  miniBlackHotkey = DEFAULT_MINI_BLACK_HOTKEY,
+  shortcutMap,
+  onRegisterShortcutHandlers,
+  onOpenAccount,
+  onBackHome,
+}: WatchViewProps) {
+  const resolvedStreamMode: StreamMode =
+    streamMode ??
+    initialJoinResponse?.stream.streamMode ??
+    (roomName.startsWith('bsg-') ? 'guest-private' : 'friends');
+  const [streamInfo, setStreamInfo] = useState<PublicStream | null>(
+    initialJoinResponse?.stream ?? null,
+  );
+  const [videoTrack, setVideoTrack] = useState<RemoteTrack | null>(null);
+  const [audioTrack, setAudioTrack] = useState<RemoteTrack | null>(null);
+  const [videoPub, setVideoPub] = useState<RemoteTrackPublication | null>(null);
+  const [pubCaps, setPubCaps] = useState<PublicationLayerCapabilities>(() =>
+    inspectPublicationCapabilities(null),
+  );
+
+  const [selectedQuality, setSelectedQuality] =
+    useState<ViewerQualityChoice>('auto');
+  const [selectedFps, setSelectedFps] = useState<ViewerFpsChoice>('auto');
+
+  const [connectionState, setConnectionState] = useState<ConnectionState>(
+    ConnectionState.Connecting,
+  );
+  const [connectionQuality, setConnectionQuality] = useState<ConnectionQuality>(
+    ConnectionQuality.Unknown,
+  );
+  const [canPlaybackAudio, setCanPlaybackAudio] = useState(true);
+  const [audioUnlockTrigger, setAudioUnlockTrigger] = useState(0);
+  const [videoRecoveryTrigger, setVideoRecoveryTrigger] = useState(0);
+  const [isRecoveringVideo, setIsRecoveringVideo] = useState(false);
+  const [videoRecoveryEvents, setVideoRecoveryEvents] = useState<VideoRecoveryEvent[]>([]);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(defaultMuted);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [theaterMode, setTheaterMode] = useState(false);
+  const [controlsHidden, setControlsHidden] = useState(false);
+  const [playerScalePercent, setPlayerScalePercent] =
+    useState<PlayerScalePercent>(100);
+  const [localPaused, setLocalPaused] = useState(false);
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+  const [miniPlayerMode, setMiniPlayerMode] = useState<
+    'none' | 'document-pip' | 'video-pip' | 'in-app' | 'electron-overlay'
+  >('none');
+
+  const [requiresCodePrompt, setRequiresCodePrompt] = useState(false);
+  const [submittedAccessCode, setSubmittedAccessCode] = useState<string>('');
+  const [accessCodeInput, setAccessCodeInput] = useState('');
+  const [accessCodeError, setAccessCodeError] = useState<string | null>(null);
+  const [hostTemporarilyOffline, setHostTemporarilyOffline] = useState(false);
+  const [isSourceVideoPaused, setIsSourceVideoPaused] = useState(false);
+
+  const [receivedStats, setReceivedStats] =
+    useState<ReceivedStats>(EMPTY_RECEIVED_STATS);
+  const [viewerAudioStats, setViewerAudioStats] =
+    useState<ViewerAudioTelemetry | null>(null);
+  const [limitationNotice, setLimitationNotice] = useState<string | null>(null);
+  const [activeTransport, setActiveTransport] = useState<StreamTransport>(
+    initialJoinResponse?.transport ??
+      initialJoinResponse?.stream.transport ??
+      'livekit',
+  );
+  const [p2pTelemetry, setP2pTelemetry] =
+    useState<P2PSessionTelemetry | null>(null);
+  const [p2pReconnectNotice, setP2pReconnectNotice] = useState<string | null>(
+    null,
+  );
+
+  const [endedReason, setEndedReason] = useState<string | null>(null);
+  const [requiresAuthNotice, setRequiresAuthNotice] = useState(false);
+
+  const [docPipContainer, setDocPipContainer] = useState<HTMLElement | null>(null);
+  const stageWrapperRef = useRef<HTMLDivElement | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const docPipWindowRef = useRef<DocumentPiPWindowLike | null>(null);
+  const docPipVideoElRef = useRef<HTMLVideoElement | null>(null);
+  const pipKeyActionsRef = useRef<{
+    togglePlayPause: () => void;
+    toggleMute: () => void;
+  }>({
+    togglePlayPause: () => {},
+    toggleMute: () => {},
+  });
+  const initialJoinRef = useRef<JoinStreamResponse | undefined>(
+    initialJoinResponse,
+  );
+  const miniPlayerModeRef = useRef(miniPlayerMode);
+  miniPlayerModeRef.current = miniPlayerMode;
+  const roomRef = useRef<Room | null>(null);
+  const p2pSessionRef = useRef<P2PRoomSession | null>(null);
+  const p2pReconnectAttemptsRef = useRef<number>(0);
+  const p2pReconnectTimerRef = useRef<number | null>(null);
+  const viewerIdentityRef = useRef<string | null>(null);
+  const videoTrackRef = useRef<RemoteTrack | null>(null);
+  const audioTrackRef = useRef<RemoteTrack | null>(null);
+  const videoPubRef = useRef<RemoteTrackPublication | null>(null);
+  const connectionQualityRef = useRef<ConnectionQuality>(
+    ConnectionQuality.Unknown,
+  );
+  const adaptiveControllerRef = useRef<AdvancedViewerAdaptiveController>(
+    new AdvancedViewerAdaptiveController(),
+  );
+  const blackNetworkEngineRef = useRef<BlackNetworkEngine>(
+    new BlackNetworkEngine(),
+  );
+  const layerRecoveryControllerRef = useRef<BlackViewerLayerRecoveryController>(
+    new BlackViewerLayerRecoveryController(),
+  );
+  const decodeCapsRef = useRef<ViewerDecodeCapabilitiesReport | null>(null);
+  const internalTelemetryRef = useRef<ViewerInternalTelemetry | null>(null);
+  const viewerAudioPrevRef = useRef<ViewerAudioPrevSnapshot | null>(null);
+  const viewerAudioStatsRef = useRef<ViewerAudioTelemetry | null>(null);
+  const rvfcFramesRef = useRef<number>(0);
+  const stageSizeRef = useRef<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const isFullscreenRef = useRef<boolean>(false);
+  const wasFullscreenBeforeMiniRef = useRef<boolean>(false);
+  const streamInfoRef = useRef<PublicStream | null>(null);
+  const selectedQualityRef = useRef<ViewerQualityChoice>(selectedQuality);
+  const selectedFpsRef = useRef<ViewerFpsChoice>(selectedFps);
+  const volumeRef = useRef<number>(volume);
+  const mutedRef = useRef<boolean>(muted);
+  const localPausedRef = useRef<boolean>(localPaused);
+  const connectionStateRef = useRef<ConnectionState>(connectionState);
+  const requiresCodePromptRef = useRef<boolean>(requiresCodePrompt);
+  const endedReasonRef = useRef<string | null>(endedReason);
+  const miniBlackHotkeyRef = useRef<OverlayHotkeyConfig>(miniBlackHotkey);
+  const shortcutMapRef = useRef<ShortcutMap | undefined>(shortcutMap);
+  const videoRecoveryEventsRef = useRef<VideoRecoveryEvent[]>([]);
+  const stalledSinceRef = useRef<number | null>(null);
+  const recoveryAttemptCountRef = useRef<number>(0);
+  const lastRecoveryAtRef = useRef<number>(0);
+  const consecutiveHealthyTicksRef = useRef<number>(0);
+  const isSourceVideoPausedRef = useRef<boolean>(false);
+  const continuityGuardRef = useRef<VideoContinuityGuard>(
+    new VideoContinuityGuard(),
+  );
+  const sourcePauseGraceTimerRef = useRef<number | null>(null);
+  const [, setContinuityTick] = useState(0);
+  const lastSentPubPrefsRef = useRef<PublicationPreferenceSnapshot>({
+    trackSid: null,
+    quality: null,
+    fpsCap: null,
+  });
+
+  streamInfoRef.current = streamInfo;
+  selectedQualityRef.current = selectedQuality;
+  selectedFpsRef.current = selectedFps;
+  isFullscreenRef.current = isFullscreen;
+  volumeRef.current = volume;
+  mutedRef.current = muted;
+  localPausedRef.current = localPaused;
+  connectionStateRef.current = connectionState;
+  requiresCodePromptRef.current = requiresCodePrompt;
+  endedReasonRef.current = endedReason;
+  miniBlackHotkeyRef.current = miniBlackHotkey;
+  shortcutMapRef.current = shortcutMap;
+  isSourceVideoPausedRef.current = isSourceVideoPaused;
+
+  const bumpContinuityUi = useCallback(() => {
+    setContinuityTick((t) => t + 1);
+  }, []);
+
+  const clearSourcePauseGraceTimer = useCallback(() => {
+    if (sourcePauseGraceTimerRef.current !== null) {
+      window.clearTimeout(sourcePauseGraceTimerRef.current);
+      sourcePauseGraceTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleSourceVideoPaused = useCallback(
+    (cause: InterruptionCause, detail?: string | null) => {
+      continuityGuardRef.current.beginInterruption({
+        cause,
+        detail: detail ?? null,
+      });
+      bumpContinuityUi();
+      if (isSourceVideoPausedRef.current || sourcePauseGraceTimerRef.current !== null) {
+        return;
+      }
+      // Grace period (2.5s) prevents flashing "Vídeo pausado temporariamente" on brief WebRTC packet jitter
+      sourcePauseGraceTimerRef.current = window.setTimeout(() => {
+        sourcePauseGraceTimerRef.current = null;
+        setIsSourceVideoPaused(true);
+        bumpContinuityUi();
+      }, 2_500);
+    },
+    [bumpContinuityUi],
+  );
+
+  const clearSourceVideoPaused = useCallback(() => {
+    clearSourcePauseGraceTimer();
+    setIsSourceVideoPaused(false);
+  }, [clearSourcePauseGraceTimer]);
+
+  const pushRecoveryEvent = useCallback((event: VideoRecoveryEvent) => {
+    const next = [event, ...videoRecoveryEventsRef.current].slice(0, 12);
+    videoRecoveryEventsRef.current = next;
+    setVideoRecoveryEvents(next);
+  }, []);
+
+  const markPendingRecoveriesResolved = useCallback((now = Date.now()) => {
+    let changed = false;
+    const next = videoRecoveryEventsRef.current.map((ev) => {
+      if (ev.status === 'retrying') {
+        changed = true;
+        return {
+          ...ev,
+          status: 'recovered' as const,
+          recoveredAt: now,
+          durationMs: Math.max(0, now - ev.timestamp),
+        };
+      }
+      return ev;
+    });
+    if (changed) {
+      videoRecoveryEventsRef.current = next;
+      setVideoRecoveryEvents(next);
+    }
+    const activeBefore = continuityGuardRef.current.getActiveInterruption();
+    resolveStreamLifecycleEvents({
+      role: 'viewer',
+      roomName,
+      categories: ['black-screen', 'interruption'],
+      resolvedAt: now,
+      recoveryAttempts: activeBefore?.recoveryAttempts,
+      classification: 'temporary-interruption',
+      recoverySucceeded: true,
+    });
+    stalledSinceRef.current = null;
+    recoveryAttemptCountRef.current = 0;
+    setIsRecoveringVideo(false);
+  }, [roomName]);
+
+  const handleValidFrameRendered = useCallback(() => {
+    const now = Date.now();
+    const hadRenderedBefore = continuityGuardRef.current.hasRenderedValidFrame();
+    const completed = continuityGuardRef.current.markValidFrameRendered(now);
+    clearSourcePauseGraceTimer();
+    if (isSourceVideoPausedRef.current) {
+      setIsSourceVideoPaused(false);
+    }
+    if (completed) {
+      resolveStreamLifecycleEvents({
+        role: 'viewer',
+        roomName,
+        categories: ['interruption', 'black-screen', 'reconnect', 'track-lifecycle'],
+        resolvedAt: now,
+        recoveryAttempts: completed.recoveryAttempts,
+        classification: 'temporary-interruption',
+        recoverySucceeded: true,
+      });
+      recordStreamLifecycleEvent({
+        role: 'viewer',
+        roomName,
+        transport: p2pSessionRef.current ? 'p2p' : 'livekit',
+        category: 'recovery',
+        event: 'video-frame-restored',
+        reason: completed.cause,
+        detail: completed.detail,
+        startedAt: completed.startedAt,
+        timestamp: now,
+        resolvedAt: now,
+        durationMs: completed.recoveryTimeMs,
+        recoveryAttempts: completed.recoveryAttempts,
+        classification: 'temporary-interruption',
+        recoverySucceeded: true,
+      });
+      markPendingRecoveriesResolved(now);
+      bumpContinuityUi();
+    } else if (!hadRenderedBefore) {
+      bumpContinuityUi();
+    }
+  }, [
+    roomName,
+    clearSourcePauseGraceTimer,
+    markPendingRecoveriesResolved,
+    bumpContinuityUi,
+  ]);
+
+  const handleVideoElement = useCallback((el: HTMLVideoElement | null) => {
+    videoElRef.current = el;
+  }, []);
+
+  const handleAudioElement = useCallback((el: HTMLAudioElement | null) => {
+    audioElRef.current = el;
+  }, []);
+
+  useEffect(() => {
+    videoTrackRef.current = videoTrack;
+    adaptiveControllerRef.current.resetTelemetryHistory();
+  }, [videoTrack]);
+
+  useEffect(() => {
+    audioTrackRef.current = audioTrack;
+    viewerAudioPrevRef.current = null;
+    if (!audioTrack) {
+      viewerAudioStatsRef.current = null;
+      setViewerAudioStats(null);
+    }
+  }, [audioTrack]);
+
+  useEffect(() => {
+    videoPubRef.current = videoPub;
+    setPubCaps(inspectPublicationCapabilities(videoPub));
+  }, [videoPub]);
+
+  const applyPreferencesToPublication = useCallback(
+    (
+      pub: RemoteTrackPublication | null,
+      qualityChoice: ViewerQualityChoice,
+      fpsChoice: ViewerFpsChoice,
+      forceSend = false,
+    ) => {
+      if (!pub || !pub.isSubscribed) return;
+
+      const controller = adaptiveControllerRef.current;
+      const caps = inspectPublicationCapabilities(pub);
+      const mapManualFpsCap = (choice: ViewerFpsChoice): FpsCapValue =>
+        choice === 30 || choice === 60 || choice === 90 || choice === 120
+          ? choice
+          : 0;
+
+      let targetQuality: VideoQuality;
+      let appliedAutoQuality: VideoQuality | null = null;
+      let appliedAutoFps: FpsCapValue | null = null;
+
+      if (qualityChoice === 'auto') {
+        if (caps.hasSimulcast) {
+          const viewportCap = resolveViewportQualityCap({
+            stageWidth: stageSizeRef.current.width,
+            stageHeight: stageSizeRef.current.height,
+            devicePixelRatio:
+              typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+            isFullscreen: isFullscreenRef.current,
+            availableQualities: caps.availableQualities,
+          });
+          targetQuality = Math.min(
+            controller.getCurrentTier(),
+            viewportCap,
+          ) as VideoQuality;
+          appliedAutoQuality = targetQuality;
+        } else {
+          targetQuality = VideoQuality.HIGH;
+          appliedAutoQuality = VideoQuality.HIGH;
+        }
+      } else {
+        const resolved = resolveLayerForQualityChoice(qualityChoice, caps, {
+          sourceMaxHeight: getSourceMaxHeight(streamInfoRef.current, pub),
+        });
+        targetQuality = resolved.targetQuality;
+        controller.resetManualOverride(
+          resolved.targetQuality,
+          fpsChoice === 'auto'
+            ? controller.getCurrentFpsCap()
+            : mapManualFpsCap(fpsChoice),
+        );
+      }
+
+      const targetFpsCap: FpsCapValue =
+        fpsChoice === 'auto' ? controller.getCurrentFpsCap() : fpsChoice;
+      if (fpsChoice === 'auto') {
+        appliedAutoFps = targetFpsCap;
+      } else if (qualityChoice === 'auto') {
+        controller.resetManualOverride(
+          appliedAutoQuality ?? controller.getCurrentTier(),
+          mapManualFpsCap(fpsChoice),
+        );
+      }
+
+      const nextSnapshot: PublicationPreferenceSnapshot = {
+        trackSid: pub.trackSid ?? null,
+        quality: targetQuality,
+        fpsCap: targetFpsCap,
+      };
+      const diff = diffPublicationPreferences(
+        lastSentPubPrefsRef.current,
+        nextSnapshot,
+      );
+
+      if (forceSend || diff.qualityChanged) {
+        pub.setVideoQuality(targetQuality);
+      }
+      if (forceSend || diff.fpsChanged) {
+        pub.setVideoFPS(targetFpsCap);
+      }
+      lastSentPubPrefsRef.current = nextSnapshot;
+
+      if (qualityChoice === 'auto' || fpsChoice === 'auto') {
+        controller.syncAppliedPreferences(
+          qualityChoice === 'auto' ? appliedAutoQuality : null,
+          fpsChoice === 'auto' ? appliedAutoFps : null,
+        );
+      }
+
+      setLimitationNotice(
+        diagnoseViewerPlaybackLimitation({
+          selectedQuality: qualityChoice,
+          selectedFps: fpsChoice,
+          sourceMaxHeight: getSourceMaxHeight(streamInfoRef.current, pub),
+          sourceMaxFps: getSourceMaxFps(streamInfoRef.current),
+          pubCaps: caps,
+          telemetry: internalTelemetryRef.current,
+          originDiagnostics: streamInfoRef.current?.originDiagnostics ?? null,
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleSelectQuality = useCallback(
+    (next: ViewerQualityChoice) => {
+      if (next === 'auto' && selectedQualityRef.current !== 'auto') {
+        adaptiveControllerRef.current.resetToAuto(true, false);
+      }
+      selectedQualityRef.current = next;
+      setSelectedQuality(next);
+      if (videoPubRef.current) {
+        applyPreferencesToPublication(
+          videoPubRef.current,
+          next,
+          selectedFpsRef.current,
+          true,
+        );
+      }
+    },
+    [applyPreferencesToPublication],
+  );
+
+  const handleSelectFps = useCallback(
+    (next: ViewerFpsChoice) => {
+      if (next === 'auto' && selectedFpsRef.current !== 'auto') {
+        adaptiveControllerRef.current.resetToAuto(false, true);
+      }
+      selectedFpsRef.current = next;
+      setSelectedFps(next);
+      if (videoPubRef.current) {
+        applyPreferencesToPublication(
+          videoPubRef.current,
+          selectedQualityRef.current,
+          next,
+          true,
+        );
+      }
+    },
+    [applyPreferencesToPublication],
+  );
+
+  const pubCapsSignature = `${pubCaps.hasSimulcast ? 1 : 0}:${pubCaps.sourceHeight ?? ''}:${pubCaps.layers.map((l) => `${l.quality}-${l.height}`).join(',')}`;
+
+  useEffect(() => {
+    applyPreferencesToPublication(videoPub, selectedQuality, selectedFps);
+  }, [
+    videoPub,
+    videoTrack,
+    pubCapsSignature,
+    streamInfo?.quality,
+    streamInfo?.fps,
+    selectedQuality,
+    selectedFps,
+    applyPreferencesToPublication,
+  ]);
+
+  // Refresh limitation notice on origin telemetry updates without spamming SFU preferences
+  useEffect(() => {
+    const pub = videoPubRef.current;
+    if (!pub || !pub.isSubscribed) return;
+    setLimitationNotice(
+      diagnoseViewerPlaybackLimitation({
+        selectedQuality: selectedQualityRef.current,
+        selectedFps: selectedFpsRef.current,
+        sourceMaxHeight: getSourceMaxHeight(streamInfo, pub),
+        sourceMaxFps: getSourceMaxFps(streamInfo),
+        pubCaps: inspectPublicationCapabilities(pub),
+        telemetry: internalTelemetryRef.current,
+        originDiagnostics: streamInfo?.originDiagnostics ?? null,
+      }),
+    );
+  }, [streamInfo]);
+
+  // Keep origin metadata synced live and react immediately to stream end or unfriend revocation
+  useEffect(() => {
+    let active = true;
+    const sub = subscribeStreamEvents({
+      onEvent: (event: StreamServerEvent) => {
+        if (!active) return;
+        if (event.type === 'streams:snapshot') {
+          const match = event.streams.find((s) => s.roomName === roomName);
+          if (match) setStreamInfo(match);
+        } else if (
+          (event.type === 'stream:started' || event.type === 'stream:updated') &&
+          event.stream.roomName === roomName
+        ) {
+          setStreamInfo(event.stream);
+        } else if (
+          event.type === 'stream:revoked' &&
+          event.roomName === roomName
+        ) {
+          if (p2pReconnectTimerRef.current !== null) {
+            window.clearTimeout(p2pReconnectTimerRef.current);
+            p2pReconnectTimerRef.current = null;
+          }
+          setP2pReconnectNotice(null);
+          videoTrackRef.current = null;
+          audioTrackRef.current = null;
+          setVideoTrack(null);
+          setAudioTrack(null);
+          if (p2pSessionRef.current) {
+            void p2pSessionRef.current.disconnect(false);
+            p2pSessionRef.current = null;
+          }
+          if (roomRef.current) {
+            void roomRef.current.disconnect(true);
+            roomRef.current = null;
+          }
+          setConnectionState(ConnectionState.Disconnected);
+          const revokeMsg =
+            event.reason ||
+            'Seu acesso a esta transmissão foi encerrado porque a amizade foi removida.';
+          const nowRevoke = Date.now();
+          const lostRevoke = continuityGuardRef.current.markStreamPermanentlyEnded(
+            revokeMsg,
+            nowRevoke,
+          );
+          recordStreamLifecycleEvent({
+            role: 'viewer',
+            roomName,
+            transport: p2pSessionRef.current ? 'p2p' : 'livekit',
+            category: 'interruption',
+            event: 'sse-stream-revoked',
+            reason: revokeMsg,
+            startedAt: lostRevoke.startedAt,
+            timestamp: nowRevoke,
+            resolvedAt: nowRevoke,
+            durationMs: lostRevoke.recoveryTimeMs,
+            recoveryAttempts: lostRevoke.recoveryAttempts,
+            classification: 'permanent-loss',
+            recoverySucceeded: false,
+          });
+          clearSourcePauseGraceTimer();
+          bumpContinuityUi();
+          setEndedReason(revokeMsg);
+        } else if (
+          event.type === 'stream:ended' &&
+          event.roomName === roomName
+        ) {
+          const endMsg = 'O transmissor encerrou a transmissão.';
+          const nowEnd = Date.now();
+          const lostEnd = continuityGuardRef.current.markStreamPermanentlyEnded(
+            'sse-stream-ended',
+            nowEnd,
+          );
+          recordStreamLifecycleEvent({
+            role: 'viewer',
+            roomName,
+            transport: p2pSessionRef.current ? 'p2p' : 'livekit',
+            category: 'interruption',
+            event: 'sse-stream-ended',
+            reason: endMsg,
+            startedAt: lostEnd.startedAt,
+            timestamp: nowEnd,
+            resolvedAt: nowEnd,
+            durationMs: lostEnd.recoveryTimeMs,
+            recoveryAttempts: lostEnd.recoveryAttempts,
+            classification: 'permanent-loss',
+            recoverySucceeded: false,
+          });
+          clearSourcePauseGraceTimer();
+          bumpContinuityUi();
+          setEndedReason((prev) => prev || endMsg);
+        }
+      },
+    });
+
+    return () => {
+      active = false;
+      sub.close();
+    };
+  }, [roomName, bumpContinuityUi, clearSourcePauseGraceTimer]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let room: Room | null = null;
+    let hostGraceTimer: number | null = null;
+    let onlineReconnectHandler: (() => void) | null = null;
+    let onlineDebounceTimer: number | null = null;
+
+    const markPermanentLossAndEnd = (
+      reason: string,
+      transport: 'livekit' | 'p2p',
+      eventName: string,
+      detail?: string | null,
+    ) => {
+      clearSourcePauseGraceTimer();
+      const now = Date.now();
+      const lost = continuityGuardRef.current.markStreamPermanentlyEnded(
+        detail ?? reason,
+        now,
+      );
+      resolveStreamLifecycleEvents({
+        role: 'viewer',
+        roomName,
+        categories: ['interruption', 'black-screen', 'reconnect', 'track-lifecycle'],
+        resolvedAt: now,
+        recoveryAttempts: lost.recoveryAttempts,
+        classification: 'permanent-loss',
+        recoverySucceeded: false,
+      });
+      recordStreamLifecycleEvent({
+        role: 'viewer',
+        roomName,
+        transport,
+        category: 'interruption',
+        event: eventName,
+        reason,
+        detail: detail ?? null,
+        startedAt: lost.startedAt,
+        timestamp: now,
+        resolvedAt: now,
+        durationMs: lost.recoveryTimeMs,
+        recoveryAttempts: lost.recoveryAttempts,
+        classification: 'permanent-loss',
+        recoverySucceeded: false,
+      });
+      bumpContinuityUi();
+      setEndedReason(reason);
+    };
+
+    async function connectViewer() {
+      try {
+        continuityGuardRef.current.resetForNewSession();
+        clearSourcePauseGraceTimer();
+        setEndedReason(null);
+        setAccessCodeError(null);
+        setConnectionState(ConnectionState.Connecting);
+        bumpContinuityUi();
+
+        const decodeCapsPromise = detectViewerDecodeCapabilities()
+          .then((caps) => {
+            decodeCapsRef.current = caps;
+            return caps;
+          })
+          .catch(() => null);
+
+        const prejoined = initialJoinRef.current;
+        initialJoinRef.current = undefined;
+        const joinRes =
+          prejoined && prejoined.stream.roomName === roomName
+            ? prejoined
+            : await joinStreamSession(
+                roomName,
+                submittedAccessCode || undefined,
+                resolvedStreamMode,
+              );
+
+        if (cancelled) {
+          leaveStreamSession(roomName, joinRes.viewerIdentity, resolvedStreamMode);
+          return;
+        }
+
+        setRequiresCodePrompt(false);
+        viewerIdentityRef.current = joinRes.viewerIdentity;
+        setStreamInfo(joinRes.stream);
+        const resolvedTransport: StreamTransport =
+          joinRes.transport ?? joinRes.stream.transport ?? 'livekit';
+        setActiveTransport(resolvedTransport);
+        setP2pTelemetry(null);
+
+        if (resolvedTransport === 'p2p' && joinRes.p2p) {
+          const MAX_P2P_AUTO_RECONNECTS = 3;
+
+          const clearPendingAutoReconnect = () => {
+            if (p2pReconnectTimerRef.current !== null) {
+              window.clearTimeout(p2pReconnectTimerRef.current);
+              p2pReconnectTimerRef.current = null;
+            }
+            if (onlineDebounceTimer !== null) {
+              window.clearTimeout(onlineDebounceTimer);
+              onlineDebounceTimer = null;
+            }
+            if (onlineReconnectHandler) {
+              window.removeEventListener('online', onlineReconnectHandler);
+              onlineReconnectHandler = null;
+            }
+          };
+
+          const scheduleOrFailP2P = (msg: string) => {
+            if (cancelled) return;
+            // Do not tear down an active P2P session that already recovered a peer link
+            if (
+              p2pSessionRef.current &&
+              p2pSessionRef.current.getConnectedPeerCount() > 0
+            ) {
+              return;
+            }
+            if (p2pReconnectAttemptsRef.current < MAX_P2P_AUTO_RECONNECTS) {
+              p2pReconnectAttemptsRef.current += 1;
+              const attempt = p2pReconnectAttemptsRef.current;
+              const interruption = continuityGuardRef.current.beginInterruption({
+                cause: 'ice-restart',
+                detail: msg,
+              });
+              const attemptCount = continuityGuardRef.current.recordRecoveryAttempt();
+              bumpContinuityUi();
+              recordStreamLifecycleEvent({
+                role: 'viewer',
+                roomName,
+                transport: 'p2p',
+                category: 'reconnect',
+                event: 'p2p-viewer-reconnect-scheduled',
+                reason: `attempt-${attempt}-of-${MAX_P2P_AUTO_RECONNECTS}`,
+                detail: msg,
+                startedAt: interruption.startedAt,
+                recoveryAttempts: attemptCount,
+                classification: 'active-recovery',
+              });
+              setConnectionState(ConnectionState.Reconnecting);
+              setP2pReconnectNotice(
+                `Instabilidade na conexão WebRTC P2P — reconectando automaticamente (tentativa ${attempt}/${MAX_P2P_AUTO_RECONNECTS})...`,
+              );
+              clearPendingAutoReconnect();
+              const triggerReconnectNow = () => {
+                clearPendingAutoReconnect();
+                if (cancelled) return;
+                // Abort destructive reconnectNonce bump if in-place ICE restart already succeeded
+                if (
+                  p2pSessionRef.current &&
+                  p2pSessionRef.current.getConnectedPeerCount() > 0
+                ) {
+                  p2pReconnectAttemptsRef.current = 0;
+                  setP2pReconnectNotice(null);
+                  setConnectionState(ConnectionState.Connected);
+                  return;
+                }
+                setReconnectNonce((n) => n + 1);
+              };
+              onlineReconnectHandler = () => {
+                if (onlineDebounceTimer !== null) {
+                  window.clearTimeout(onlineDebounceTimer);
+                }
+                // Wait 1.5s after network 'online' event so in-place ICE restart gets priority first
+                onlineDebounceTimer = window.setTimeout(() => {
+                  onlineDebounceTimer = null;
+                  triggerReconnectNow();
+                }, 1_500);
+              };
+              window.addEventListener('online', onlineReconnectHandler, { once: true });
+              p2pReconnectTimerRef.current = window.setTimeout(
+                triggerReconnectNow,
+                computeP2pReconnectBackoffMs(attempt),
+              );
+            } else {
+              clearPendingAutoReconnect();
+              setP2pReconnectNotice(null);
+              setConnectionState(ConnectionState.Disconnected);
+              markPermanentLossAndEnd(
+                msg,
+                'p2p',
+                'p2p-viewer-reconnect-exhausted',
+                'max-reconnect-attempts-reached',
+              );
+            }
+          };
+
+          const p2p = new P2PRoomSession({
+            roomName,
+            bootstrap: joinRes.p2p,
+            callbacks: {
+              onConnectionStateChange: (state) => {
+                if (cancelled) return;
+                if (state === 'connected') {
+                  p2pReconnectAttemptsRef.current = 0;
+                  clearPendingAutoReconnect();
+                  setP2pReconnectNotice(null);
+                  setConnectionState(ConnectionState.Connected);
+                  const activeInt = continuityGuardRef.current.getActiveInterruption();
+                  const now = Date.now();
+                  resolveStreamLifecycleEvents({
+                    role: 'viewer',
+                    roomName,
+                    categories: ['reconnect', 'interruption'],
+                    resolvedAt: now,
+                    recoveryAttempts: activeInt?.recoveryAttempts,
+                    classification: 'temporary-interruption',
+                    recoverySucceeded: true,
+                  });
+                  recordStreamLifecycleEvent({
+                    role: 'viewer',
+                    roomName,
+                    transport: 'p2p',
+                    category: 'recovery',
+                    event: 'p2p-viewer-connected',
+                    reason: 'p2p-state-connected',
+                    startedAt: activeInt?.startedAt ?? now,
+                    timestamp: now,
+                    resolvedAt: now,
+                    durationMs: activeInt ? Math.max(0, now - activeInt.startedAt) : 0,
+                    recoveryAttempts: activeInt?.recoveryAttempts ?? 0,
+                    classification: 'temporary-interruption',
+                    recoverySucceeded: true,
+                  });
+                  const el = videoElRef.current;
+                  if (el && el.videoWidth > 0 && el.videoHeight > 0 && el.readyState >= 2 && !el.paused) {
+                    handleValidFrameRendered();
+                  } else {
+                    bumpContinuityUi();
+                  }
+                } else if (state === 'reconnecting') {
+                  const intr = continuityGuardRef.current.beginInterruption({
+                    cause: 'ice-disconnected',
+                    detail: 'p2p-state-reconnecting',
+                  });
+                  bumpContinuityUi();
+                  setConnectionState(ConnectionState.Reconnecting);
+                  recordStreamLifecycleEvent({
+                    role: 'viewer',
+                    roomName,
+                    transport: 'p2p',
+                    category: 'reconnect',
+                    event: 'p2p-viewer-reconnecting',
+                    reason: 'p2p-state-reconnecting',
+                    startedAt: intr.startedAt,
+                    classification: 'active-recovery',
+                  });
+                } else if (state === 'connecting') {
+                  setConnectionState(ConnectionState.Connecting);
+                } else {
+                  setConnectionState(ConnectionState.Disconnected);
+                  if (state === 'failed') {
+                    const intr = continuityGuardRef.current.beginInterruption({
+                      cause: 'ice-restart',
+                      detail: 'p2p-state-failed',
+                    });
+                    bumpContinuityUi();
+                    recordStreamLifecycleEvent({
+                      role: 'viewer',
+                      roomName,
+                      transport: 'p2p',
+                      category: 'interruption',
+                      event: 'p2p-viewer-failed',
+                      reason: 'p2p-state-failed',
+                      startedAt: intr.startedAt,
+                      classification: 'active-recovery',
+                    });
+                  }
+                }
+              },
+              onRouteTransition: (ev) => {
+                if (cancelled) return;
+                recordRouteTransition({
+                  role: 'viewer',
+                  roomName,
+                  peerId: ev.remotePeerId,
+                  fromTransport: ev.fromTransport,
+                  toTransport: ev.toTransport,
+                  fromCandidateType: ev.fromCandidateType,
+                  toCandidateType: ev.toCandidateType,
+                  iceState: ev.iceState,
+                  usingRelayFallback: ev.usingRelayFallback,
+                  reason: ev.reason,
+                });
+              },
+              onRemoteTrack: ({ remotePeerId, kind, track, pc }) => {
+                if (cancelled) return;
+                p2pReconnectAttemptsRef.current = 0;
+                clearPendingAutoReconnect();
+                setP2pReconnectNotice(null);
+                if (hostGraceTimer !== null) {
+                  window.clearTimeout(hostGraceTimer);
+                  hostGraceTimer = null;
+                }
+                setHostTemporarilyOffline(false);
+
+                const adapted = createP2PRemoteTrackAdapter({
+                  mediaStreamTrack: track,
+                  sid: `p2p-${remotePeerId}-${kind}-${track.id}`,
+                  kind,
+                  getPeerConnection: () => pc,
+                }) as unknown as RemoteTrack;
+
+                if (kind === 'video') {
+                  videoTrackRef.current = adapted;
+                  if (track.muted) {
+                    scheduleSourceVideoPaused('track-muted', `p2p-${track.id}`);
+                  } else {
+                    clearSourceVideoPaused();
+                  }
+                  setVideoTrack(adapted);
+                  track.onmute = () => {
+                    if (!cancelled) {
+                      scheduleSourceVideoPaused('track-muted', `p2p-${track.id}`);
+                    }
+                  };
+                  track.onunmute = () => {
+                    if (!cancelled) {
+                      clearSourceVideoPaused();
+                      const el = videoElRef.current;
+                      if (el && el.paused && !localPausedRef.current) {
+                        el.play().catch(() => {});
+                      }
+                      if (
+                        el &&
+                        el.videoWidth > 0 &&
+                        el.videoHeight > 0 &&
+                        el.readyState >= 2 &&
+                        !el.paused
+                      ) {
+                        handleValidFrameRendered();
+                      }
+                    }
+                  };
+                } else if (kind === 'audio') {
+                  audioTrackRef.current = adapted;
+                  setAudioTrack(adapted);
+                  if (audioElRef.current && !mutedRef.current) {
+                    void audioElRef.current.play().catch(() => {
+                      setCanPlaybackAudio(false);
+                    });
+                  }
+                }
+              },
+              onRemotePeerLeft: (remotePeerId) => {
+                if (cancelled) return;
+                const intr = continuityGuardRef.current.beginInterruption({
+                  cause: 'p2p-peer-left',
+                  detail: remotePeerId,
+                });
+                bumpContinuityUi();
+                recordStreamLifecycleEvent({
+                  role: 'viewer',
+                  roomName,
+                  transport: 'p2p',
+                  category: 'interruption',
+                  event: 'p2p-remote-peer-left',
+                  reason: 'host-peer-disconnected',
+                  detail: remotePeerId,
+                  startedAt: intr.startedAt,
+                  classification: 'active-recovery',
+                });
+                if (p2p.getConnectedPeerCount() === 0) {
+                  videoTrackRef.current = null;
+                  audioTrackRef.current = null;
+                  setVideoTrack(null);
+                  setAudioTrack(null);
+                  setHostTemporarilyOffline(true);
+                  // Never let a truly gone P2P host keep the viewer stuck forever
+                  if (hostGraceTimer !== null) {
+                    window.clearTimeout(hostGraceTimer);
+                  }
+                  hostGraceTimer = window.setTimeout(() => {
+                    hostGraceTimer = null;
+                    if (!cancelled && p2p.getConnectedPeerCount() === 0) {
+                      markPermanentLossAndEnd(
+                        'O transmissor desconectou e a transmissão foi encerrada.',
+                        'p2p',
+                        'p2p-host-grace-expired',
+                        remotePeerId,
+                      );
+                    }
+                  }, 48_000);
+                }
+              },
+              onRoomEnded: () => {
+                if (cancelled) return;
+                if (hostGraceTimer !== null) {
+                  window.clearTimeout(hostGraceTimer);
+                  hostGraceTimer = null;
+                }
+                clearPendingAutoReconnect();
+                setP2pReconnectNotice(null);
+                videoTrackRef.current = null;
+                audioTrackRef.current = null;
+                setVideoTrack(null);
+                setAudioTrack(null);
+                setConnectionState(ConnectionState.Disconnected);
+                markPermanentLossAndEnd(
+                  'O transmissor encerrou a transmissão.',
+                  'p2p',
+                  'p2p-room-ended',
+                  'host-ended-broadcast',
+                );
+              },
+              onAccessRevoked: (reason) => {
+                if (cancelled) return;
+                if (hostGraceTimer !== null) {
+                  window.clearTimeout(hostGraceTimer);
+                  hostGraceTimer = null;
+                }
+                clearPendingAutoReconnect();
+                setP2pReconnectNotice(null);
+                videoTrackRef.current = null;
+                audioTrackRef.current = null;
+                setVideoTrack(null);
+                setAudioTrack(null);
+                setConnectionState(ConnectionState.Disconnected);
+                markPermanentLossAndEnd(
+                  reason,
+                  'p2p',
+                  'p2p-access-revoked',
+                  reason,
+                );
+              },
+              onError: (msg) => {
+                scheduleOrFailP2P(msg);
+              },
+            },
+          });
+          p2pSessionRef.current = p2p;
+          await decodeCapsPromise;
+          try {
+            await p2p.connect();
+            recordRouteTransition({
+              role: 'viewer',
+              roomName,
+              fromTransport: 'none',
+              toTransport: 'p2p',
+              usingRelayFallback: false,
+              reason: `p2p-connected:${joinRes.transportReason ?? 'primary'}`,
+            });
+          } catch (p2pErr) {
+            scheduleOrFailP2P(
+              p2pErr instanceof Error
+                ? p2pErr.message
+                : 'Falha na sinalização WebRTC P2P.',
+            );
+          }
+          return;
+        }
+
+        room = new Room({
+          // Keep adaptiveStream disabled so mobile portrait viewport dimensions do not
+          // override the viewer's manual quality choice; ViewerAdaptiveController handles 'Automático'.
+          adaptiveStream: false,
+          dynacast: true,
+          webAudioMix: false,
+          disconnectOnPageLeave: true,
+          reconnectPolicy: new DefaultReconnectPolicy([
+            150, 500, 1200, 2500, 4000, 6000, 7000,
+          ]),
+        });
+        roomRef.current = room;
+
+        const decodeCaps = await decodeCapsPromise;
+        if (!cancelled && decodeCaps) {
+          applyReceiverHardwareCodecPreference(room, decodeCaps);
+        }
+
+        room.on(RoomEvent.ConnectionStateChanged, (state) => {
+          if (!cancelled) setConnectionState(state);
+          if (!cancelled && state === ConnectionState.Reconnecting) {
+            const intr = continuityGuardRef.current.beginInterruption({
+              cause: 'room-reconnecting',
+              detail: 'livekit-connection-reconnecting',
+            });
+            bumpContinuityUi();
+            recordStreamLifecycleEvent({
+              role: 'viewer',
+              roomName,
+              transport: 'livekit',
+              category: 'reconnect',
+              event: 'livekit-viewer-reconnecting',
+              reason: 'connection-state-reconnecting',
+              startedAt: intr.startedAt,
+              classification: 'active-recovery',
+            });
+          }
+        });
+
+        room.on(RoomEvent.Reconnected, () => {
+          if (cancelled) return;
+          const activeInt = continuityGuardRef.current.getActiveInterruption();
+          const now = Date.now();
+          resolveStreamLifecycleEvents({
+            role: 'viewer',
+            roomName,
+            categories: ['reconnect', 'interruption'],
+            resolvedAt: now,
+            recoveryAttempts: activeInt?.recoveryAttempts,
+            classification: 'temporary-interruption',
+            recoverySucceeded: true,
+          });
+          recordStreamLifecycleEvent({
+            role: 'viewer',
+            roomName,
+            transport: 'livekit',
+            category: 'recovery',
+            event: 'livekit-viewer-reconnected',
+            reason: 'room-reconnected',
+            startedAt: activeInt?.startedAt ?? now,
+            timestamp: now,
+            resolvedAt: now,
+            durationMs: activeInt ? Math.max(0, now - activeInt.startedAt) : 0,
+            recoveryAttempts: activeInt?.recoveryAttempts ?? 0,
+            classification: 'temporary-interruption',
+            recoverySucceeded: true,
+          });
+          viewerAudioPrevRef.current = null;
+          adaptiveControllerRef.current.resetTelemetryHistory();
+          if (videoPubRef.current) {
+            applyPreferencesToPublication(
+              videoPubRef.current,
+              selectedQualityRef.current,
+              selectedFpsRef.current,
+              true,
+            );
+          }
+          applySyncPlayoutDelay(
+            videoTrackRef.current,
+            audioTrackRef.current,
+            adaptiveControllerRef.current.getCurrentPlayoutDelay(),
+          );
+          if (audioElRef.current && audioTrackRef.current && !mutedRef.current) {
+            void audioElRef.current.play().catch(() => {
+              // Autoplay handled by user unlock button if needed
+            });
+          }
+          const videoEl = videoElRef.current;
+          if (videoEl && videoEl.paused && !localPausedRef.current) {
+            videoEl.play().catch(() => {});
+          }
+          if (
+            videoEl &&
+            videoEl.videoWidth > 0 &&
+            videoEl.videoHeight > 0 &&
+            videoEl.readyState >= 2 &&
+            !videoEl.paused
+          ) {
+            handleValidFrameRendered();
+          } else {
+            bumpContinuityUi();
+          }
+        });
+
+        room.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
+          if (!cancelled && participant.isLocal) {
+            connectionQualityRef.current = quality;
+            setConnectionQuality(quality);
+          }
+        });
+
+        room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+          if (!cancelled && room) {
+            setCanPlaybackAudio(room.canPlaybackAudio);
+          }
+        });
+
+        room.on(RoomEvent.TrackSubscribed, (track, publication) => {
+          if (cancelled) return;
+          if (hostGraceTimer !== null) {
+            window.clearTimeout(hostGraceTimer);
+            hostGraceTimer = null;
+          }
+          setHostTemporarilyOffline(false);
+
+          if (track.kind === Track.Kind.Video) {
+            videoTrackRef.current = track;
+            const initiallyPaused = Boolean(
+              publication.isMuted ||
+                track.isMuted ||
+                track.streamState === Track.StreamState.Paused,
+            );
+            if (initiallyPaused) {
+              scheduleSourceVideoPaused('track-muted', track.sid ?? null);
+            } else {
+              clearSourceVideoPaused();
+            }
+            setVideoTrack((prev) => (prev?.sid === track.sid ? prev : track));
+            setVideoPub(publication);
+            applyPreferencesToPublication(
+              publication,
+              selectedQualityRef.current,
+              selectedFpsRef.current,
+              true,
+            );
+            applySyncPlayoutDelay(
+              track,
+              audioTrackRef.current,
+              adaptiveControllerRef.current.getCurrentPlayoutDelay(),
+            );
+          } else if (track.kind === Track.Kind.Audio) {
+            const prevAudio = audioTrackRef.current;
+            if (prevAudio && prevAudio.sid !== track.sid) {
+              try {
+                prevAudio.detach();
+              } catch {
+                // ignore detach failure on replaced track
+              }
+            }
+            audioTrackRef.current = track;
+            setAudioTrack((prev) => (prev?.sid === track.sid ? prev : track));
+            applySyncPlayoutDelay(
+              videoTrackRef.current,
+              track,
+              adaptiveControllerRef.current.getCurrentPlayoutDelay(),
+            );
+          }
+        });
+
+        room.on(RoomEvent.TrackUnsubscribed, (track) => {
+          if (cancelled) return;
+          if (track.kind === Track.Kind.Video) {
+            const intr = continuityGuardRef.current.beginInterruption({
+              cause: 'track-unsubscribed',
+              detail: track.sid ?? null,
+            });
+            bumpContinuityUi();
+            recordStreamLifecycleEvent({
+              role: 'viewer',
+              roomName,
+              transport: 'livekit',
+              category: 'track-lifecycle',
+              event: 'video-track-unsubscribed',
+              reason: 'remote-video-track-unsubscribed',
+              detail: track.sid ?? null,
+              startedAt: intr.startedAt,
+              classification: 'active-recovery',
+            });
+            if (videoTrackRef.current?.sid === track.sid) {
+              videoTrackRef.current = null;
+            }
+            clearSourceVideoPaused();
+            setVideoTrack((prev) => (prev?.sid === track.sid ? null : prev));
+            setVideoPub((prev) =>
+              prev?.trackSid === track.sid ? null : prev,
+            );
+          } else if (track.kind === Track.Kind.Audio) {
+            if (audioTrackRef.current?.sid === track.sid) {
+              try {
+                track.detach();
+              } catch {
+                // ignore
+              }
+              audioTrackRef.current = null;
+            }
+            setAudioTrack((prev) => (prev?.sid === track.sid ? null : prev));
+          }
+        });
+
+        room.on(RoomEvent.TrackMuted, (publication) => {
+          if (cancelled) return;
+          if (publication.kind === Track.Kind.Video) {
+            scheduleSourceVideoPaused('track-muted', publication.trackSid ?? null);
+            const activeInt = continuityGuardRef.current.getActiveInterruption();
+            recordStreamLifecycleEvent({
+              role: 'viewer',
+              roomName,
+              transport: 'livekit',
+              category: 'interruption',
+              event: 'video-track-muted',
+              reason: 'remote-video-muted',
+              detail: publication.trackSid ?? null,
+              startedAt: activeInt?.startedAt,
+              classification: 'active-recovery',
+            });
+            stalledSinceRef.current = null;
+            setIsRecoveringVideo(false);
+          }
+        });
+
+        room.on(RoomEvent.TrackStreamStateChanged, (publication, streamState) => {
+          if (cancelled) return;
+          if (publication.kind === Track.Kind.Video) {
+            if (streamState === Track.StreamState.Paused) {
+              scheduleSourceVideoPaused(
+                'stream-state-paused',
+                publication.trackSid ?? null,
+              );
+              const activeInt = continuityGuardRef.current.getActiveInterruption();
+              recordStreamLifecycleEvent({
+                role: 'viewer',
+                roomName,
+                transport: 'livekit',
+                category: 'interruption',
+                event: 'video-stream-paused',
+                reason: 'livekit-stream-state-paused',
+                detail: publication.trackSid ?? null,
+                startedAt: activeInt?.startedAt,
+                classification: 'active-recovery',
+              });
+              stalledSinceRef.current = null;
+              setIsRecoveringVideo(false);
+            } else if (streamState === Track.StreamState.Active) {
+              clearSourceVideoPaused();
+              const now = Date.now();
+              const activeInt = continuityGuardRef.current.getActiveInterruption();
+              resolveStreamLifecycleEvents({
+                role: 'viewer',
+                roomName,
+                categories: ['interruption', 'track-lifecycle'],
+                resolvedAt: now,
+                recoveryAttempts: activeInt?.recoveryAttempts,
+                classification: 'temporary-interruption',
+                recoverySucceeded: true,
+              });
+              recordStreamLifecycleEvent({
+                role: 'viewer',
+                roomName,
+                transport: 'livekit',
+                category: 'recovery',
+                event: 'video-stream-active',
+                reason: 'livekit-stream-state-active',
+                startedAt: activeInt?.startedAt ?? now,
+                timestamp: now,
+                resolvedAt: now,
+                durationMs: activeInt ? Math.max(0, now - activeInt.startedAt) : 0,
+                recoveryAttempts: activeInt?.recoveryAttempts ?? 0,
+                classification: 'temporary-interruption',
+                recoverySucceeded: true,
+              });
+              if (videoElRef.current && videoElRef.current.paused && !localPausedRef.current) {
+                videoElRef.current.play().catch(() => {});
+              }
+              if (
+                videoElRef.current &&
+                videoElRef.current.videoWidth > 0 &&
+                videoElRef.current.videoHeight > 0 &&
+                videoElRef.current.readyState >= 2 &&
+                !videoElRef.current.paused
+              ) {
+                handleValidFrameRendered();
+              } else {
+                bumpContinuityUi();
+              }
+            }
+          }
+        });
+
+        room.on(RoomEvent.TrackUnmuted, (publication) => {
+          if (cancelled) return;
+          if (publication.kind === Track.Kind.Video) {
+            stalledSinceRef.current = null;
+            clearSourceVideoPaused();
+            const remotePub = publication as RemoteTrackPublication;
+            if (remotePub.isSubscribed && !remotePub.isEnabled) {
+              remotePub.setEnabled(true);
+            }
+            const videoEl = videoElRef.current;
+            const liveTrack = videoTrackRef.current?.mediaStreamTrack;
+            const alreadyBound = isMediaStreamTrackAttachedToElement(
+              videoEl,
+              liveTrack,
+            );
+            if (!alreadyBound || (videoEl && videoEl.videoWidth === 0)) {
+              setVideoRecoveryTrigger((n) => n + 1);
+            }
+            if (videoEl && videoEl.paused && !localPausedRef.current) {
+              videoEl.play().catch(() => {});
+            }
+            const now = Date.now();
+            const activeInt = continuityGuardRef.current.getActiveInterruption();
+            resolveStreamLifecycleEvents({
+              role: 'viewer',
+              roomName,
+              categories: ['interruption'],
+              resolvedAt: now,
+              recoveryAttempts: activeInt?.recoveryAttempts,
+              classification: 'temporary-interruption',
+              recoverySucceeded: true,
+            });
+            recordStreamLifecycleEvent({
+              role: 'viewer',
+              roomName,
+              transport: 'livekit',
+              category: 'recovery',
+              event: 'video-track-unmuted',
+              reason: 'remote-video-unmuted',
+              startedAt: activeInt?.startedAt ?? now,
+              timestamp: now,
+              resolvedAt: now,
+              durationMs: activeInt ? Math.max(0, now - activeInt.startedAt) : 0,
+              recoveryAttempts: activeInt?.recoveryAttempts ?? 0,
+              classification: 'temporary-interruption',
+              recoverySucceeded: true,
+            });
+            pushRecoveryEvent({
+              id: `unmute-${now}`,
+              timestamp: now,
+              target: 'viewer',
+              cause: 'Faixa de vídeo retomada após pausa/troca na origem',
+              action: 'track-unmute',
+              status: 'recovered',
+              recoveredAt: now,
+              durationMs: activeInt ? Math.max(0, now - activeInt.startedAt) : 0,
+            });
+            if (
+              videoEl &&
+              videoEl.videoWidth > 0 &&
+              videoEl.videoHeight > 0 &&
+              videoEl.readyState >= 2 &&
+              !videoEl.paused
+            ) {
+              handleValidFrameRendered();
+            } else {
+              bumpContinuityUi();
+            }
+          }
+        });
+
+        room.on(RoomEvent.ParticipantConnected, (participant) => {
+          if (cancelled) return;
+          if (
+            participant.identity.startsWith('host-') ||
+            participant.identity.startsWith('ghost-')
+          ) {
+            if (hostGraceTimer !== null) {
+              window.clearTimeout(hostGraceTimer);
+              hostGraceTimer = null;
+            }
+            setHostTemporarilyOffline(false);
+            bumpContinuityUi();
+          }
+        });
+
+        room.on(RoomEvent.ParticipantDisconnected, (participant) => {
+          if (cancelled) return;
+          if (
+            participant.identity.startsWith('host-') ||
+            participant.identity.startsWith('ghost-')
+          ) {
+            // Keep viewer connected and preserve last valid frame during host's temporary reconnect window
+            // before concluding the broadcast ended.
+            const intr = continuityGuardRef.current.beginInterruption({
+              cause: 'host-temporarily-offline',
+              detail: participant.identity,
+            });
+            bumpContinuityUi();
+            recordStreamLifecycleEvent({
+              role: 'viewer',
+              roomName,
+              transport: 'livekit',
+              category: 'interruption',
+              event: 'host-participant-disconnected',
+              reason: 'host-temporarily-offline',
+              detail: participant.identity,
+              startedAt: intr.startedAt,
+              classification: 'active-recovery',
+            });
+            setHostTemporarilyOffline(true);
+            if (hostGraceTimer !== null) {
+              window.clearTimeout(hostGraceTimer);
+            }
+            hostGraceTimer = window.setTimeout(() => {
+              if (!cancelled) {
+                markPermanentLossAndEnd(
+                  'O transmissor encerrou a transmissão.',
+                  'livekit',
+                  'host-grace-expired',
+                  participant.identity,
+                );
+              }
+            }, 48_000);
+          }
+        });
+
+        room.on(RoomEvent.Disconnected, (reason) => {
+          if (cancelled) return;
+          setConnectionState(ConnectionState.Disconnected);
+          if (reason === DisconnectReason.PARTICIPANT_REMOVED) {
+            markPermanentLossAndEnd(
+              resolvedStreamMode === 'guest-private'
+                ? 'Seu acesso a esta Live privada foi revogado pelo transmissor.'
+                : 'Seu acesso a esta transmissão foi encerrado porque você não tem mais permissão (amizade removida).',
+              'livekit',
+              'livekit-viewer-removed',
+              `disconnect-reason-${String(reason)}`,
+            );
+          } else if (reason === DisconnectReason.ROOM_DELETED) {
+            markPermanentLossAndEnd(
+              'Esta transmissão foi encerrada.',
+              'livekit',
+              'livekit-room-deleted',
+              `disconnect-reason-${String(reason)}`,
+            );
+          } else if (reason !== DisconnectReason.CLIENT_INITIATED) {
+            markPermanentLossAndEnd(
+              endedReasonRef.current ||
+                'A conexão com a transmissão foi encerrada ou interrompida.',
+              'livekit',
+              'livekit-viewer-disconnected',
+              `disconnect-reason-${String(reason ?? 'unknown')}`,
+            );
+          }
+        });
+
+        await room.connect(joinRes.wsUrl, joinRes.token, {
+          autoSubscribe: true,
+        });
+        recordRouteTransition({
+          role: 'viewer',
+          roomName,
+          fromTransport: 'none',
+          toTransport: 'livekit',
+          reason: 'livekit-connected',
+        });
+
+        if (!cancelled) {
+          setConnectionState(room.state);
+          setCanPlaybackAudio(room.canPlaybackAudio);
+
+          // Pick up tracks if already published before event listeners fired
+          for (const participant of room.remoteParticipants.values()) {
+            for (const pub of participant.trackPublications.values()) {
+              if (pub.track && pub.isSubscribed) {
+                if (pub.track.kind === Track.Kind.Video) {
+                  videoTrackRef.current = pub.track;
+                  setVideoTrack(pub.track);
+                  setVideoPub(pub);
+                  applyPreferencesToPublication(
+                    pub,
+                    selectedQualityRef.current,
+                    selectedFpsRef.current,
+                  );
+                } else if (pub.track.kind === Track.Kind.Audio) {
+                  if (
+                    audioTrackRef.current &&
+                    audioTrackRef.current.sid !== pub.track.sid
+                  ) {
+                    try {
+                      audioTrackRef.current.detach();
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  audioTrackRef.current = pub.track;
+                  setAudioTrack(pub.track);
+                }
+              }
+            }
+          }
+          applySyncPlayoutDelay(
+            videoTrackRef.current,
+            audioTrackRef.current,
+            adaptiveControllerRef.current.getCurrentPlayoutDelay(),
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setConnectionState(ConnectionState.Disconnected);
+          if (err instanceof JoinStreamError && err.requiresAccessCode) {
+            setRequiresAuthNotice(false);
+            setRequiresCodePrompt(true);
+            setAccessCodeError(submittedAccessCode ? err.message : null);
+          } else {
+            setRequiresAuthNotice(
+              err instanceof JoinStreamError && err.requiresAuth,
+            );
+            setEndedReason(
+              err instanceof Error
+                ? err.message
+                : 'Não foi possível conectar à transmissão.',
+            );
+          }
+        }
+      }
+    }
+
+    void connectViewer();
+
+    return () => {
+      cancelled = true;
+      clearSourcePauseGraceTimer();
+      if (hostGraceTimer !== null) {
+        window.clearTimeout(hostGraceTimer);
+      }
+      if (onlineDebounceTimer !== null) {
+        window.clearTimeout(onlineDebounceTimer);
+        onlineDebounceTimer = null;
+      }
+      if (p2pReconnectTimerRef.current !== null) {
+        window.clearTimeout(p2pReconnectTimerRef.current);
+        p2pReconnectTimerRef.current = null;
+      }
+      if (onlineReconnectHandler) {
+        window.removeEventListener('online', onlineReconnectHandler);
+        onlineReconnectHandler = null;
+      }
+      if (viewerIdentityRef.current) {
+        leaveStreamSession(roomName, viewerIdentityRef.current, resolvedStreamMode);
+        viewerIdentityRef.current = null;
+      }
+      if (p2pSessionRef.current) {
+        void p2pSessionRef.current.disconnect(false);
+        p2pSessionRef.current = null;
+      }
+      if (room) {
+        void room.disconnect(true);
+      }
+      roomRef.current = null;
+      updateViewerDiagnostics(null);
+    };
+  }, [
+    roomName,
+    resolvedStreamMode,
+    submittedAccessCode,
+    reconnectNonce,
+    applyPreferencesToPublication,
+    bumpContinuityUi,
+    clearSourcePauseGraceTimer,
+    clearSourceVideoPaused,
+    scheduleSourceVideoPaused,
+    handleValidFrameRendered,
+  ]);
+
+  // Lightweight 500ms ticker ONLY while a temporary interruption is active (0 overhead when healthy)
+  const hasActiveContinuityInterruption = Boolean(
+    !endedReason && continuityGuardRef.current.getActiveInterruption(),
+  );
+  useEffect(() => {
+    if (!hasActiveContinuityInterruption) return undefined;
+    const timer = window.setInterval(() => {
+      setContinuityTick((t) => t + 1);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveContinuityInterruption]);
+
+  // Track rendered video frames quietly via requestVideoFrameCallback (no React re-renders)
+  useEffect(() => {
+    const el = videoElRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+          cancelVideoFrameCallback?: (handle: number) => void;
+        })
+      | null;
+    if (!el || typeof el.requestVideoFrameCallback !== 'function' || !videoTrack) {
+      return undefined;
+    }
+
+    let active = true;
+    let handle = 0;
+
+    const onFrame = () => {
+      if (!active) return;
+      rvfcFramesRef.current += 1;
+      if (
+        continuityGuardRef.current.getActiveInterruption() &&
+        el.videoWidth > 0 &&
+        el.videoHeight > 0 &&
+        el.readyState >= 2 &&
+        !el.paused
+      ) {
+        handleValidFrameRendered();
+      }
+      handle = el.requestVideoFrameCallback!(onFrame);
+    };
+
+    handle = el.requestVideoFrameCallback(onFrame);
+
+    return () => {
+      active = false;
+      if (handle && typeof el.cancelVideoFrameCallback === 'function') {
+        el.cancelVideoFrameCallback(handle);
+      }
+    };
+  }, [videoTrack, handleValidFrameRendered]);
+
+  // Track stage size for 'Automático' viewport cap & immediate upgrade/downgrade
+  useEffect(() => {
+    const el = stageWrapperRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+
+    const updateSize = (w: number, h: number) => {
+      const prev = stageSizeRef.current;
+      stageSizeRef.current = { width: w, height: h };
+      if (
+        selectedQualityRef.current === 'auto' &&
+        videoPubRef.current &&
+        (Math.abs(prev.width - w) >= 24 || prev.width === 0)
+      ) {
+        applyPreferencesToPublication(
+          videoPubRef.current,
+          selectedQualityRef.current,
+          selectedFpsRef.current,
+        );
+      }
+    };
+
+    const rect = el.getBoundingClientRect();
+    updateSize(rect.width, rect.height);
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      updateSize(entry.contentRect.width, entry.contentRect.height);
+    });
+    observer.observe(el);
+
+    return () => observer.disconnect();
+  }, [applyPreferencesToPublication]);
+
+  // Re-evaluate viewport tier immediately when toggling fullscreen in 'Automático'
+  useEffect(() => {
+    if (selectedQualityRef.current === 'auto' && videoPubRef.current) {
+      applyPreferencesToPublication(
+        videoPubRef.current,
+        selectedQualityRef.current,
+        selectedFpsRef.current,
+      );
+    }
+  }, [isFullscreen, applyPreferencesToPublication]);
+
+  // Pause background video download/decode when tab is hidden (unless in Mini Black / PiP),
+  // keeping audio playing seamlessly and restoring video immediately upon focus without black frames
+  useEffect(() => {
+    const syncVisibilitySubscription = () => {
+      const pub = videoPubRef.current;
+      if (!pub || !pub.isSubscribed) return;
+
+      const inPiP =
+        isVideoTrackInPictureInPicture(videoElRef.current) ||
+        miniPlayerModeRef.current !== 'none';
+      const shouldEnableVideo =
+        document.visibilityState !== 'hidden' || inPiP;
+
+      if (pub.isEnabled !== shouldEnableVideo) {
+        pub.setEnabled(shouldEnableVideo);
+      }
+      if (shouldEnableVideo) {
+        applyPreferencesToPublication(
+          pub,
+          selectedQualityRef.current,
+          selectedFpsRef.current,
+        );
+        const el = videoElRef.current;
+        if (el) {
+          if (el.paused) {
+            el.play().catch(() => {});
+          }
+          const bound = isMediaStreamTrackAttachedToElement(
+            el,
+            videoTrackRef.current?.mediaStreamTrack,
+          );
+          if (!bound || el.videoWidth === 0 || el.readyState < 2) {
+            setVideoRecoveryTrigger((n) => n + 1);
+          }
+        }
+      }
+    };
+
+    const handleLeaveNativePiP = () => {
+      if (miniPlayerModeRef.current === 'video-pip') {
+        setMiniPlayerMode('none');
+      }
+      syncVisibilitySubscription();
+    };
+
+    const el = videoElRef.current;
+    document.addEventListener('visibilitychange', syncVisibilitySubscription);
+    el?.addEventListener('enterpictureinpicture', syncVisibilitySubscription);
+    el?.addEventListener('leavepictureinpicture', handleLeaveNativePiP);
+
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibilitySubscription);
+      el?.removeEventListener(
+        'enterpictureinpicture',
+        syncVisibilitySubscription,
+      );
+      el?.removeEventListener(
+        'leavepictureinpicture',
+        handleLeaveNativePiP,
+      );
+    };
+  }, [videoPub, miniPlayerMode, applyPreferencesToPublication]);
+
+  // Automatic silent black-screen / stalled-video watchdog & recovery (keeps audio & room live)
+  useEffect(() => {
+    if (requiresCodePrompt || endedReason) return undefined;
+
+    const watchdogTimer = window.setInterval(() => {
+      const pub = videoPubRef.current;
+      const track = videoTrackRef.current;
+      const el =
+        miniPlayerModeRef.current === 'document-pip' && docPipVideoElRef.current
+          ? docPipVideoElRef.current
+          : videoElRef.current;
+      const now = Date.now();
+      const hasPub = Boolean(pub || track);
+
+      if (
+        !hasPub ||
+        hostTemporarilyOffline ||
+        isSourceVideoPausedRef.current ||
+        localPausedRef.current ||
+        miniPlayerModeRef.current === 'in-app'
+      ) {
+        stalledSinceRef.current = null;
+        consecutiveHealthyTicksRef.current = 0;
+        return;
+      }
+
+      const isHiddenTab =
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden' &&
+        miniPlayerModeRef.current !== 'document-pip';
+      const isTrackMuted = Boolean(
+        pub?.isMuted ||
+          track?.isMuted ||
+          track?.streamState === Track.StreamState.Paused,
+      );
+      const isSubscribed = Boolean(pub?.isSubscribed ?? track);
+      const isEnabled = Boolean(pub?.isEnabled ?? true);
+      const videoWidth = el?.videoWidth ?? 0;
+      const videoHeight = el?.videoHeight ?? 0;
+      const readyState = el?.readyState ?? 0;
+      const paused = el?.paused ?? false;
+
+      const looksHealthy =
+        isSubscribed &&
+        isEnabled &&
+        !isTrackMuted &&
+        videoWidth > 0 &&
+        videoHeight > 0 &&
+        readyState >= 2 &&
+        !paused;
+
+      if (looksHealthy) {
+        consecutiveHealthyTicksRef.current += 1;
+        if (isSourceVideoPausedRef.current) {
+          clearSourceVideoPaused();
+        }
+        if (continuityGuardRef.current.getActiveInterruption()) {
+          handleValidFrameRendered();
+        }
+        if (
+          consecutiveHealthyTicksRef.current >= 3 &&
+          (stalledSinceRef.current !== null ||
+            recoveryAttemptCountRef.current > 0 ||
+            videoRecoveryEventsRef.current.some((e) => e.status === 'retrying'))
+        ) {
+          markPendingRecoveriesResolved(now);
+        }
+        return;
+      }
+
+      consecutiveHealthyTicksRef.current = 0;
+
+      if (stalledSinceRef.current === null) {
+        stalledSinceRef.current = now;
+        return;
+      }
+
+      const stalledDurationMs = now - stalledSinceRef.current;
+      const evalResult = evaluateViewerBlackScreenState({
+        hasVideoPublication: hasPub,
+        isSubscribed,
+        isEnabled,
+        isTrackMuted,
+        hostTemporarilyOffline,
+        isHiddenTab,
+        isMiniBlackInApp: false,
+        videoWidth,
+        videoHeight,
+        readyState,
+        paused,
+        stalledDurationMs,
+        consecutiveAttemptCount: recoveryAttemptCountRef.current,
+      });
+
+      if (!evalResult.isBlackOrStalled || evalResult.action === 'none') {
+        return;
+      }
+
+      const requiredCooldownMs = computeWatchdogCooldownMs(
+        recoveryAttemptCountRef.current,
+      );
+      if (now - lastRecoveryAtRef.current < requiredCooldownMs) {
+        return;
+      }
+
+      lastRecoveryAtRef.current = now;
+      recoveryAttemptCountRef.current += 1;
+      setIsRecoveringVideo(true);
+
+      const rawAction = evalResult.action;
+      const cause = evalResult.cause ?? 'Quadro de vídeo interrompido ou tela preta detectada';
+      const intr = continuityGuardRef.current.beginInterruption({
+        cause: 'video-stall',
+        detail: cause,
+        now,
+      });
+      const totalAttempts = continuityGuardRef.current.recordRecoveryAttempt();
+      bumpContinuityUi();
+
+      // Non-destructive gating: avoid calling pub.setSubscribed(false) (which fires TrackUnsubscribed)
+      // unless frames have been completely absent for >= 8s and non-destructive attempts were exhausted.
+      const receivedFpsNow = internalTelemetryRef.current?.receivedFps ?? 0;
+      const action =
+        rawAction === 'resubscribe' &&
+        (receivedFpsNow > 0 ||
+          stalledDurationMs < 8_000 ||
+          recoveryAttemptCountRef.current < 4)
+          ? 're-enable'
+          : rawAction;
+
+      recordStreamLifecycleEvent({
+        role: 'viewer',
+        roomName,
+        transport: p2pSessionRef.current ? 'p2p' : 'livekit',
+        category: 'black-screen',
+        event: `watchdog-${action}`,
+        reason: cause,
+        detail: `stalledMs=${stalledDurationMs},attempt=${recoveryAttemptCountRef.current},w=${videoWidth},h=${videoHeight},readyState=${readyState}`,
+        startedAt: intr.startedAt,
+        timestamp: now,
+        recoveryAttempts: totalAttempts,
+        classification: 'active-recovery',
+      });
+
+      pushRecoveryEvent({
+        id: `rec-${now}-${recoveryAttemptCountRef.current}`,
+        timestamp: now,
+        target: 'viewer',
+        cause,
+        action,
+        status: 'retrying',
+        recoveredAt: null,
+        durationMs: null,
+      });
+
+      if (action === 'play') {
+        el?.play().catch(() => {});
+      } else if (action === 'reattach') {
+        setVideoRecoveryTrigger((n) => n + 1);
+      } else if (action === 're-enable' && pub) {
+        try {
+          pub.setEnabled(false);
+          window.setTimeout(() => {
+            if (pub.isSubscribed) {
+              pub.setEnabled(true);
+              setVideoRecoveryTrigger((n) => n + 1);
+              applyPreferencesToPublication(
+                pub,
+                selectedQualityRef.current,
+                selectedFpsRef.current,
+                true,
+              );
+            }
+          }, 160);
+        } catch {
+          setVideoRecoveryTrigger((n) => n + 1);
+        }
+      } else if (action === 'resubscribe' && pub) {
+        try {
+          pub.setSubscribed(false);
+          window.setTimeout(() => {
+            pub.setSubscribed(true);
+            pub.setEnabled(true);
+            setVideoRecoveryTrigger((n) => n + 1);
+            applyPreferencesToPublication(
+              pub,
+              selectedQualityRef.current,
+              selectedFpsRef.current,
+              true,
+            );
+          }, 260);
+        } catch {
+          setVideoRecoveryTrigger((n) => n + 1);
+        }
+      }
+    }, 1000);
+
+    return () => window.clearInterval(watchdogTimer);
+  }, [
+    requiresCodePrompt,
+    endedReason,
+    hostTemporarilyOffline,
+    applyPreferencesToPublication,
+    pushRecoveryEvent,
+    markPendingRecoveriesResolved,
+    clearSourceVideoPaused,
+    handleValidFrameRendered,
+    bumpContinuityUi,
+  ]);
+
+  // Ensure Document PiP and Electron Mini Black close on unmount
+  useEffect(() => {
+    return () => {
+      if (docPipWindowRef.current && !docPipWindowRef.current.closed) {
+        try {
+          docPipWindowRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (miniPlayerModeRef.current === 'electron-overlay') {
+        window.blackStreamDesktop?.toggleElectronMiniBlack?.({ active: false });
+      }
+    };
+  }, []);
+
+  // Stream live video frames & audio state to focusless Electron Mini Black overlay window
+  // Uses async canvas.toBlob + single-flight backpressure + adaptive cadence so Mini Black
+  // never stalls main-thread WebRTC decoding, rendering, or broadcaster capture.
+  useEffect(() => {
+    if (miniPlayerMode !== 'electron-overlay') return undefined;
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.sendElectronMiniBlackFrame) return undefined;
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return undefined;
+
+    const scheduler = new MiniBlackFrameScheduler({
+      baseIntervalMs: 80,
+      maxIntervalMs: 200,
+      maxWidth: 360,
+      minHeight: 144,
+      quality: 0.62,
+      slowEncodeThresholdMs: 12,
+      fastEncodeThresholdMs: 8,
+    });
+
+    let active = true;
+    let timerId: number | null = null;
+
+    const runNextTick = async () => {
+      if (!active) return;
+      const video = videoElRef.current;
+      await scheduler.tick({
+        video,
+        localPaused: localPausedRef.current,
+        encodeFrame: async ({ width, height, quality }) => {
+          if (!active || !video) return null;
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          ctx.drawImage(video, 0, 0, width, height);
+          return encodeCanvasToDataUrlAsync(canvas, 'image/webp', quality);
+        },
+        onFrame: (frameUrl) => {
+          if (active) {
+            bridge.sendElectronMiniBlackFrame?.(frameUrl);
+          }
+        },
+      });
+      if (!active) return;
+      timerId = window.setTimeout(() => {
+        void runNextTick();
+      }, scheduler.getCurrentIntervalMs());
+    };
+
+    void runNextTick();
+    return () => {
+      active = false;
+      scheduler.dispose();
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [miniPlayerMode]);
+
+  useEffect(() => {
+    if (miniPlayerMode !== 'electron-overlay') return;
+    window.blackStreamDesktop?.toggleElectronMiniBlack?.({
+      active: true,
+      title: streamInfo?.title || 'BLACK STREAM',
+      hotkeyLabel:
+        shortcutMap?.miniBlackToggle?.label || miniBlackHotkey.label,
+      returnHotkeyLabel:
+        shortcutMap?.miniBlackReturn?.label || 'Shift+I',
+      muted,
+      volume,
+    });
+  }, [
+    miniPlayerMode,
+    streamInfo?.title,
+    shortcutMap?.miniBlackToggle?.label,
+    shortcutMap?.miniBlackReturn?.label,
+    miniBlackHotkey.label,
+    muted,
+    volume,
+  ]);
+
+  // Read real WebRTC + playback telemetry in background and run independent per-viewer adaptation
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      const track = videoTrackRef.current;
+      const aTrack = audioTrackRef.current;
+
+      try {
+        if (p2pSessionRef.current) {
+          const p2pSnap = await p2pSessionRef.current.collectTelemetry();
+          setP2pTelemetry(p2pSnap);
+        }
+
+        if (!track && !aTrack) return;
+
+        let nextAudioTelemetry = viewerAudioStatsRef.current;
+        if (aTrack) {
+          const audioRes = await collectViewerAudioTelemetry({
+            audioTrack: aTrack as RemoteAudioTrack,
+            audioEl: audioElRef.current,
+            volume: volumeRef.current,
+            muted: mutedRef.current,
+            prevSnapshot: viewerAudioPrevRef.current,
+          });
+          viewerAudioPrevRef.current = audioRes.nextSnapshot;
+          nextAudioTelemetry = audioRes.telemetry;
+          viewerAudioStatsRef.current = audioRes.telemetry;
+          setViewerAudioStats(audioRes.telemetry);
+        }
+
+        if (!track) return;
+
+        const stats = await track.getRTCStatsReport();
+        if (!stats) return;
+
+        const { telemetry } = adaptiveControllerRef.current.ingestTelemetry({
+          report: stats,
+          videoEl: videoElRef.current,
+          rvfcFramesCount:
+            typeof HTMLVideoElement !== 'undefined' &&
+            typeof HTMLVideoElement.prototype.requestVideoFrameCallback ===
+              'function'
+              ? rvfcFramesRef.current
+              : null,
+          publication: videoPubRef.current,
+          videoTrack: track,
+          audioTrack: aTrack,
+          autoQualityEnabled: selectedQualityRef.current === 'auto',
+          autoFpsEnabled: selectedFpsRef.current === 'auto',
+          connectionQuality: connectionQualityRef.current,
+          stageWidth: stageSizeRef.current.width,
+          stageHeight: stageSizeRef.current.height,
+          devicePixelRatio:
+            typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+          isFullscreen: isFullscreenRef.current,
+          sourceMaxFps: getSourceMaxFps(streamInfoRef.current),
+          decodeCaps: decodeCapsRef.current,
+          audioJitterMs: nextAudioTelemetry?.jitterMs ?? null,
+          audioLossRate: nextAudioTelemetry?.packetLossRate ?? null,
+          audioConcealedRatio: nextAudioTelemetry?.concealedRatio ?? null,
+        });
+
+        if (telemetry) {
+          internalTelemetryRef.current = telemetry;
+          const now = Date.now();
+          const latestCaps = inspectPublicationCapabilities(videoPubRef.current);
+          setPubCaps((prev) => {
+            if (
+              getPublicationCapabilitiesSignature(prev) ===
+              getPublicationCapabilitiesSignature(latestCaps)
+            ) {
+              return prev;
+            }
+            return latestCaps;
+          });
+
+          const effectiveFps =
+            telemetry.renderedFps ??
+            telemetry.decodedFps ??
+            telemetry.receivedFps;
+
+          const currentSourceMaxH = getSourceMaxHeight(
+            streamInfoRef.current,
+            videoPubRef.current,
+          );
+          const currentSourceMaxFps = Math.max(
+            getSourceMaxFps(streamInfoRef.current),
+            effectiveFps ?? 0,
+          );
+
+          // Black Viewer Layer Recovery: prevent getting stuck on 720p after startup BWE ramp-up
+          // when viewer selected 1080p/2K (or Auto on large viewport) and network/decoder are healthy
+          if (videoPubRef.current && videoPubRef.current.isSubscribed) {
+            const recoveryDecision = layerRecoveryControllerRef.current.evaluate({
+              selectedQuality: selectedQualityRef.current,
+              pubCaps: latestCaps,
+              sourceMaxHeight: currentSourceMaxH,
+              telemetry,
+              playerCssWidth: stageSizeRef.current.width || null,
+              playerCssHeight: stageSizeRef.current.height || null,
+              now,
+            });
+            if (recoveryDecision.shouldReassert) {
+              try {
+                videoPubRef.current.setVideoQuality(recoveryDecision.targetQuality);
+                if (
+                  recoveryDecision.targetDimensions &&
+                  typeof videoPubRef.current.setVideoDimensions === 'function'
+                ) {
+                  videoPubRef.current.setVideoDimensions(
+                    recoveryDecision.targetDimensions,
+                  );
+                }
+              } catch {
+                // Ignore unsupported publication preference call
+              }
+            }
+          }
+
+          const viewerNetEval = blackNetworkEngineRef.current.evaluate({
+            rttMs: null,
+            jitterMs: telemetry.jitterMs,
+            packetLossRate: telemetry.lossRate,
+            availableIncomingBitrateBps: telemetry.availableIncomingBitrateBps,
+            transport: p2pSessionRef.current ? 'p2p' : 'livekit',
+            now,
+          });
+          const originDiag = streamInfoRef.current?.originDiagnostics ?? null;
+          const universalDiagnosis = diagnoseUniversalViewerDelivery({
+            selectedQuality: selectedQualityRef.current,
+            selectedFps: selectedFpsRef.current,
+            sourceMaxHeight: currentSourceMaxH,
+            sourceMaxFps: (getSourceMaxFps(streamInfoRef.current) || 60) as
+              | 30
+              | 60
+              | 90
+              | 120,
+            originEncodedHeight: originDiag?.encodedHeight ?? null,
+            originCaptureHeight: originDiag?.sourceHeight ?? null,
+            originEncodeFps: originDiag?.encodeFps ?? null,
+            telemetry,
+          });
+          const requestedQualityTier =
+            selectedQualityRef.current !== 'auto'
+              ? selectedQualityRef.current
+              : streamInfoRef.current?.quality ?? '1080p';
+          const requestedFpsTier =
+            selectedFpsRef.current !== 'auto'
+              ? selectedFpsRef.current
+              : streamInfoRef.current?.fps ?? 60;
+          const viewerHwProfile = decodeCapsRef.current
+            ? buildBlackHardwareProfileFromReport({
+                detectedAt: decodeCapsRef.current.detectedAt,
+                gpu: decodeCapsRef.current.gpu,
+                availableSenderCodecs: [],
+                availableReceiverCodecs: decodeCapsRef.current.availableReceiverCodecs,
+                codecs: [],
+                encodeHardwareSupported: null,
+                decodeHardwareSupported: decodeCapsRef.current.decodeHardwareSupported,
+                preferredHardwareCodec: null,
+              })
+            : null;
+          const publishedTopLayer =
+            latestCaps.layers.length > 0
+              ? latestCaps.layers[latestCaps.layers.length - 1]
+              : null;
+          const renderedW =
+            videoElRef.current && videoElRef.current.videoWidth > 0
+              ? videoElRef.current.videoWidth
+              : null;
+          const renderedH =
+            videoElRef.current && videoElRef.current.videoHeight > 0
+              ? videoElRef.current.videoHeight
+              : null;
+          const viewerEngineSnap = buildViewerUniversalSnapshot({
+            updatedAt: now,
+            transport: p2pSessionRef.current ? 'p2p' : 'livekit',
+            roomName,
+            requestedQuality: requestedQualityTier,
+            targetFps: requestedFpsTier,
+            hardware: viewerHwProfile,
+            telemetry,
+            network: viewerNetEval,
+            diagnosis: universalDiagnosis,
+            originCaptured: {
+              width: originDiag?.sourceWidth ?? null,
+              height: originDiag?.sourceHeight ?? null,
+            },
+            originEncoded: {
+              width: originDiag?.encodedWidth ?? null,
+              height: originDiag?.encodedHeight ?? null,
+            },
+            publishedMax: {
+              width: publishedTopLayer?.width ?? latestCaps.sourceWidth,
+              height: publishedTopLayer?.height ?? latestCaps.sourceHeight,
+            },
+            rendered: {
+              width: renderedW,
+              height: renderedH,
+            },
+            originCaptureFps: originDiag?.mediaSourceFps ?? null,
+            originTrackSettingsFps: originDiag?.trackSettingsFps ?? null,
+            originEncodeFps: originDiag?.encodeFps ?? null,
+            originSentFps: originDiag?.sentFps ?? null,
+            originEncodeTimeMs: originDiag?.encodeTimeMs ?? null,
+            originFramesDropped: originDiag?.framesDropped ?? null,
+            originBitrateBps: originDiag?.bitrateBps ?? null,
+            originCodec: originDiag?.codec ?? null,
+            originEncoderImplementation: originDiag?.encoderImplementation ?? null,
+            originEncoderMode: originDiag?.encoderMode ?? 'unknown',
+            originQualityLimitationReason:
+              originDiag?.qualityLimitationReason ?? null,
+            continuity: continuityGuardRef.current.getTelemetrySummary(
+              !endedReasonRef.current &&
+                !requiresCodePromptRef.current &&
+                !localPausedRef.current,
+              now,
+            ),
+          });
+
+          updateViewerDiagnostics({
+            updatedAt: now,
+            roomName,
+            selectedQuality: selectedQualityRef.current,
+            selectedFps: selectedFpsRef.current,
+            decodeCapabilities: decodeCapsRef.current,
+            telemetry,
+            audioTelemetry: nextAudioTelemetry,
+            videoRecoveryEvents: videoRecoveryEventsRef.current,
+            blackEngine: viewerEngineSnap,
+          });
+
+          setLimitationNotice(
+            diagnoseViewerPlaybackLimitation({
+              selectedQuality: selectedQualityRef.current,
+              selectedFps: selectedFpsRef.current,
+              sourceMaxHeight: currentSourceMaxH,
+              sourceMaxFps: currentSourceMaxFps,
+              pubCaps: latestCaps,
+              telemetry,
+              originDiagnostics: streamInfoRef.current?.originDiagnostics ?? null,
+            }),
+          );
+
+          const nextLayerLabel = inferActiveLayerLabel(
+            telemetry.receivedHeight,
+            latestCaps,
+          );
+
+          setReceivedStats((prev) => {
+            if (
+              prev.width === telemetry.receivedWidth &&
+              prev.height === telemetry.receivedHeight &&
+              prev.fps === effectiveFps &&
+              prev.receivedFps === telemetry.receivedFps &&
+              prev.decodedFps === telemetry.decodedFps &&
+              prev.renderedFps === telemetry.renderedFps &&
+              prev.bitrateBps === telemetry.receivedBitrateBps &&
+              prev.availableIncomingBitrateBps ===
+                telemetry.availableIncomingBitrateBps &&
+              prev.lossRate === telemetry.lossRate &&
+              prev.framesDroppedTotal === telemetry.framesDroppedTotal &&
+              prev.packetsDiscardedTotal === telemetry.packetsDiscardedTotal &&
+              prev.codec === telemetry.codec &&
+              prev.decoderMode === telemetry.decoderMode &&
+              prev.decoderImplementation === telemetry.decoderImplementation &&
+              prev.layerLabel === nextLayerLabel &&
+              prev.decodeTimeMs === telemetry.decodeTimeMs
+            ) {
+              return prev;
+            }
+            return {
+              width: telemetry.receivedWidth,
+              height: telemetry.receivedHeight,
+              fps: effectiveFps,
+              receivedFps: telemetry.receivedFps,
+              decodedFps: telemetry.decodedFps,
+              renderedFps: telemetry.renderedFps,
+              bitrateBps: telemetry.receivedBitrateBps,
+              availableIncomingBitrateBps:
+                telemetry.availableIncomingBitrateBps,
+              lossRate: telemetry.lossRate,
+              framesDroppedTotal: telemetry.framesDroppedTotal,
+              packetsDiscardedTotal: telemetry.packetsDiscardedTotal,
+              codec: telemetry.codec,
+              decoderMode: telemetry.decoderMode,
+              decoderImplementation: telemetry.decoderImplementation,
+              layerLabel: nextLayerLabel,
+              decodeTimeMs: telemetry.decodeTimeMs,
+            };
+          });
+        }
+      } catch {
+        // Ignore transient getStats error
+      }
+    }, 1500);
+
+    return () => {
+      window.clearInterval(timer);
+      updateViewerDiagnostics(null);
+    };
+  }, [roomName]);
+
+  // Sync fullscreen state
+  useEffect(() => {
+    function handleFsChange() {
+      const fsEl =
+        document.fullscreenElement ||
+        (document as unknown as { webkitFullscreenElement?: Element })
+          .webkitFullscreenElement;
+      setIsFullscreen(Boolean(fsEl));
+    }
+
+    document.addEventListener('fullscreenchange', handleFsChange);
+    document.addEventListener('webkitfullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.removeEventListener('webkitfullscreenchange', handleFsChange);
+    };
+  }, []);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    const el = stageWrapperRef.current as
+      | (HTMLDivElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        })
+      | null;
+    if (!el) return;
+
+    const doc = document as Document & {
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+
+    try {
+      if (!isFullscreenRef.current) {
+        if (el.requestFullscreen) {
+          await el.requestFullscreen();
+        } else if (el.webkitRequestFullscreen) {
+          el.webkitRequestFullscreen();
+        }
+      } else {
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          doc.webkitExitFullscreen();
+        }
+      }
+    } catch {
+      // Ignore fullscreen denial
+    }
+  }, []);
+
+  const handleCloseMiniPlayer = useCallback(async () => {
+    if (miniPlayerModeRef.current === 'electron-overlay') {
+      window.blackStreamDesktop?.toggleElectronMiniBlack?.({ active: false });
+    }
+
+    if (docPipWindowRef.current && !docPipWindowRef.current.closed) {
+      try {
+        docPipWindowRef.current.close();
+      } catch {
+        // ignore
+      }
+    }
+    docPipWindowRef.current = null;
+    docPipVideoElRef.current = null;
+    setDocPipContainer(null);
+
+    if (typeof document !== 'undefined' && document.pictureInPictureElement) {
+      try {
+        await document.exitPictureInPicture();
+      } catch {
+        // ignore
+      }
+    }
+    setMiniPlayerMode('none');
+
+    const pub = videoPubRef.current;
+    if (pub && pub.isSubscribed) {
+      if (!pub.isEnabled) {
+        pub.setEnabled(true);
+      }
+      applyPreferencesToPublication(
+        pub,
+        selectedQualityRef.current,
+        selectedFpsRef.current,
+      );
+    }
+    const videoEl = videoElRef.current;
+    if (
+      !isMediaStreamTrackAttachedToElement(
+        videoEl,
+        videoTrackRef.current?.mediaStreamTrack,
+      )
+    ) {
+      setVideoRecoveryTrigger((n) => n + 1);
+    }
+    if (videoEl && videoEl.paused && !localPausedRef.current) {
+      videoEl.play().catch(() => {});
+    }
+
+    if (wasFullscreenBeforeMiniRef.current) {
+      wasFullscreenBeforeMiniRef.current = false;
+      const stageEl = stageWrapperRef.current as
+        | (HTMLDivElement & {
+            webkitRequestFullscreen?: () => Promise<void> | void;
+          })
+        | null;
+      if (stageEl && !document.fullscreenElement) {
+        try {
+          if (stageEl.requestFullscreen) {
+            await stageEl.requestFullscreen();
+          } else if (stageEl.webkitRequestFullscreen) {
+            stageEl.webkitRequestFullscreen();
+          }
+        } catch {
+          // Browsers may restrict fullscreen without direct user gesture
+        }
+      }
+    }
+  }, [applyPreferencesToPublication]);
+
+  const handleToggleMiniPlayer = useCallback(
+    async (options?: { preferElectronOverlay?: boolean }) => {
+      if (miniPlayerModeRef.current !== 'none') {
+        await handleCloseMiniPlayer();
+        return;
+      }
+
+      const track = videoTrackRef.current;
+      const videoEl = videoElRef.current;
+      if (!track && !videoEl) return;
+
+      const currentlyFullscreen = Boolean(
+        document.fullscreenElement ||
+          (document as unknown as { webkitFullscreenElement?: Element })
+            .webkitFullscreenElement,
+      );
+      wasFullscreenBeforeMiniRef.current = currentlyFullscreen;
+
+      const canElectronMiniBlack = Boolean(
+        window.blackStreamDesktop?.toggleElectronMiniBlack,
+      );
+      const isHiddenOrBackground =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const shouldUseElectron =
+        canElectronMiniBlack &&
+        (options?.preferElectronOverlay || isHiddenOrBackground);
+
+      const docPipApi = !shouldUseElectron ? getDocumentPiPApi() : null;
+
+      // Tier 1 (Chrome / Edge): Call Document Picture-in-Picture synchronously BEFORE any await
+      // so Chrome preserves navigator.userActivation!
+      if (docPipApi && track) {
+        let pipWin: DocumentPiPWindowLike | null = null;
+        try {
+          const pipPromise = docPipApi.requestWindow({ width: 460, height: 310 });
+          if (currentlyFullscreen && document.exitFullscreen) {
+            void document.exitFullscreen().catch(() => {});
+          }
+          pipWin = await pipPromise;
+          docPipWindowRef.current = pipWin;
+          const doc = pipWin.document;
+          doc.title = `${streamInfoRef.current?.title || 'BLACK STREAM'} — Mini Black`;
+          copyStylesIntoPiPWindow(doc);
+          doc.body.className =
+            'bg-[#060608] text-[#F7F7F8] antialiased m-0 overflow-hidden select-none';
+
+          const mount = doc.createElement('div');
+          mount.className = 'h-screen w-screen overflow-hidden';
+          doc.body.appendChild(mount);
+
+          doc.addEventListener('keydown', (ev: KeyboardEvent) => {
+            if (isEditableKeyboardTarget(ev.target)) return;
+            const toggleBinding = shortcutMapRef.current?.miniBlackToggle;
+            const returnBinding = shortcutMapRef.current?.miniBlackReturn;
+            const floatingBinding = shortcutMapRef.current?.floatingPanelToggle;
+            const playPauseBinding = shortcutMapRef.current?.playerPlayPause;
+            const muteBinding = shortcutMapRef.current?.playerMuteToggle;
+
+            const matchesReturnOrClose =
+              (toggleBinding
+                ? matchesShortcutBinding(ev, toggleBinding)
+                : matchesOverlayHotkey(ev, miniBlackHotkeyRef.current)) ||
+              (returnBinding ? matchesShortcutBinding(ev, returnBinding) : false) ||
+              (floatingBinding ? matchesShortcutBinding(ev, floatingBinding) : false);
+
+            if (matchesReturnOrClose) {
+              ev.preventDefault();
+              void handleCloseMiniPlayer();
+              try {
+                window.focus();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+
+            if (playPauseBinding && matchesShortcutBinding(ev, playPauseBinding)) {
+              ev.preventDefault();
+              pipKeyActionsRef.current.togglePlayPause();
+              return;
+            }
+
+            if (muteBinding && matchesShortcutBinding(ev, muteBinding)) {
+              ev.preventDefault();
+              pipKeyActionsRef.current.toggleMute();
+            }
+          });
+
+          pipWin.addEventListener('pagehide', () => {
+            docPipWindowRef.current = null;
+            docPipVideoElRef.current = null;
+            setDocPipContainer(null);
+            setMiniPlayerMode('none');
+          });
+
+          setDocPipContainer(mount);
+          setMiniPlayerMode('document-pip');
+          return;
+        } catch {
+          if (pipWin && !pipWin.closed) {
+            try {
+              pipWin.close();
+            } catch {
+              // ignore
+            }
+          }
+          docPipWindowRef.current = null;
+          docPipVideoElRef.current = null;
+          setDocPipContainer(null);
+        }
+      }
+
+      if (currentlyFullscreen && document.exitFullscreen) {
+        try {
+          await document.exitFullscreen();
+        } catch {
+          // Ignore fullscreen exit refusal
+        }
+      }
+
+      // Tier 2: Electron Mini Black fallback
+      if (canElectronMiniBlack) {
+        window.blackStreamDesktop?.toggleElectronMiniBlack?.({
+          active: true,
+          title: streamInfoRef.current?.title || 'BLACK STREAM',
+          hotkeyLabel:
+            shortcutMapRef.current?.miniBlackToggle?.label ||
+            miniBlackHotkeyRef.current.label,
+          returnHotkeyLabel:
+            shortcutMapRef.current?.miniBlackReturn?.label || 'Shift+I',
+          muted: mutedRef.current,
+          volume: volumeRef.current,
+        });
+        setMiniPlayerMode('electron-overlay');
+        return;
+      }
+
+      // Tier 3: Native Video Picture-in-Picture
+      if (
+        videoEl &&
+        typeof videoEl.requestPictureInPicture === 'function' &&
+        document.pictureInPictureEnabled !== false
+      ) {
+        try {
+          await videoEl.requestPictureInPicture();
+          setMiniPlayerMode('video-pip');
+          return;
+        } catch {
+          // Fall through to in-app floating Mini Black
+        }
+      }
+
+      // Tier 4: In-app draggable & resizable Mini Black
+      setMiniPlayerMode('in-app');
+    },
+    [handleCloseMiniPlayer],
+  );
+
+  // Listen for Electron Mini Black HUD control commands
+  useEffect(() => {
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.onElectronMiniBlackCommand) return undefined;
+    return bridge.onElectronMiniBlackCommand((cmd) => {
+      if (!cmd || typeof cmd.type !== 'string') return;
+      if (cmd.type === 'toggle-mute') {
+        setMuted((m) => !m);
+      } else if (cmd.type === 'set-volume') {
+        const nextVol = Math.max(0, Math.min(1, Number(cmd.payload ?? 1)));
+        setVolume(nextVol);
+        if (nextVol > 0) setMuted(false);
+      } else if (cmd.type === 'return-focus' || cmd.type === 'close') {
+        void handleCloseMiniPlayer();
+      }
+    });
+  }, [handleCloseMiniPlayer]);
+
+  const handleUnlockAudio = useCallback(async () => {
+    const room = roomRef.current;
+    if (!room) {
+      setCanPlaybackAudio(true);
+      setMuted(false);
+      setAudioUnlockTrigger((n) => n + 1);
+      audioElRef.current?.play().catch(() => {});
+      return;
+    }
+    try {
+      await room.startAudio();
+      setCanPlaybackAudio(room.canPlaybackAudio);
+      setMuted(false);
+      setAudioUnlockTrigger((n) => n + 1);
+    } catch {
+      setAudioUnlockTrigger((n) => n + 1);
+    }
+  }, []);
+
+  const handleToggleLocalPlayPause = useCallback(() => {
+    if (requiresCodePromptRef.current || endedReasonRef.current) return;
+    const videoEl = videoElRef.current;
+    const audioEl = audioElRef.current;
+    const nextPaused = !localPausedRef.current;
+    localPausedRef.current = nextPaused;
+    setLocalPaused(nextPaused);
+
+    if (nextPaused) {
+      try {
+        videoEl?.pause();
+      } catch {
+        // ignore
+      }
+      try {
+        audioEl?.pause();
+      } catch {
+        // ignore
+      }
+    } else {
+      videoEl?.play().catch(() => {});
+      if (!mutedRef.current) {
+        audioEl?.play().catch(() => {});
+      }
+    }
+  }, []);
+
+  const handleToggleMuteAction = useCallback(() => {
+    if (requiresCodePromptRef.current || endedReasonRef.current) return;
+    if (!canPlaybackAudio) {
+      void handleUnlockAudio();
+      return;
+    }
+    setMuted((m) => !m);
+  }, [canPlaybackAudio, handleUnlockAudio]);
+
+  pipKeyActionsRef.current = {
+    togglePlayPause: handleToggleLocalPlayPause,
+    toggleMute: handleToggleMuteAction,
+  };
+
+  const handleToggleTheaterMode = useCallback(() => {
+    if (requiresCodePromptRef.current || endedReasonRef.current) return;
+    setTheaterMode((prev) => !prev);
+  }, []);
+
+  const handleToggleControlsVisibility = useCallback(() => {
+    if (requiresCodePromptRef.current || endedReasonRef.current) return;
+    setControlsHidden((prev) => !prev);
+  }, []);
+
+  const handleSafeReconnect = useCallback(() => {
+    if (requiresCodePromptRef.current || endedReasonRef.current) return;
+    if (connectionStateRef.current === ConnectionState.Connecting) return;
+    localPausedRef.current = false;
+    setLocalPaused(false);
+    setHostTemporarilyOffline(false);
+    p2pReconnectAttemptsRef.current = 0;
+    if (p2pReconnectTimerRef.current !== null) {
+      window.clearTimeout(p2pReconnectTimerRef.current);
+      p2pReconnectTimerRef.current = null;
+    }
+    setP2pReconnectNotice(null);
+    stalledSinceRef.current = null;
+    recoveryAttemptCountRef.current = 0;
+    setReconnectNonce((n) => n + 1);
+  }, []);
+
+  const handleAdjustPlayerScale = useCallback((direction: 'up' | 'down') => {
+    if (requiresCodePromptRef.current || endedReasonRef.current) return;
+    setPlayerScalePercent((prev) => {
+      const idx = PLAYER_SCALE_STEPS.indexOf(prev);
+      const safeIdx = idx === -1 ? 2 : idx;
+      const nextIdx =
+        direction === 'up'
+          ? Math.min(PLAYER_SCALE_STEPS.length - 1, safeIdx + 1)
+          : Math.max(0, safeIdx - 1);
+      return PLAYER_SCALE_STEPS[nextIdx];
+    });
+  }, []);
+
+  const handleResetPlayerView = useCallback(() => {
+    setTheaterMode(false);
+    setControlsHidden(false);
+    setPlayerScalePercent(100);
+    if (localPausedRef.current) {
+      localPausedRef.current = false;
+      setLocalPaused(false);
+      videoElRef.current?.play().catch(() => {});
+      if (!mutedRef.current) {
+        audioElRef.current?.play().catch(() => {});
+      }
+    }
+    if (miniPlayerModeRef.current !== 'none') {
+      void handleCloseMiniPlayer();
+    }
+    if (document.fullscreenElement && document.exitFullscreen) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }, [handleCloseMiniPlayer]);
+
+  useEffect(() => {
+    if (!onRegisterShortcutHandlers) return;
+    onRegisterShortcutHandlers({
+      miniBlackToggle: () => {
+        if (requiresCodePromptRef.current || endedReasonRef.current) return;
+        if (!videoTrackRef.current && miniPlayerModeRef.current === 'none') return;
+        const isDesktop = Boolean(window.blackStreamDesktop?.toggleElectronMiniBlack);
+        void handleToggleMiniPlayer({ preferElectronOverlay: isDesktop });
+      },
+      miniBlackReturn: () => {
+        if (miniPlayerModeRef.current !== 'none') {
+          void handleCloseMiniPlayer();
+        }
+      },
+      playerPlayPause: handleToggleLocalPlayPause,
+      playerMuteToggle: handleToggleMuteAction,
+      playerTheaterToggle: handleToggleTheaterMode,
+      playerFullscreenToggle: () => {
+        if (requiresCodePromptRef.current || endedReasonRef.current) return;
+        void handleToggleFullscreen();
+      },
+      playerControlsToggle: handleToggleControlsVisibility,
+      playerReconnect: handleSafeReconnect,
+      playerScaleUp: () => handleAdjustPlayerScale('up'),
+      playerScaleDown: () => handleAdjustPlayerScale('down'),
+      playerViewReset: handleResetPlayerView,
+    });
+  }, [
+    onRegisterShortcutHandlers,
+    handleToggleMiniPlayer,
+    handleCloseMiniPlayer,
+    handleToggleLocalPlayPause,
+    handleToggleMuteAction,
+    handleToggleTheaterMode,
+    handleToggleFullscreen,
+    handleToggleControlsVisibility,
+    handleSafeReconnect,
+    handleAdjustPlayerScale,
+    handleResetPlayerView,
+  ]);
+
+  const sourceMaxHeight = getSourceMaxHeight(streamInfo, videoPub);
+  const sourceMaxFps = getSourceMaxFps(streamInfo);
+
+  const isQualityAvailable = (choice: ViewerQualityChoice): boolean =>
+    evaluateViewerQualityAvailability({
+      choice,
+      pubCaps,
+      sourceMaxHeight,
+      hasVideoPub: Boolean(videoPub),
+      receivedHeight: receivedStats.height,
+      originEncodedHeight: streamInfo?.originDiagnostics?.encodedHeight ?? null,
+    });
+
+  const activeDeliveryState = evaluateViewerActiveDeliveryState({
+    selectedQuality,
+    selectedFps,
+    receivedHeight: receivedStats.height,
+    receivedFps: receivedStats.fps,
+  });
+
+  const isFpsAvailable = (choice: ViewerFpsChoice): boolean => {
+    if (choice === 'auto' || choice === 30) return true;
+    if (choice === 60) return sourceMaxFps >= 48;
+    if (choice === 90) return sourceMaxFps >= 75;
+    if (choice === 120) return sourceMaxFps >= 105;
+    return true;
+  };
+
+  const unavailableQualities = QUALITY_OPTIONS.filter(
+    (opt) => !isQualityAvailable(opt.value),
+  ).map((opt) => opt.label);
+  const hasUnavailableQuality = unavailableQualities.length > 0;
+  const hasUnavailableFps =
+    !isFpsAvailable(60) || !isFpsAvailable(90) || !isFpsAvailable(120);
+
+  const connStatus = getConnectionLabel(connectionState, connectionQuality);
+  const selectedQualityLabel =
+    selectedQuality === 'auto'
+      ? 'Automático'
+      : selectedQuality === '1440p'
+        ? '2K'
+        : selectedQuality;
+  const selectedFpsLabel =
+    selectedFps === 'auto' ? 'Automático' : `${selectedFps} FPS`;
+
+  const browserOverlayCaps = useMemo(
+    () => detectBrowserOverlayCapabilities(),
+    [],
+  );
+  const availablePiPQualities = QUALITY_OPTIONS.filter((opt) =>
+    isQualityAvailable(opt.value),
+  );
+  const activeMiniBlackLabel =
+    shortcutMap?.miniBlackToggle?.label || miniBlackHotkey.label;
+  const stageContainerStyle =
+    !theaterMode && !isFullscreen && playerScalePercent !== 100
+      ? {
+          width: `${Math.round(1024 * (playerScalePercent / 100))}px`,
+          maxWidth: '100%',
+        }
+      : undefined;
+
+  const videoElNow = videoElRef.current;
+  const videoRenderingHealthyNow = Boolean(
+    videoTrack &&
+      videoElNow &&
+      videoElNow.videoWidth > 0 &&
+      videoElNow.videoHeight > 0 &&
+      videoElNow.readyState >= 2 &&
+      !videoElNow.paused,
+  );
+  const continuityDisplay = continuityGuardRef.current.evaluateDisplayState({
+    hasLiveVideoTrack: Boolean(videoTrack),
+    videoRenderingHealthy: videoRenderingHealthyNow,
+    isSourcePaused: isSourceVideoPaused,
+    hostTemporarilyOffline,
+    isReconnecting:
+      connectionState === ConnectionState.Reconnecting ||
+      Boolean(p2pReconnectNotice),
+    isPermanentlyEnded: Boolean(endedReason),
+  });
+  const shouldPreserveLastFrame =
+    !endedReason &&
+    !requiresCodePrompt &&
+    !localPaused &&
+    miniPlayerMode !== 'in-app' &&
+    (!hasActiveContinuityInterruption || continuityDisplay.keepFrozenFrameVisible);
+
+  return (
+    <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+      {/* Top bar */}
+      {!controlsHidden && (
+        <header className="border-b border-white/[0.08] bg-[#080607]">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={onBackHome}
+                className="min-h-[44px] min-w-[44px] px-2 -ml-2 rounded-lg text-sm text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span className="hidden sm:inline">Voltar</span>
+              </button>
+
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-[#EF4444] shrink-0" />
+                  <h1 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                    {streamInfo?.title || 'Transmissão ao vivo'}
+                  </h1>
+                </div>
+                {streamInfo?.hostName && (
+                  <p className="text-xs text-[#A1A1AA] truncate">
+                    Transmitido por {streamInfo.hostName}
+                    {streamInfo.isPrivate ? ' · Privada' : ''}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 text-xs shrink-0">
+              <button
+                type="button"
+                disabled={connectionState === ConnectionState.Connecting || Boolean(endedReason) || requiresCodePrompt}
+                onClick={handleSafeReconnect}
+                title="Reconectar à transmissão com segurança"
+                className="min-h-[34px] px-2.5 rounded-lg border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-[#EF4444] ${
+                    connectionState === ConnectionState.Connecting ||
+                    connectionState === ConnectionState.Reconnecting
+                      ? 'animate-spin'
+                      : ''
+                  }`}
+                />
+                <span className="hidden sm:inline">Reconectar</span>
+              </button>
+
+              <span
+                className={`inline-flex items-center gap-1.5 font-medium ${
+                  connStatus.tone === 'ok'
+                    ? 'text-[#E4E4E7]'
+                    : connStatus.tone === 'warn'
+                      ? 'text-[#FCA5A5]'
+                      : 'text-[#EF4444]'
+                }`}
+              >
+                <Wifi className="w-3.5 h-3.5" />
+                {hostTemporarilyOffline ? 'Transmissor reconectando...' : connStatus.label}
+              </span>
+            </div>
+          </div>
+        </header>
+      )}
+
+      {/* Player Stage */}
+      <main
+        className={`flex-1 w-full mx-auto flex flex-col gap-4 ${
+          theaterMode
+            ? 'max-w-none px-2 sm:px-4 py-2 sm:py-3'
+            : playerScalePercent > 100
+              ? 'max-w-[96vw] px-3 sm:px-6 py-4 sm:py-6'
+              : 'max-w-6xl px-3 sm:px-6 py-4 sm:py-6'
+        }`}
+      >
+        <div
+          ref={stageWrapperRef}
+          style={stageContainerStyle}
+          className={`relative w-full mx-auto aspect-video bg-black overflow-hidden flex items-center justify-center ${
+            theaterMode ? 'max-h-[84vh]' : ''
+          } ${
+            isFullscreen
+              ? 'rounded-none border-0'
+              : 'bs-fx-player bs-fx-border rounded-xl sm:rounded-2xl border border-white/[0.08]'
+          }`}
+        >
+          {controlsHidden && !requiresCodePrompt && !endedReason && (
+            <button
+              type="button"
+              onClick={handleToggleControlsVisibility}
+              className="absolute top-3 right-3 z-30 min-h-[34px] px-3 rounded-lg border border-white/15 bg-black/75 hover:bg-black/90 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer backdrop-blur-sm"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#EF4444]" />
+              Mostrar controles ({shortcutMap?.playerControlsToggle?.label || 'H'})
+            </button>
+          )}
+          {requiresCodePrompt ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const cleaned = accessCodeInput.trim().toUpperCase();
+                if (!cleaned) {
+                  setAccessCodeError('Informe o código de acesso.');
+                  return;
+                }
+                setSubmittedAccessCode(cleaned);
+              }}
+              className="p-6 text-center max-w-sm w-full space-y-4"
+            >
+              <KeyRound className="w-8 h-8 text-[#EF4444] mx-auto" />
+              <div>
+                <p className="font-display text-xl font-semibold text-white">
+                  Transmissão privada
+                </p>
+                <p className="mt-1 text-xs text-[#A1A1AA]">
+                  Esta sala exige o código exclusivo enviado pelo transmissor.
+                </p>
+              </div>
+              <input
+                type="text"
+                maxLength={16}
+                value={accessCodeInput}
+                onChange={(e) => {
+                  setAccessCodeInput(e.target.value.toUpperCase());
+                  if (accessCodeError) setAccessCodeError(null);
+                }}
+                placeholder="Digite o código"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-white/[0.12] bg-[#0D0A0B] text-white text-center font-mono-tabular tracking-widest uppercase focus:outline-none focus:border-[#EF4444]"
+              />
+              {accessCodeError && (
+                <p className="text-xs text-[#FCA5A5]">{accessCodeError}</p>
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={onBackHome}
+                  className="flex-1 min-h-[44px] px-4 rounded-xl border border-white/[0.12] bg-[#120D0F] text-sm font-medium text-white cursor-pointer"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-sm font-semibold text-white cursor-pointer"
+                >
+                  Entrar
+                </button>
+              </div>
+            </form>
+          ) : endedReason ? (
+            <div className="p-6 text-center max-w-md">
+              <AlertCircle className="w-8 h-8 text-[#EF4444] mx-auto" />
+              <p className="mt-3 font-display text-xl font-semibold text-white">
+                {endedReason}
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                {requiresAuthNotice && onOpenAccount && (
+                  <button
+                    type="button"
+                    onClick={onOpenAccount}
+                    className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-sm transition-colors cursor-pointer"
+                  >
+                    Entrar na conta
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onBackHome}
+                  className={`min-h-[44px] px-5 py-2.5 rounded-xl font-semibold text-sm transition-colors cursor-pointer ${
+                    requiresAuthNotice && onOpenAccount
+                      ? 'border border-white/[0.14] bg-white/[0.06] hover:bg-white/[0.12] text-white'
+                      : 'bg-[#DC2626] hover:bg-[#EF4444] text-white'
+                  }`}
+                >
+                  Voltar para Transmissões
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <StableVideoStage
+                videoTrack={miniPlayerMode === 'in-app' ? null : videoTrack}
+                audioTrack={audioTrack}
+                volume={volume}
+                muted={muted || localPaused}
+                onAudioBlocked={() => setCanPlaybackAudio(false)}
+                audioUnlockTrigger={audioUnlockTrigger}
+                recoveryTrigger={videoRecoveryTrigger}
+                preserveLastFrame={shouldPreserveLastFrame}
+                onValidFrameRendered={handleValidFrameRendered}
+                onVideoElement={handleVideoElement}
+                onAudioElement={handleAudioElement}
+              />
+
+              {localPaused && videoTrack && miniPlayerMode === 'none' && !hostTemporarilyOffline && (
+                <div className="absolute inset-0 z-15 flex flex-col items-center justify-center bg-black/65 px-4 text-center gap-3">
+                  <p className="text-sm font-semibold text-white">
+                    Reprodução pausada localmente
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleToggleLocalPlayPause}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    Continuar ({shortcutMap?.playerPlayPause?.label || 'P'})
+                  </button>
+                </div>
+              )}
+
+              {isSourceVideoPaused &&
+                videoTrack &&
+                miniPlayerMode === 'none' &&
+                !hostTemporarilyOffline &&
+                !localPaused &&
+                !continuityDisplay.keepFrozenFrameVisible && (
+                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/60 px-4 text-center">
+                  <div className="rounded-xl border border-white/15 bg-[#0A0708]/95 px-4 py-2.5 text-xs text-[#E4E4E7]">
+                    Vídeo pausado temporariamente na origem — aguardando retomada...
+                  </div>
+                </div>
+              )}
+
+              {miniPlayerMode === 'none' &&
+                !localPaused &&
+                (continuityDisplay.showDiscreetReconnectingBadge ||
+                  (isRecoveringVideo && videoTrack && !hostTemporarilyOffline && !isSourceVideoPaused)) && (
+                <div className="pointer-events-none absolute top-3 left-3 z-20 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] font-medium text-[#FCA5A5] inline-flex items-center gap-1.5">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  {continuityDisplay.badgeLabel ?? 'Recuperando vídeo sem interromper o áudio...'}
+                </div>
+              )}
+
+              {miniPlayerMode !== 'none' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090607]/92 text-center px-4 gap-3 z-10">
+                  <PictureInPicture2 className="w-8 h-8 text-[#EF4444]" />
+                  <p className="text-sm font-semibold text-white">
+                    Reproduzindo no Mini Black
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCloseMiniPlayer()}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <CornerUpLeft className="w-3.5 h-3.5" />
+                    Voltar ao player
+                  </button>
+                </div>
+              )}
+
+              {hostTemporarilyOffline && continuityDisplay.showFullBlockingOverlay && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/85 text-center px-4 gap-2 z-15">
+                  <Wifi className="w-7 h-7 text-[#EF4444]" />
+                  <p className="text-sm font-semibold text-white">
+                    Conexão do transmissor instável
+                  </p>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Aguardando reconexão automática sem encerrar a sala...
+                  </p>
+                </div>
+              )}
+
+              {!videoTrack && !hostTemporarilyOffline && continuityDisplay.showFullBlockingOverlay && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/80 text-center px-4 pointer-events-none gap-1.5">
+                  <p className="text-sm font-medium text-white">
+                    {p2pReconnectNotice
+                      ? p2pReconnectNotice
+                      : connectionState === ConnectionState.Connecting
+                        ? 'Conectando à transmissão...'
+                        : connectionState === ConnectionState.Reconnecting
+                          ? 'Reconectando à transmissão...'
+                          : 'Aguardando vídeo do transmissor...'}
+                  </p>
+                </div>
+              )}
+
+              {!canPlaybackAudio && audioTrack && (
+                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20">
+                  <button
+                    type="button"
+                    onClick={handleUnlockAudio}
+                    className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-sm inline-flex items-center gap-2 shadow-lg cursor-pointer whitespace-nowrap"
+                  >
+                    <Volume2 className="w-4 h-4" />
+                    Ativar áudio
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Player Primary Controls: Play/Pause, Volume, Scale, Theater, Mini Black & Fullscreen */}
+        {!controlsHidden && (
+        <div className="bs-fx-panel bs-fx-border rounded-xl border border-white/[0.08] bg-[#0D0A0B] px-4 py-3 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={!videoTrack}
+              onClick={handleToggleLocalPlayPause}
+              aria-label={localPaused ? 'Continuar reprodução' : 'Pausar reprodução'}
+              title={`${localPaused ? 'Continuar' : 'Pausar'} (${shortcutMap?.playerPlayPause?.label || 'P'})`}
+              className="min-h-[44px] min-w-[44px] rounded-lg bg-white/[0.05] hover:bg-white/[0.1] flex items-center justify-center text-white transition-colors cursor-pointer disabled:opacity-45"
+            >
+              {localPaused ? (
+                <Play className="w-4 h-4 text-[#EF4444] fill-current" />
+              ) : (
+                <Pause className="w-4 h-4 text-white" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleMuteAction}
+              aria-label={muted ? 'Ativar som' : 'Silenciar'}
+              title={`${muted ? 'Ativar áudio' : 'Silenciar'} (${shortcutMap?.playerMuteToggle?.label || 'M'})`}
+              className="min-h-[44px] min-w-[44px] rounded-lg bg-white/[0.05] hover:bg-white/[0.1] flex items-center justify-center text-white transition-colors cursor-pointer"
+            >
+              {muted || volume === 0 ? (
+                <VolumeX className="w-5 h-5 text-[#A1A1AA]" />
+              ) : (
+                <Volume2 className="w-5 h-5 text-[#EF4444]" />
+              )}
+            </button>
+
+            <div className="flex items-center gap-2.5">
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setVolume(next);
+                  if (next > 0 && muted) setMuted(false);
+                }}
+                aria-label="Volume"
+                className="w-24 sm:w-32 accent-[#DC2626] cursor-pointer"
+              />
+              <span className="text-xs font-mono-tabular text-[#A1A1AA] w-9">
+                {Math.round((muted ? 0 : volume) * 100)}%
+              </span>
+            </div>
+
+            {!audioTrack && videoTrack && (
+              <span className="hidden lg:inline text-xs text-[#71717A]">
+                Sem áudio compartilhado nesta transmissão
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            {/* Player scale controls */}
+            {!theaterMode && !isFullscreen && (
+              <div className="hidden sm:inline-flex items-center gap-1 rounded-lg bg-white/[0.04] border border-white/[0.08] px-1.5 py-1">
+                <button
+                  type="button"
+                  disabled={playerScalePercent <= PLAYER_SCALE_STEPS[0]}
+                  onClick={() => handleAdjustPlayerScale('down')}
+                  title={`Diminuir tamanho do player (${shortcutMap?.playerScaleDown?.label || 'Alt+Seta ↓'})`}
+                  aria-label="Diminuir tamanho do player"
+                  className="w-7 h-7 rounded text-[#D4D4D8] hover:text-white hover:bg-white/[0.08] inline-flex items-center justify-center cursor-pointer disabled:opacity-40"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="text-[11px] font-mono-tabular text-[#E4E4E7] px-1">
+                  {playerScalePercent}%
+                </span>
+                <button
+                  type="button"
+                  disabled={
+                    playerScalePercent >=
+                    PLAYER_SCALE_STEPS[PLAYER_SCALE_STEPS.length - 1]
+                  }
+                  onClick={() => handleAdjustPlayerScale('up')}
+                  title={`Aumentar tamanho do player (${shortcutMap?.playerScaleUp?.label || 'Alt+Seta ↑'})`}
+                  aria-label="Aumentar tamanho do player"
+                  className="w-7 h-7 rounded text-[#D4D4D8] hover:text-white hover:bg-white/[0.08] inline-flex items-center justify-center cursor-pointer disabled:opacity-40"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleToggleControlsVisibility}
+              title={`Ocultar controles (${shortcutMap?.playerControlsToggle?.label || 'H'})`}
+              aria-label="Ocultar controles do player"
+              className="bs-fx-btn min-h-[44px] px-3 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <EyeOff className="w-4 h-4" />
+              <span className="hidden xl:inline">Ocultar controles</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleTheaterMode}
+              title={`Modo teatro (${shortcutMap?.playerTheaterToggle?.label || 'T'})`}
+              aria-label={theaterMode ? 'Sair do modo teatro' : 'Ativar modo teatro'}
+              className={`bs-fx-btn min-h-[44px] px-3 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                theaterMode
+                  ? 'bg-[#DC2626] text-white'
+                  : 'bg-white/[0.05] hover:bg-white/[0.1] text-white'
+              }`}
+            >
+              <Monitor className="w-4 h-4" />
+              <span className="hidden lg:inline">Teatro</span>
+            </button>
+
+            {(theaterMode || playerScalePercent !== 100 || localPaused) && (
+              <button
+                type="button"
+                onClick={handleResetPlayerView}
+                title={`Restaurar visualização (${shortcutMap?.playerViewReset?.label || 'Alt+0'})`}
+                aria-label="Restaurar visualização padrão do player"
+                className="bs-fx-btn min-h-[44px] px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-[#D4D4D8] hover:text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={!videoTrack}
+              onClick={() => void handleToggleMiniPlayer()}
+              title={`Mini Black (${activeMiniBlackLabel})`}
+              aria-label={
+                miniPlayerMode !== 'none'
+                  ? 'Voltar ao player normal'
+                  : 'Abrir Mini Black'
+              }
+              className={`bs-fx-btn min-h-[44px] px-3 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                miniPlayerMode !== 'none'
+                  ? 'bg-[#DC2626] text-white'
+                  : 'bg-white/[0.05] hover:bg-white/[0.1] text-white'
+              }`}
+            >
+              <PictureInPicture2 className="w-4 h-4" />
+              <span className="hidden sm:inline">
+                {miniPlayerMode !== 'none' ? 'Voltar ao player' : 'Mini Black'}
+              </span>
+              <span className="hidden md:inline px-1.5 py-0.5 rounded bg-black/30 text-[10px] font-mono-tabular text-[#D4D4D8]">
+                {activeMiniBlackLabel}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleFullscreen()}
+              title={`Tela cheia (${shortcutMap?.playerFullscreenToggle?.label || 'F'})`}
+              aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+              className="bs-fx-btn min-h-[44px] min-w-[44px] px-3 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {isFullscreen ? (
+                <>
+                  <Minimize2 className="w-4 h-4" />
+                  <span className="hidden sm:inline">Sair</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-4 h-4" />
+                  <span className="hidden sm:inline">Tela cheia</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+        )}
+
+        {/* Viewer Independent Quality & FPS Selectors + Real WebRTC Measurement */}
+        {!controlsHidden && (
+        <div className="bs-fx-panel bs-fx-border rounded-xl border border-white/[0.08] bg-[#0D0A0B] p-4 flex flex-col gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Quality Selector */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <span className="text-xs font-medium text-[#A1A1AA]">
+                  Qualidade de recepção
+                </span>
+                {receivedStats.width && receivedStats.height && (
+                  <span className="text-[11px] font-mono-tabular text-[#E4E4E7]">
+                    Recebendo:{' '}
+                    <span className="text-white font-semibold">
+                      {receivedStats.width}×{receivedStats.height}
+                    </span>
+                    {activeDeliveryState.qualityMismatchLabel && (
+                      <span className="ml-1.5 text-[#FDE68A]">
+                        ({activeDeliveryState.qualityMismatchLabel})
+                      </span>
+                    )}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-5 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+                {QUALITY_OPTIONS.map((opt) => {
+                  const available = isQualityAvailable(opt.value);
+                  const isRequested = selectedQuality === opt.value;
+                  const isActiveDelivered =
+                    isRequested && activeDeliveryState.isSelectedQualityDelivered;
+                  const isPendingRequested =
+                    isRequested && !activeDeliveryState.isSelectedQualityDelivered;
+                  const isActuallyDeliveredTier =
+                    !activeDeliveryState.isSelectedQualityDelivered &&
+                    opt.value !== 'auto' &&
+                    activeDeliveryState.deliveredQualityTier === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={!available}
+                      aria-pressed={isActiveDelivered}
+                      title={
+                        !available
+                          ? 'Indisponível nesta transmissão'
+                          : isPendingRequested && activeDeliveryState.qualityMismatchLabel
+                            ? activeDeliveryState.qualityMismatchLabel
+                            : isActuallyDeliveredTier
+                              ? `${opt.label} (entregue no momento)`
+                              : opt.label
+                      }
+                      onClick={() => handleSelectQuality(opt.value)}
+                      className={`min-h-[40px] px-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+                        isActiveDelivered
+                          ? 'bg-[#DC2626] text-white cursor-pointer'
+                          : isPendingRequested
+                            ? 'border border-[#F59E0B]/70 bg-[#F59E0B]/15 text-[#FDE68A] cursor-pointer'
+                            : isActuallyDeliveredTier
+                              ? 'border border-white/25 bg-white/[0.08] text-white cursor-pointer'
+                              : available
+                                ? 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.05] cursor-pointer'
+                                : 'text-[#52525B] opacity-45 cursor-not-allowed'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {hasUnavailableQuality && (
+                <p className="mt-1.5 text-[11px] text-[#71717A]">
+                  {unavailableQualities.join(', ')}: Indisponível nesta transmissão.
+                </p>
+              )}
+            </div>
+
+            {/* FPS Selector */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <span className="text-xs font-medium text-[#A1A1AA]">
+                  FPS de recepção
+                </span>
+                {activeDeliveryState.fpsMismatchLabel && (
+                  <span className="text-[11px] font-mono-tabular text-[#FDE68A]">
+                    {activeDeliveryState.fpsMismatchLabel}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+                {FPS_OPTIONS.map((opt) => {
+                  const available = isFpsAvailable(opt.value);
+                  const isRequested = selectedFps === opt.value;
+                  const isActiveDelivered =
+                    isRequested && activeDeliveryState.isSelectedFpsDelivered;
+                  const isPendingRequested =
+                    isRequested && !activeDeliveryState.isSelectedFpsDelivered;
+                  return (
+                    <button
+                      key={String(opt.value)}
+                      type="button"
+                      disabled={!available}
+                      aria-pressed={isActiveDelivered}
+                      title={
+                        !available
+                          ? 'Indisponível nesta transmissão'
+                          : isPendingRequested && activeDeliveryState.fpsMismatchLabel
+                            ? activeDeliveryState.fpsMismatchLabel
+                            : opt.label
+                      }
+                      onClick={() => handleSelectFps(opt.value)}
+                      className={`min-h-[40px] px-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+                        isActiveDelivered
+                          ? 'bg-[#DC2626] text-white cursor-pointer'
+                          : isPendingRequested
+                            ? 'border border-[#F59E0B]/70 bg-[#F59E0B]/15 text-[#FDE68A] cursor-pointer'
+                            : available
+                              ? 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.05] cursor-pointer'
+                              : 'text-[#52525B] opacity-45 cursor-not-allowed'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[#A1A1AA]">
+            <span className="text-[#E4E4E7] font-medium">Mini Black no navegador:</span>{' '}
+            {browserOverlayCaps.capabilitySummary}
+            {browserOverlayCaps.unavailableDetails
+              ? ` ${browserOverlayCaps.unavailableDetails}`
+              : ''}
+          </p>
+
+          {(hasUnavailableQuality || hasUnavailableFps || limitationNotice) && (
+            <p className="text-xs text-[#A1A1AA]">
+              {limitationNotice ? (
+                limitationNotice
+              ) : (
+                <>
+                  Opções desativadas: Indisponível nesta transmissão (origem em{' '}
+                  <span className="font-mono-tabular text-white">
+                    {sourceMaxHeight}p · {sourceMaxFps} FPS
+                  </span>
+                  ).
+                </>
+              )}
+            </p>
+          )}
+
+          {(streamInfo?.originDiagnostics?.audio?.clippingDetected === true ||
+            viewerAudioStats?.clippingDetected === true) && (
+            <p className="text-xs text-[#FCA5A5]">
+              Saturação de áudio detectada na origem/transmissão (nível no limite máximo). O volume do espectador é apenas atenuação local (máx. 0 dB); o transmissor deve reduzir ligeiramente o volume do aplicativo capturado.
+            </p>
+          )}
+
+          {streamInfo?.originDiagnostics?.audio &&
+            (streamInfo.originDiagnostics.audio.echoCancellation === true ||
+              streamInfo.originDiagnostics.audio.noiseSuppression === true ||
+              streamInfo.originDiagnostics.audio.autoGainControl === true) && (
+              <p className="text-xs text-[#A1A1AA]">
+                O navegador/sistema do transmissor manteve filtros de voz ativos na captura ({formatOriginSurfaceAndApm(streamInfo.originDiagnostics.audio)}), o que pode reduzir a naturalidade do áudio.
+              </p>
+            )}
+
+          {viewerAudioStats?.concealedRatio !== null &&
+            viewerAudioStats?.concealedRatio !== undefined &&
+            viewerAudioStats.concealedRatio >= 0.05 && (
+              <p className="text-xs text-[#A1A1AA]">
+                Instabilidade de rede afetando o buffer de áudio ({Math.round(viewerAudioStats.concealedRatio * 100)}% de amostras compensadas por jitter/perda).
+              </p>
+            )}
+
+          {/* Active Hybrid Transport Indicator */}
+          <div className="pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[#71717A]">Transporte:</span>
+              <span className="font-semibold text-white">
+                {activeTransport === 'p2p' ? 'WebRTC P2P' : 'LiveKit Cloud'}
+              </span>
+              {activeTransport === 'p2p' && (
+                <>
+                  <span className="text-[#52525B]">·</span>
+                  <span className="text-[#A1A1AA]">
+                    {p2pTelemetry?.signalingProvider === 'hybrid-dual'
+                      ? 'Supabase + WS'
+                      : p2pTelemetry?.signalingProvider === 'supabase-realtime'
+                        ? 'Supabase Realtime'
+                        : 'WebSocket seguro'}
+                  </span>
+                </>
+              )}
+            </div>
+            {activeTransport === 'p2p' && (
+              <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[11px] text-[#A1A1AA]">
+                <span>
+                  ICE: {p2pTelemetry?.dominantCandidateType ?? 'aguardando'}
+                </span>
+                <span className="text-[#52525B]">·</span>
+                <span>
+                  {p2pTelemetry?.hasTurnTls443
+                    ? `TURN TLS 443${p2pTelemetry.usingRelayFallback ? ' (relay)' : ''}`
+                    : p2pTelemetry?.hasTurn
+                      ? `TURN configurado${p2pTelemetry.usingRelayFallback ? ' (relay)' : ''}`
+                      : 'STUN direto'}
+                </span>
+                {p2pTelemetry?.localCandidates && (
+                  <>
+                    <span className="text-[#52525B]">·</span>
+                    <span>
+                      Cand: h{p2pTelemetry.localCandidates.host}/s
+                      {p2pTelemetry.localCandidates.srflx}/r
+                      {p2pTelemetry.localCandidates.relay}
+                    </span>
+                  </>
+                )}
+                {p2pTelemetry?.rttMs !== null &&
+                  p2pTelemetry?.rttMs !== undefined && (
+                    <>
+                      <span className="text-[#52525B]">·</span>
+                      <span>RTT: {p2pTelemetry.rttMs} ms</span>
+                    </>
+                  )}
+              </div>
+            )}
+          </div>
+
+          {/* Real WebRTC getStats() Telemetry */}
+          <div className="pt-3 border-t border-white/[0.06] grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div>
+              <span className="block text-[#71717A]">
+                Resolução recebida
+              </span>
+              <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                {receivedStats.width && receivedStats.height
+                  ? `${receivedStats.width}×${receivedStats.height}`
+                  : 'Indisponível'}
+              </span>
+              <span className="mt-0.5 block text-[11px] text-[#71717A]">
+                {[receivedStats.layerLabel, receivedStats.codec]
+                  .filter(Boolean)
+                  .join(' · ') || 'Camada/codec indisponível'}
+              </span>
+            </div>
+
+            <div>
+              <span className="block text-[#71717A]">FPS efetivo</span>
+              <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                {receivedStats.fps !== null
+                  ? `${receivedStats.fps} FPS`
+                  : 'Indisponível'}
+              </span>
+              <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                Rec {receivedStats.receivedFps ?? 'Indisp.'} · Dec{' '}
+                {receivedStats.decodedFps ?? 'Indisp.'} · Exib{' '}
+                {receivedStats.renderedFps ?? 'Indisp.'}
+              </span>
+            </div>
+
+            <div>
+              <span className="block text-[#71717A]">
+                Bitrate / Perda / Descarte
+              </span>
+              <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                {formatBitrate(receivedStats.bitrateBps)}
+                {receivedStats.lossRate !== null
+                  ? ` · ${(receivedStats.lossRate * 100).toFixed(1).replace('.', ',')}%`
+                  : ''}
+              </span>
+              <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                Descartados:{' '}
+                {receivedStats.framesDroppedTotal !== null
+                  ? `${receivedStats.framesDroppedTotal} fr`
+                  : 'Indisp.'}
+                {receivedStats.packetsDiscardedTotal !== null &&
+                receivedStats.packetsDiscardedTotal > 0
+                  ? ` · ${receivedStats.packetsDiscardedTotal} pkt`
+                  : ''}{' '}
+                · Alvo: {selectedQualityLabel} · {selectedFpsLabel}
+              </span>
+            </div>
+
+            <div>
+              <span className="block text-[#71717A]">
+                Origem / Decodificação
+              </span>
+                <span
+                  className={`mt-0.5 block text-sm font-medium ${
+                    connStatus.tone === 'ok'
+                      ? 'text-white'
+                      : connStatus.tone === 'warn'
+                        ? 'text-[#FCA5A5]'
+                        : 'text-[#EF4444]'
+                  }`}
+                >
+                {connStatus.label} · {formatDecoderModeLabel(receivedStats.decoderMode)}
+              </span>
+              <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                {streamInfo?.originDiagnostics?.sourceWidth &&
+                streamInfo?.originDiagnostics?.sourceHeight
+                  ? `Captura: ${streamInfo.originDiagnostics.sourceWidth}×${streamInfo.originDiagnostics.sourceHeight}${
+                      streamInfo.originDiagnostics.captureFps !== null
+                        ? ` · ${streamInfo.originDiagnostics.captureFps} FPS`
+                        : ''
+                    }`
+                  : `Origem: ${sourceMaxHeight}p · ${sourceMaxFps} FPS`}
+                {streamInfo?.originDiagnostics?.encodedWidth &&
+                streamInfo?.originDiagnostics?.encodedHeight
+                  ? ` · Cod.: ${streamInfo.originDiagnostics.encodedWidth}×${streamInfo.originDiagnostics.encodedHeight}${
+                      streamInfo.originDiagnostics.encodeFps !== null
+                        ? ` · ${streamInfo.originDiagnostics.encodeFps} FPS`
+                        : ''
+                    }${
+                      streamInfo.originDiagnostics.codec
+                        ? ` (${streamInfo.originDiagnostics.codec})`
+                        : ''
+                    }`
+                  : ''}
+                {pubCaps.layers.length > 0
+                  ? ` · ${pubCaps.layers.length} cam.`
+                  : ''}
+              </span>
+              {streamInfo?.originDiagnostics && (
+                <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A] break-words">
+                  Encoder origem:{' '}
+                  {formatDecoderModeLabel(streamInfo.originDiagnostics.encoderMode)}
+                  {streamInfo.originDiagnostics.encoderImplementation
+                    ? ` (${streamInfo.originDiagnostics.encoderImplementation})`
+                    : ''}
+                  {formatOriginLimitationShort(
+                    streamInfo.originDiagnostics.qualityLimitationReason,
+                  )
+                    ? ` · Limit.: ${formatOriginLimitationShort(streamInfo.originDiagnostics.qualityLimitationReason)}`
+                    : ''}
+                  {formatOriginBottleneckShort(
+                    streamInfo.originDiagnostics.bottleneck,
+                  )
+                    ? ` · Gargalo: ${formatOriginBottleneckShort(streamInfo.originDiagnostics.bottleneck)}`
+                    : ''}
+                </span>
+              )}
+              <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                Tempo decod.:{' '}
+                {receivedStats.decodeTimeMs !== null
+                  ? `${receivedStats.decodeTimeMs.toFixed(1).replace('.', ',')} ms/fr`
+                  : 'Indisponível'}
+                {streamInfo?.originDiagnostics?.encodeTimeMs !== null &&
+                streamInfo?.originDiagnostics?.encodeTimeMs !== undefined
+                  ? ` · Cod.: ${streamInfo.originDiagnostics.encodeTimeMs.toFixed(1).replace('.', ',')} ms/fr`
+                  : ''}
+              </span>
+            </div>
+          </div>
+
+          {/* Real WebRTC Audio Telemetry */}
+          <div className="pt-3 border-t border-white/[0.06] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                Diagnóstico de áudio (WebRTC real)
+              </span>
+              <span className="text-[11px] font-mono-tabular text-[#71717A]">
+                {formatOriginSurfaceAndApm(streamInfo?.originDiagnostics?.audio)}
+              </span>
+            </div>
+
+            {!audioTrack ? (
+              <p className="text-xs text-[#71717A]">
+                {streamInfo?.hasTabAudio === false
+                  ? 'O transmissor não compartilhou faixa de áudio nesta transmissão.'
+                  : 'Aguardando faixa de áudio do transmissor...'}
+              </p>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <span className="block text-[#71717A]">
+                    Codec / Amostragem / Canais
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    {viewerAudioStats?.codec ?? 'Indisponível'}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                    {formatAudioSampleAndChannels(
+                      viewerAudioStats?.sampleRate ??
+                        streamInfo?.originDiagnostics?.audio?.sampleRate ??
+                        null,
+                      viewerAudioStats?.channelCount ??
+                        streamInfo?.originDiagnostics?.audio?.channelCount ??
+                        null,
+                      viewerAudioStats?.stereoSignaled ?? null,
+                    )}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[#71717A]">
+                    Bitrate de áudio (Rec. / Env.)
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    {formatBitrate(viewerAudioStats?.bitrateBps ?? null)}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                    Env.:{' '}
+                    {formatBitrate(
+                      streamInfo?.originDiagnostics?.audio?.bitrateBps ?? null,
+                    )}{' '}
+                    · Faixa:{' '}
+                    {viewerAudioStats?.trackState === 'live'
+                      ? 'Ativa'
+                      : viewerAudioStats?.trackState === 'ended'
+                        ? 'Encerrada'
+                        : 'Indisponível'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[#71717A]">
+                    Volume / Ganho / Clipping
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    {viewerAudioStats?.isMuted
+                      ? 'Mudo'
+                      : `${viewerAudioStats?.appliedVolumePercent ?? Math.round(volume * 100)}%`}{' '}
+                    · {viewerAudioStats?.gainDbLabel ?? '0 dB (Original)'}
+                  </span>
+                  <span
+                    className={`mt-0.5 block text-[11px] font-mono-tabular ${
+                      viewerAudioStats?.clippingDetected === true ||
+                      streamInfo?.originDiagnostics?.audio?.clippingDetected ===
+                        true
+                        ? 'text-[#EF4444]'
+                        : 'text-[#71717A]'
+                    }`}
+                  >
+                    {viewerAudioStats?.clippingDetected === true ||
+                    streamInfo?.originDiagnostics?.audio?.clippingDetected ===
+                      true
+                      ? 'Saturação/Clipping detectado'
+                      : viewerAudioStats?.audioLevel !== null &&
+                          viewerAudioStats?.audioLevel !== undefined
+                        ? `Nível limpo (${Math.round(viewerAudioStats.audioLevel * 100)}%)`
+                        : 'Nível: Indisponível'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[#71717A]">
+                    Jitter / Jitter buffer / Perda
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    Jitter:{' '}
+                    {viewerAudioStats?.jitterMs !== null &&
+                    viewerAudioStats?.jitterMs !== undefined
+                      ? `${viewerAudioStats.jitterMs} ms`
+                      : 'Indisponível'}
+                    {viewerAudioStats?.packetLossRate !== null &&
+                    viewerAudioStats?.packetLossRate !== undefined
+                      ? ` · ${(viewerAudioStats.packetLossRate * 100).toFixed(1).replace('.', ',')}%`
+                      : ''}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                    Buffer:{' '}
+                    {viewerAudioStats?.jitterBufferMs !== null &&
+                    viewerAudioStats?.jitterBufferMs !== undefined
+                      ? `${viewerAudioStats.jitterBufferMs} ms`
+                      : 'Indisponível'}
+                    {viewerAudioStats?.playoutDelayMs !== null &&
+                    viewerAudioStats?.playoutDelayMs !== undefined
+                      ? ` · Playout ${viewerAudioStats.playoutDelayMs} ms`
+                      : ''}
+                    {viewerAudioStats?.concealedSamplesDelta !== null &&
+                    viewerAudioStats?.concealedSamplesDelta !== undefined
+                      ? ` · Ocult. ${viewerAudioStats.concealedSamplesDelta} smp`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {videoRecoveryEvents.length > 0 && (
+            <div className="pt-3 border-t border-white/[0.06] space-y-1.5">
+              <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                Recuperação automática de vídeo (últimos eventos)
+              </span>
+              <div className="space-y-1">
+                {videoRecoveryEvents.slice(0, 3).map((ev) => (
+                  <p
+                    key={ev.id}
+                    className="text-[11px] font-mono-tabular text-[#A1A1AA] flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span className="truncate">
+                      {new Date(ev.timestamp).toLocaleTimeString('pt-BR')} · {ev.cause} ({ev.action})
+                    </span>
+                    <span
+                      className={
+                        ev.status === 'recovered' ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                      }
+                    >
+                      {ev.status === 'recovered'
+                        ? `Recuperado${ev.durationMs !== null ? ` em ${ev.durationMs} ms` : ''}`
+                        : 'Recuperando...'}
+                    </span>
+                  </p>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+        )}
+      </main>
+
+      {miniPlayerMode === 'in-app' && !endedReason && !requiresCodePrompt && (
+        <MiniPlayerOverlay
+          videoTrack={videoTrack}
+          title={streamInfo?.title || 'BLACK STREAM'}
+          hotkeyLabel={activeMiniBlackLabel}
+          volume={volume}
+          muted={muted}
+          localPaused={localPaused}
+          onToggleMute={() => setMuted((m) => !m)}
+          onChangeVolume={(next) => {
+            setVolume(next);
+            if (next > 0 && muted) setMuted(false);
+          }}
+          onTogglePlayPause={handleToggleLocalPlayPause}
+          onReturnToNormal={() => void handleCloseMiniPlayer()}
+          onCloseMiniPlayer={() => void handleCloseMiniPlayer()}
+        />
+      )}
+
+      {miniPlayerMode === 'document-pip' &&
+        docPipContainer &&
+        !endedReason &&
+        !requiresCodePrompt &&
+        createPortal(
+          <MiniBlackDocumentPip
+            videoTrack={videoTrack}
+            title={streamInfo?.title || 'BLACK STREAM'}
+            hotkeyLabel={activeMiniBlackLabel}
+            muted={muted}
+            volume={volume}
+            localPaused={localPaused}
+            canPlaybackAudio={canPlaybackAudio}
+            hasAudioTrack={Boolean(audioTrack)}
+            selectedQuality={selectedQuality}
+            availableQualities={availablePiPQualities}
+            resolutionText={
+              receivedStats.width && receivedStats.height
+                ? `${receivedStats.width}×${receivedStats.height}`
+                : '--'
+            }
+            fpsText={
+              receivedStats.fps !== null ? `${receivedStats.fps} FPS` : '--'
+            }
+            connectionLabel={connStatus.label}
+            isReconnecting={
+              connectionState === ConnectionState.Connecting ||
+              connectionState === ConnectionState.Reconnecting
+            }
+            onToggleMute={() => setMuted((m) => !m)}
+            onChangeVolume={(next) => {
+              setVolume(next);
+              if (next > 0 && muted) setMuted(false);
+            }}
+            onUnlockAudio={() => void handleUnlockAudio()}
+            onTogglePlayPause={handleToggleLocalPlayPause}
+            onSelectQuality={handleSelectQuality}
+            onSafeReconnect={handleSafeReconnect}
+            onReturnToNormal={() => {
+              void handleCloseMiniPlayer();
+              try {
+                window.focus();
+              } catch {
+                // ignore
+              }
+            }}
+            onClose={() => void handleCloseMiniPlayer()}
+            onVideoElement={(pipEl) => {
+              docPipVideoElRef.current = pipEl;
+            }}
+          />,
+          docPipContainer,
+        )}
+    </div>
+  );
+}

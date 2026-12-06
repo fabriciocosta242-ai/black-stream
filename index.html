@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="pt-BR" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>BLACK STREAM — Compartilhe sua tela com seus amigos</title>
+    <meta name="description" content="Compartilhe sua tela e o áudio da aba do Chrome com seus amigos em tempo real." />
+    <meta property="og:title" content="BLACK STREAM — Compartilhe sua tela com seus amigos" />
+    <meta property="og:description" content="Compartilhe sua tela e o áudio da aba do Chrome com seus amigos em tempo real." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#060608" />
+    <script id="bs-theme-boot">
+      (function () {
+        try {
+          var HEX_RE = /^#[0-9a-fA-F]{6}$/;
+          var ACCENTS = {
+            red: ['#DC2626', '#EF4444'],
+            blue: ['#2563EB', '#3B82F6'],
+            purple: ['#9333EA', '#A855F7'],
+            green: ['#16A34A', '#22C55E'],
+            orange: ['#EA580C', '#F97316'],
+            pink: ['#DB2777', '#EC4899'],
+          };
+          var BGS = {
+            black: ['#060608', '#0E090B', '#160C10'],
+            graphite: ['#0D0E12', '#14151B', '#1B1D24'],
+            darkgray: ['#131418', '#1B1C22', '#23252C'],
+          };
+          var VALID_STYLES = {
+            default: 1,
+            holographic: 1,
+            cyberpunk: 1,
+            'one-piece': 1,
+            'chainsaw-man': 1,
+            'demon-slayer': 1,
+            'jujutsu-kaisen': 1,
+            'luxury-gold': 1,
+            'black-clover': 1,
+            'black-smoke': 1,
+            'vinland-saga': 1,
+            'elfen-lied': 1,
+          };
+          var ANIME_ONLY_STYLES = {
+            'one-piece': 1,
+            'jujutsu-kaisen': 1,
+            'demon-slayer': 1,
+            'black-clover': 1,
+            'chainsaw-man': 1,
+            'vinland-saga': 1,
+            cyberpunk: 1,
+            'elfen-lied': 1,
+          };
+          var TARGET_ATTRS = {
+            sidebar: 'data-bs-fx-sidebar',
+            buttons: 'data-bs-fx-buttons',
+            panels: 'data-bs-fx-panels',
+            borders: 'data-bs-fx-borders',
+            player: 'data-bs-fx-player',
+            floatingPanel: 'data-bs-fx-floating',
+            miniPlayer: 'data-bs-fx-mini',
+            chat: 'data-bs-fx-chat',
+            dialogs: 'data-bs-fx-dialogs',
+          };
+          function normHex(val, fallback) {
+            if (typeof val !== 'string') return fallback;
+            var t = val.trim();
+            return HEX_RE.test(t) ? t.toUpperCase() : fallback;
+          }
+          function hexToRgb(hex) {
+            var c = normHex(hex, '#DC2626').slice(1);
+            return [
+              parseInt(c.slice(0, 2), 16),
+              parseInt(c.slice(2, 4), 16),
+              parseInt(c.slice(4, 6), 16),
+            ];
+          }
+          function lighten(hex, amount) {
+            var rgb = hexToRgb(hex);
+            var h = function (n) {
+              var s = Math.min(255, Math.round(n + (255 - n) * amount)).toString(16);
+              return s.length < 2 ? '0' + s : s;
+            };
+            return ('#' + h(rgb[0]) + h(rgb[1]) + h(rgb[2])).toUpperCase();
+          }
+          function clamp(val, min, max, fallback) {
+            var num = Number(val);
+            if (!Number.isFinite(num)) return fallback;
+            return Math.max(min, Math.min(max, Math.round(num)));
+          }
+          function safeStyle(val, fallback) {
+            return typeof val === 'string' && VALID_STYLES[val] ? val : fallback;
+          }
+          function readStoredRecord() {
+            var cacheKey = 'black_stream_active_theme_cache_v1';
+            var storages = [];
+            try { storages.push(window.sessionStorage); } catch (e) {}
+            try { storages.push(window.localStorage); } catch (e) {}
+            for (var i = 0; i < storages.length; i++) {
+              try {
+                var rawCache = storages[i].getItem(cacheKey);
+                if (!rawCache) continue;
+                var parsedCache = JSON.parse(rawCache);
+                if (
+                  parsedCache &&
+                  typeof parsedCache === 'object' &&
+                  parsedCache.scope === 'account' &&
+                  parsedCache.preferences &&
+                  typeof parsedCache.preferences === 'object'
+                ) {
+                  return {
+                    prefs: parsedCache.preferences,
+                    userId:
+                      typeof parsedCache.userId === 'string'
+                        ? parsedCache.userId
+                        : null,
+                    isAccountScope: true,
+                    hasCustomBgFlag: parsedCache.hasCustomBackgroundImage === true,
+                  };
+                }
+              } catch (e) {}
+            }
+            var guestKeys = [
+              'black_stream_guest_preferences_v1',
+              'black_stream_guest_preferences',
+              'black_stream_preferences',
+              'blackstream_preferences',
+            ];
+            for (var j = 0; j < guestKeys.length; j++) {
+              try {
+                var rawGuest = window.localStorage.getItem(guestKeys[j]);
+                if (!rawGuest) continue;
+                var parsedGuest = JSON.parse(rawGuest);
+                if (parsedGuest && typeof parsedGuest === 'object') {
+                  return {
+                    prefs: parsedGuest,
+                    userId: null,
+                    isAccountScope: false,
+                    hasCustomBgFlag: false,
+                  };
+                }
+              } catch (e) {}
+            }
+            return { prefs: {}, userId: null, isAccountScope: false, hasCustomBgFlag: false };
+          }
+
+          function findCachedSignedUrl(sbRef, userId) {
+            if (typeof sbRef !== 'string' || sbRef.indexOf('sb://blackstream-media/') !== 0) {
+              return null;
+            }
+            var objPath = sbRef.slice('sb://blackstream-media/'.length).trim();
+            if (!objPath) return null;
+            var safeSignedRe =
+              /^https:\/\/[a-zA-Z0-9.-]+\/storage\/v1\/object\/(?:sign|public)\/blackstream-media\/[^"'<>\s]+$/;
+            var storages = [];
+            try { storages.push(window.sessionStorage); } catch (e) {}
+            try { storages.push(window.localStorage); } catch (e) {}
+            var now = Date.now();
+            for (var i = 0; i < storages.length; i++) {
+              try {
+                var raw = storages[i].getItem('black_stream_signed_media_cache_v1');
+                if (!raw) continue;
+                var map = JSON.parse(raw);
+                if (!map || typeof map !== 'object') continue;
+                var entry = userId ? map[userId + ':' + objPath] : null;
+                if (
+                  entry &&
+                  typeof entry.signedUrl === 'string' &&
+                  safeSignedRe.test(entry.signedUrl) &&
+                  typeof entry.expiresAt === 'number' &&
+                  entry.expiresAt > now
+                ) {
+                  return entry.signedUrl;
+                }
+              } catch (e) {}
+            }
+            return null;
+          }
+
+          var stored = readStoredRecord();
+          var src = stored.prefs;
+          var accentPreset =
+            src.accentPreset !== undefined
+              ? src.accentPreset
+              : typeof src.accent === 'string'
+                ? src.accent
+                : typeof src.themePreset === 'string'
+                  ? src.themePreset
+                  : 'red';
+          var customAccentHex = normHex(
+            src.customAccentHex !== undefined ? src.customAccentHex : src.accentColor,
+            '#DC2626',
+          );
+          var accentHex, accentBright;
+          if (accentPreset === 'custom') {
+            accentHex = customAccentHex;
+            accentBright = lighten(accentHex, 0.2);
+          } else {
+            var aPair = ACCENTS[accentPreset] || ACCENTS.red;
+            accentHex = aPair[0];
+            accentBright = aPair[1];
+          }
+          var accentRgb = hexToRgb(accentHex).join(', ');
+
+          var bgPreset =
+            src.backgroundPreset !== undefined
+              ? src.backgroundPreset
+              : typeof src.background === 'string'
+                ? src.background
+                : 'black';
+          var rawBgRef =
+            src.backgroundImageDataUrl !== undefined
+              ? src.backgroundImageDataUrl
+              : src.backgroundImage !== undefined
+                ? src.backgroundImage
+                : src.backgroundImageUrl;
+          var hasValidBgRef = typeof rawBgRef === 'string' && rawBgRef.trim().length > 0;
+          var hasCustomBg =
+            (bgPreset === 'image' && hasValidBgRef) || stored.hasCustomBgFlag;
+          var bgSpec = bgPreset === 'image' ? BGS.black : BGS[bgPreset] || BGS.black;
+
+          var uiDensity = src.uiDensity === 'compact' ? 'compact' : 'comfortable';
+
+          var isGuestScope = !stored.isAccountScope;
+          function safeStyleForScope(val, fallback) {
+            var resolved = safeStyle(val, fallback);
+            if (isGuestScope && ANIME_ONLY_STYLES[resolved]) return 'default';
+            return resolved;
+          }
+          var vt =
+            src.visualTheme && typeof src.visualTheme === 'object'
+              ? src.visualTheme
+              : typeof src.visualStyle === 'string' && VALID_STYLES[src.visualStyle]
+                ? { globalStyle: src.visualStyle }
+                : {};
+          var vtMode = vt.mode === 'per-element' ? 'per-element' : 'unified';
+          var vtGlobal = safeStyleForScope(vt.globalStyle, 'default');
+          var rawVtEls =
+            vt.elementStyles && typeof vt.elementStyles === 'object'
+              ? vt.elementStyles
+              : {};
+          var vtEls = {};
+          for (var elKey in TARGET_ATTRS) {
+            if (Object.prototype.hasOwnProperty.call(TARGET_ATTRS, elKey)) {
+              vtEls[elKey] = safeStyleForScope(rawVtEls[elKey], 'default');
+            }
+          }
+          var vtMotion =
+            vt.motionLevel === 'off' ||
+            vt.motionLevel === 'soft' ||
+            vt.motionLevel === 'dynamic'
+              ? vt.motionLevel
+              : 'soft';
+          var vtAnim =
+            typeof vt.animationsEnabled === 'boolean' ? vt.animationsEnabled : true;
+          var ctrl =
+            vt.controls && typeof vt.controls === 'object' ? vt.controls : {};
+
+          var primaryColor = normHex(ctrl.primaryColor, '#DC2626');
+          var secondaryColor = normHex(ctrl.secondaryColor, '#9333EA');
+          var glowIntensity = clamp(ctrl.glowIntensity, 0, 100, 65);
+          var shadowIntensity = clamp(ctrl.shadowIntensity, 0, 100, 60);
+          var depth3d = clamp(ctrl.depth3d, 0, 100, 55);
+          var transparency = clamp(ctrl.transparency, 0, 100, 24);
+          var animationSpeed = clamp(ctrl.animationSpeed, 25, 200, 100);
+          var motionIntensity = clamp(ctrl.motionIntensity, 0, 100, 55);
+          var borderThickness = clamp(ctrl.borderThickness, 1, 4, 1);
+          var borderRadius = clamp(ctrl.borderRadius, 4, 24, 14);
+
+          var pRgb = hexToRgb(primaryColor).join(', ');
+          var sRgb = hexToRgb(secondaryColor).join(', ');
+
+          var durationSec = '0s';
+          var motionScale = 0;
+          if (vtAnim && vtMotion !== 'off') {
+            var speedRatio = Math.max(0.25, Math.min(2, animationSpeed / 100));
+            var baseSec = vtMotion === 'dynamic' ? 3.2 : 5.6;
+            durationSec = (baseSec / speedRatio).toFixed(2) + 's';
+            motionScale =
+              (vtMotion === 'dynamic' ? 1 : 0.48) *
+              Math.max(0, Math.min(1, motionIntensity / 100));
+          }
+          var panelAlpha = Math.max(
+            0.52,
+            Math.min(0.98, 0.96 - (transparency / 100) * 0.44),
+          );
+          var blurPx = Math.round(6 + (transparency / 100) * 16);
+
+          var root = document.documentElement;
+          root.setAttribute('data-bs-booting', '1');
+          var st = root.style;
+          st.setProperty('--bs-bg', bgSpec[0]);
+          st.setProperty('--bs-surface', bgSpec[1]);
+          st.setProperty('--bs-surface-2', bgSpec[2]);
+          st.setProperty('--bs-accent', accentHex);
+          st.setProperty('--bs-accent-bright', accentBright);
+          st.setProperty('--bs-accent-rgb', accentRgb);
+          st.setProperty('--bs-fx-primary', primaryColor);
+          st.setProperty('--bs-fx-primary-rgb', pRgb);
+          st.setProperty('--bs-fx-secondary', secondaryColor);
+          st.setProperty('--bs-fx-secondary-rgb', sRgb);
+          st.setProperty('--bs-fx-glow', (glowIntensity / 100).toFixed(2));
+          st.setProperty('--bs-fx-shadow', (shadowIntensity / 100).toFixed(2));
+          st.setProperty('--bs-fx-depth', (depth3d / 100).toFixed(2));
+          st.setProperty('--bs-fx-depth-px', Math.round((depth3d / 100) * 6) + 'px');
+          st.setProperty('--bs-fx-panel-alpha', panelAlpha.toFixed(2));
+          st.setProperty('--bs-fx-blur', blurPx + 'px');
+          st.setProperty('--bs-fx-anim-duration', durationSec);
+          st.setProperty('--bs-fx-motion-scale', motionScale.toFixed(2));
+          st.setProperty('--bs-fx-border-w', borderThickness + 'px');
+          st.setProperty('--bs-fx-radius', borderRadius + 'px');
+
+          root.setAttribute('data-density', uiDensity);
+          root.setAttribute('data-bs-custom-bg', hasCustomBg ? 'true' : 'false');
+          root.setAttribute('data-bs-motion', vtAnim ? vtMotion : 'off');
+          root.setAttribute('data-bs-animations', vtAnim ? 'on' : 'off');
+
+          var targets = Object.keys(TARGET_ATTRS);
+          for (var k = 0; k < targets.length; k++) {
+            var tId = targets[k];
+            var resolvedStyle =
+              vtMode === 'unified' ? vtGlobal : safeStyle(vtEls[tId], 'default');
+            root.setAttribute(TARGET_ATTRS[tId], resolvedStyle);
+          }
+
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute('content', bgSpec[0]);
+          }
+
+          if (hasCustomBg && hasValidBgRef && document.head && document.createElement) {
+            var trimmedBg = rawBgRef.trim();
+            var preloadHref = null;
+            if (/^\/api\/media\/[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|avif)$/i.test(trimmedBg)) {
+              preloadHref = trimmedBg;
+            } else if (trimmedBg.indexOf('sb://blackstream-media/') === 0) {
+              preloadHref = findCachedSignedUrl(trimmedBg, stored.userId);
+            }
+            if (preloadHref) {
+              var preloadLink = document.createElement('link');
+              preloadLink.rel = 'preload';
+              preloadLink.as = 'image';
+              preloadLink.href = preloadHref;
+              document.head.appendChild(preloadLink);
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      html,
+      body {
+        background-color: var(--bs-bg, #060608);
+        color: #f7f7f8;
+      }
+    </style>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Bangers&family=Cinzel:wght@700;900&family=JetBrains+Mono:wght@400;500;600&family=Oswald:wght@700&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[var(--bs-bg)] text-[#F7F7F8] antialiased selection:bg-[var(--bs-accent)]/35 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

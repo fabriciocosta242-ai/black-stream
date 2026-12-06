@@ -1,0 +1,6 @@
+{
+  "name": "BLACK STREAM",
+  "description": "Compartilhe sua tela e o áudio da aba do Chrome com seus amigos em tempo real.",
+  "requestFramePermissions": ["display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

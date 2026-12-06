@@ -1,0 +1,7186 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  ConnectionQuality,
+  ConnectionState,
+  DefaultReconnectPolicy,
+  ParticipantEvent,
+  Room,
+  RoomEvent,
+  Track,
+  VideoPreset,
+  type LocalAudioTrack,
+  type LocalVideoTrack,
+  type VideoCodec,
+} from 'livekit-client';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  Cpu,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Info,
+  KeyRound,
+  Link2,
+  Lock,
+  Minus,
+  Monitor,
+  Plus,
+  Radio,
+  RefreshCw,
+  Settings,
+  Share2,
+  ShieldOff,
+  SlidersHorizontal,
+  Square,
+  Users,
+  Volume2,
+  VolumeX,
+  Wifi,
+} from 'lucide-react';
+import { DesktopSourcePickerModal } from '../components/DesktopSourcePickerModal';
+import {
+  FloatingControlPanel,
+  type FloatingControlPanelHandle,
+} from '../components/FloatingControlPanel';
+import { InfoTipPopover } from '../components/InfoTipPopover';
+import { getDocumentPiPApi } from '../lib/browserCapabilities';
+import { syncSupabaseBackendSession } from '../lib/authClient';
+import {
+  getSupabaseAccessToken,
+  isSupabaseConfigured,
+} from '../lib/supabaseClient';
+import { StableVideoStage } from '../components/StableVideoStage';
+import {
+  buildWindowUnavailableGuidance,
+  type StableDesktopSource,
+} from '../lib/windowSourceStability';
+import {
+  classifyEncoderImplementation,
+  classifyOriginBottleneck,
+  detectHardwareCapabilities,
+  evaluateHardwareEncoderVerification,
+  getHardwareModeLabel,
+  readLiveEncoderDiagnostics,
+  type HardwareCapabilitiesReport,
+  type LiveEncoderDiagnostics,
+  type PublishCodecPlan,
+  type StatsPrevSnapshot,
+} from '../lib/hardwareAcceleration';
+import {
+  BlackNetworkEngine,
+  buildBlackHardwareProfileFromReport,
+  buildBroadcasterUniversalSnapshot,
+  buildTargetedNvencStreamPolicy,
+  detectBlackHardwareProfile,
+  estimateSceneComplexity,
+  isMixedSimulcastImplementation,
+  selectUniversalEncoderPlan,
+  shouldDeferPerformanceScaleDuringCodecProbe,
+  verifyActiveEncoderFromStats,
+  type BlackHardwareProfile,
+} from '../lib/blackEngine';
+import {
+  AdaptiveEncoderSessionManager,
+  applyPublisherCodecPreferences,
+  BroadcasterBitrateController,
+  BroadcasterPerformanceProtectionController,
+  buildAdaptiveCodecQueue,
+  buildScreenShareLayerPlan,
+  enforceSenderEncodingPreset,
+  optimizePublishCodecPlan,
+  resolveBroadcastDegradationPreference,
+  resolveLayerQualityForEncoding,
+  stopMediaTrackSafely,
+  switchActiveScreenShareSource,
+  switchLiveKitPublishCodecSafely,
+  type AdaptiveCodecCandidate,
+  type PerformanceProtectionState,
+} from '../lib/streamOptimization';
+import type { TrackPublishOptions } from 'livekit-client';
+import {
+  AdaptiveAudioBitrateController,
+  buildDisplayAudioPublishOptions,
+  enforceAudioSenderEncoding,
+  readLiveAudioDiagnostics,
+  toOriginAudioTelemetry,
+  type AudioStatsPrevSnapshot,
+  type LiveAudioDiagnostics,
+} from '../lib/audioOptimization';
+import {
+  BROADCASTER_DIAGNOSTIC_HISTORY_CAPACITY,
+  BroadcasterDiagnosticHistoryBuffer,
+  createBroadcasterDiagnosticSample,
+  recordRouteTransition,
+  recordStreamLifecycleEvent,
+  recordWindowSelectionResolution,
+  resolveStreamLifecycleEvents,
+  updateBroadcasterDiagnostics,
+  type BroadcasterPerformanceProtectionHistoryEvent,
+} from '../lib/diagnosticsRegistry';
+import {
+  ISOLATED_CAPTURE_VARIANTS,
+  isUserActivationRequiredError,
+  runIsolatedCaptureVariant,
+  type CaptureTestVariantProgress,
+  type CaptureTestVariantResult,
+} from '../lib/captureDiagnosticTest';
+import { OutgoingAudioController } from '../lib/outgoingAudioController';
+import {
+  DEFAULT_OVERLAY_HOTKEY,
+  type DesktopSelectionResolutionPayload,
+  type OverlayHotkeyConfig,
+} from '../lib/overlayHotkey';
+import type { ShortcutActionId, ShortcutMap } from '../lib/shortcuts';
+import {
+  applyVideoCaptureConstraints,
+  captureExclusiveTabScreen,
+  checkDisplayCaptureSupport,
+  confirmStreamLive,
+  endStreamSession,
+  getOrCreateAutoHostName,
+  regenerateGuestStreamInvite,
+  rejoinStreamSession,
+  revokeGuestStreamInvite,
+  ScreenCaptureError,
+  sendEndStreamBeacon,
+  sendStreamHeartbeat,
+  StartStreamError,
+  startStreamSession,
+  type ScreenCaptureResult,
+} from '../lib/streamClient';
+import {
+  P2PRoomSession,
+  type P2PSessionTelemetry,
+} from '../lib/p2pStreamEngine';
+import { DEFAULT_BLACK_BOOST_CONFIG } from '../lib/preferences';
+import {
+  formatStreamQualityLabel,
+  getBitrateForPreset,
+  MAX_MANUAL_BITRATE_MBPS,
+  MIN_MANUAL_BITRATE_MBPS,
+  QUALITY_PRESETS,
+  resolveTargetBitrateBps,
+  type AdaptiveEncoderObservability,
+  type BlackBoostConfig,
+  type BlackBoostTelemetry,
+  type ConnectedStreamViewer,
+  type HardwareAccelerationMode,
+  type OriginEncoderTelemetry,
+  type P2PConnectionPath,
+  type P2PSignalingBootstrap,
+  type PublicStream,
+  type StreamFps,
+  type StreamMode,
+  type StreamQuality,
+  type StreamTransportReason,
+} from '../shared/types';
+
+interface BroadcastViewProps {
+  hwMode?: HardwareAccelerationMode;
+  hwCapabilities?: HardwareCapabilitiesReport | null;
+  overlayHotkey?: OverlayHotkeyConfig;
+  shortcutMap?: ShortcutMap;
+  blackBoostConfig?: BlackBoostConfig;
+  autoOpenFloatingPanel?: boolean;
+  showPreLivePreview?: boolean;
+  isAuthenticated?: boolean;
+  authLoading?: boolean;
+  userName?: string;
+  onOpenAccount?: () => void;
+  onGuestStreamCreated?: () => void;
+  onRefreshCapabilities?: () => Promise<HardwareCapabilitiesReport>;
+  onOpenSettings?: () => void;
+  onRegisterShortcutHandlers?: (
+    handlers: Partial<Record<ShortcutActionId, () => void>>,
+  ) => void;
+  onLiveStatusChange?: (isLive: boolean) => void;
+  onBackHome: () => void;
+}
+
+type BroadcastPhase = 'setup' | 'connecting' | 'live' | 'ended';
+
+const QUALITIES: StreamQuality[] = ['480p', '720p', '1080p', '1440p'];
+const FPS_OPTIONS: StreamFps[] = [30, 60, 90, 120];
+
+const EMPTY_DIAGNOSTICS: LiveEncoderDiagnostics = {
+  encoderMode: 'unknown',
+  codec: null,
+  sourceWidth: null,
+  sourceHeight: null,
+  captureFps: null,
+  trackSettingsFps: null,
+  trackCapabilitiesMinFps: null,
+  trackCapabilitiesMaxFps: null,
+  trackConstraintsMaxFps: null,
+  mediaSourceFps: null,
+  encodeFps: null,
+  sentFps: null,
+  txWidth: null,
+  txHeight: null,
+  bitrateBps: null,
+  senderMaxBitrateBps: null,
+  framesDropped: null,
+  framesEncoded: null,
+  packetLossRate: null,
+  jitterMs: null,
+  rttMs: null,
+  availableOutgoingBitrate: null,
+  encoderImplementation: null,
+  qualityLimitationReason: null,
+  qualityLimitationDurations: null,
+  qualityLimitationDurationsDelta: null,
+  bottleneck: 'unknown',
+  activeLayersCount: null,
+  activeLayerRids: [],
+  encodeTimeMs: null,
+};
+
+const EMPTY_AUDIO_DIAGNOSTICS: LiveAudioDiagnostics = {
+  codec: null,
+  bitrateBps: null,
+  targetBitrateBps: null,
+  sampleRate: null,
+  channelCount: null,
+  sdpFmtpLine: null,
+  stereoSignaled: null,
+  trackState: 'unknown',
+  echoCancellation: null,
+  noiseSuppression: null,
+  autoGainControl: null,
+  voiceIsolation: null,
+  audioLevel: null,
+  clippingDetected: null,
+  packetLossRate: null,
+  jitterMs: null,
+  displaySurface: 'unknown',
+};
+
+function buildOriginDiagnostics(
+  diag: LiveEncoderDiagnostics,
+  cap: ScreenCaptureResult | null,
+  audioDiag: LiveAudioDiagnostics | null = null,
+  adaptiveEncoder: AdaptiveEncoderObservability | null = null,
+  blackBoost: BlackBoostTelemetry | null = null,
+): OriginEncoderTelemetry {
+  return {
+    sourceWidth: diag.sourceWidth ?? cap?.actualWidth ?? null,
+    sourceHeight: diag.sourceHeight ?? cap?.actualHeight ?? null,
+    captureFps: diag.captureFps ?? cap?.actualFps ?? null,
+    trackSettingsFps: diag.trackSettingsFps ?? cap?.actualFps ?? null,
+    trackCapabilitiesMaxFps:
+      diag.trackCapabilitiesMaxFps ?? cap?.capabilityMaxFps ?? null,
+    trackConstraintsMaxFps:
+      diag.trackConstraintsMaxFps ?? cap?.constraintsMaxFps ?? null,
+    mediaSourceFps: diag.mediaSourceFps,
+    encodedWidth: diag.txWidth,
+    encodedHeight: diag.txHeight,
+    encodeFps: diag.encodeFps,
+    sentFps: diag.sentFps,
+    bitrateBps: diag.bitrateBps,
+    framesDropped: diag.framesDropped,
+    encodeTimeMs: diag.encodeTimeMs,
+    codec: diag.codec,
+    encoderMode: diag.encoderMode,
+    encoderImplementation: diag.encoderImplementation,
+    qualityLimitationReason: diag.qualityLimitationReason,
+    qualityLimitationDurations: diag.qualityLimitationDurations,
+    bottleneck: diag.bottleneck,
+    audio:
+      audioDiag && cap?.hasTabAudio ? toOriginAudioTelemetry(audioDiag) : null,
+    adaptiveEncoder,
+    blackBoost,
+  };
+}
+
+function formatSurfaceLabel(
+  surface: 'browser' | 'window' | 'monitor' | 'unknown',
+): string {
+  if (surface === 'browser') return 'Guia do Chrome';
+  if (surface === 'window') return 'Janela';
+  if (surface === 'monitor') return 'Tela inteira';
+  return 'Indisponível';
+}
+
+function formatSampleRateAndChannels(
+  sampleRate: number | null,
+  channelCount: number | null,
+  stereoSignaled: boolean | null,
+): string {
+  const srText =
+    sampleRate !== null && sampleRate > 0
+      ? `${(sampleRate / 1000).toFixed(sampleRate % 1000 === 0 ? 0 : 1)} kHz`
+      : null;
+  const chText =
+    channelCount === 2
+      ? 'Estéreo (2 ch)'
+      : channelCount === 1
+        ? 'Mono (1 ch)'
+        : channelCount !== null && channelCount > 0
+          ? `${channelCount} ch`
+          : stereoSignaled === true
+            ? 'Estéreo (SDP)'
+            : null;
+  if (srText && chText) return `${srText} · ${chText}`;
+  return srText || chText || 'Indisponível';
+}
+
+function formatApmStatus(audio: LiveAudioDiagnostics): string {
+  const parts: string[] = [];
+  if (audio.echoCancellation !== null) {
+    parts.push(`AEC ${audio.echoCancellation ? 'Ativo' : 'Off'}`);
+  }
+  if (audio.noiseSuppression !== null) {
+    parts.push(`NS ${audio.noiseSuppression ? 'Ativo' : 'Off'}`);
+  }
+  if (audio.autoGainControl !== null) {
+    parts.push(`AGC ${audio.autoGainControl ? 'Ativo' : 'Off'}`);
+  }
+  if (audio.voiceIsolation !== null) {
+    parts.push(`Voz ${audio.voiceIsolation ? 'Ativo' : 'Off'}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Indisponível';
+}
+
+function formatBitrate(bps: number | null): string {
+  if (bps === null || !Number.isFinite(bps) || bps <= 0) {
+    return 'Indisponível';
+  }
+  if (bps >= 1_000_000) {
+    return `${(bps / 1_000_000).toFixed(2).replace('.', ',')} Mbps`;
+  }
+  return `${Math.round(bps / 1000)} kbps`;
+}
+
+function formatEncoderModeLabel(mode: LiveEncoderDiagnostics['encoderMode']): string {
+  if (mode === 'hardware') return 'Hardware (GPU)';
+  if (mode === 'software') return 'Software (CPU)';
+  return 'Indisponível';
+}
+
+function formatLimitationReasonLabel(reason: string | null): string {
+  if (!reason || reason === 'none') return 'Nenhuma';
+  if (reason === 'cpu') return 'CPU';
+  if (reason === 'bandwidth') return 'Rede / Banda';
+  if (reason === 'other') return 'Sistema / Encoder';
+  return reason;
+}
+
+function formatOriginBottleneckLabel(
+  bottleneck: LiveEncoderDiagnostics['bottleneck'],
+): string {
+  if (bottleneck === 'none') return 'Sem gargalo';
+  if (bottleneck === 'capture') return 'Captura (navegador / tela)';
+  if (bottleneck === 'cpu-encode') return 'Codificação CPU';
+  if (bottleneck === 'gpu-encode') return 'Codificação GPU';
+  if (bottleneck === 'network') return 'Rede / Banda';
+  return 'Indisponível';
+}
+
+function hasLiveSummaryChanged(
+  prev: LiveEncoderDiagnostics,
+  next: LiveEncoderDiagnostics,
+): boolean {
+  return (
+    prev.sourceWidth !== next.sourceWidth ||
+    prev.sourceHeight !== next.sourceHeight ||
+    prev.captureFps !== next.captureFps ||
+    prev.txWidth !== next.txWidth ||
+    prev.txHeight !== next.txHeight ||
+    prev.encodeFps !== next.encodeFps ||
+    prev.encodeTimeMs !== next.encodeTimeMs ||
+    prev.encoderMode !== next.encoderMode ||
+    prev.qualityLimitationReason !== next.qualityLimitationReason ||
+    prev.encoderImplementation !== next.encoderImplementation ||
+    prev.senderMaxBitrateBps !== next.senderMaxBitrateBps
+  );
+}
+
+function hasAudioAlertChanged(
+  prev: LiveAudioDiagnostics,
+  next: LiveAudioDiagnostics,
+): boolean {
+  return (
+    prev.clippingDetected !== next.clippingDetected ||
+    prev.echoCancellation !== next.echoCancellation ||
+    prev.noiseSuppression !== next.noiseSuppression ||
+    prev.autoGainControl !== next.autoGainControl
+  );
+}
+
+export function BroadcastView({
+  hwMode = 'auto',
+  hwCapabilities = null,
+  overlayHotkey = DEFAULT_OVERLAY_HOTKEY,
+  shortcutMap,
+  blackBoostConfig = DEFAULT_BLACK_BOOST_CONFIG,
+  autoOpenFloatingPanel = false,
+  isAuthenticated = false,
+  authLoading = false,
+  userName,
+  onOpenAccount,
+  onGuestStreamCreated,
+  onRefreshCapabilities,
+  onOpenSettings,
+  onRegisterShortcutHandlers,
+  onLiveStatusChange,
+  onBackHome,
+}: BroadcastViewProps) {
+  const [title, setTitle] = useState('');
+  const [quality, setQuality] = useState<StreamQuality>('1080p');
+  const [fps, setFps] = useState<StreamFps>(60);
+  const [manualBitrateMbps, setManualBitrateMbps] = useState<number | null>(
+    null,
+  );
+  const [selectedBroadcastMode, setSelectedBroadcastMode] =
+    useState<StreamMode>('friends');
+  const [activeStreamMode, setActiveStreamMode] =
+    useState<StreamMode>('friends');
+  const [inviteExpiresInMinutes, setInviteExpiresInMinutes] = useState<
+    number | null
+  >(null);
+  const [privateAccessCode, setPrivateAccessCode] = useState<string | null>(
+    null,
+  );
+  const [guestInviteExpiresAt, setGuestInviteExpiresAt] = useState<
+    number | null
+  >(null);
+  const [guestInviteRevoked, setGuestInviteRevoked] = useState(false);
+  const [inviteActionBusy, setInviteActionBusy] = useState<
+    'revoke' | 'regenerate' | null
+  >(null);
+  const [inviteActionNotice, setInviteActionNotice] = useState<string | null>(
+    null,
+  );
+  const [codeCopyStatus, setCodeCopyStatus] = useState<'idle' | 'copied'>(
+    'idle',
+  );
+  const [linkCopyStatus, setLinkCopyStatus] = useState<'idle' | 'copied'>(
+    'idle',
+  );
+  const [shareInviteStatus, setShareInviteStatus] = useState<
+    'idle' | 'shared' | 'copied'
+  >('idle');
+  const [connectedViewers, setConnectedViewers] = useState<
+    ConnectedStreamViewer[]
+  >([]);
+  const [viewersListExpanded, setViewersListExpanded] = useState(false);
+  const [preferredSurface, setPreferredSurface] = useState<
+    'monitor' | 'window' | 'browser'
+  >('monitor');
+  const [outgoingAudioMuted, setOutgoingAudioMuted] = useState(false);
+  const [outgoingAudioVolume, setOutgoingAudioVolume] = useState(1);
+  const [floatingPanelOpen, setFloatingPanelOpen] = useState(false);
+  const [liveControlsVisible, setLiveControlsVisible] = useState(true);
+  const [confirmStopModalOpen, setConfirmStopModalOpen] = useState(false);
+  const [shortcutConflictNotice, setShortcutConflictNotice] = useState<
+    string | null
+  >(null);
+  const [isNetworkReconnecting, setIsNetworkReconnecting] = useState(false);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+
+  const [phase, setPhase] = useState<BroadcastPhase>('setup');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
+  const [needsNewTab, setNeedsNewTab] = useState(false);
+  const [captureSupport] = useState(() => checkDisplayCaptureSupport());
+  const [captureResult, setCaptureResult] =
+    useState<ScreenCaptureResult | null>(null);
+  const [activeStream, setActiveStream] = useState<PublicStream | null>(null);
+  const [viewerCount, setViewerCount] = useState(0);
+  const [connectionState, setConnectionState] = useState<ConnectionState>(
+    ConnectionState.Disconnected,
+  );
+  const [liveDiag, setLiveDiag] =
+    useState<LiveEncoderDiagnostics>(EMPTY_DIAGNOSTICS);
+  const [liveAudioDiag, setLiveAudioDiag] = useState<LiveAudioDiagnostics>(
+    EMPTY_AUDIO_DIAGNOSTICS,
+  );
+  const [hardwareNotice, setHardwareNotice] = useState<string | null>(null);
+  const [activeCaps, setActiveCaps] =
+    useState<HardwareCapabilitiesReport | null>(hwCapabilities);
+  const [isUpdatingSettings, setIsUpdatingSettings] = useState(false);
+  const [isSwitchingSource, setIsSwitchingSource] = useState(false);
+  const [isShareInterrupted, setIsShareInterrupted] = useState(false);
+  const [switchSourceNotice, setSwitchSourceNotice] = useState<string | null>(
+    null,
+  );
+  const [desktopPickerPurpose, setDesktopPickerPurpose] = useState<
+    'start' | 'switch' | null
+  >(null);
+  const [previewDisabled, setPreviewDisabled] = useState(true);
+  const [previewRecoveryTrigger, setPreviewRecoveryTrigger] = useState(0);
+  const [blackBoostTelemetry, setBlackBoostTelemetry] =
+    useState<BlackBoostTelemetry | null>(null);
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
+  const [historyCopyStatus, setHistoryCopyStatus] = useState<
+    'idle' | 'copied' | 'error'
+  >('idle');
+  const [perfProtectionState, setPerfProtectionState] =
+    useState<PerformanceProtectionState>({
+      enabled: true,
+      scaleStep: 1,
+      extraLayersDisabled: false,
+      sentWidth: 1920,
+      sentHeight: 1080,
+      lastReason: 'Monitorando em espera (condições saudáveis)',
+      lastEvent: 'initial',
+      lastChangeAt: 0,
+      stressStreak: 0,
+      healthyStreak: 0,
+    });
+  const [captureTestPhase, setCaptureTestPhase] = useState<
+    'idle' | 'running' | 'awaiting-variant-2' | 'done' | 'error'
+  >('idle');
+  const [captureTestProgress, setCaptureTestProgress] =
+    useState<CaptureTestVariantProgress | null>(null);
+  const [captureTestResults, setCaptureTestResults] = useState<
+    CaptureTestVariantResult[]
+  >([]);
+  const [captureTestError, setCaptureTestError] = useState<string | null>(null);
+  const [isTabHidden, setIsTabHidden] = useState(() =>
+    typeof document !== 'undefined'
+      ? document.visibilityState === 'hidden'
+      : false,
+  );
+
+  const roomRef = useRef<Room | null>(null);
+  const captureRef = useRef<ScreenCaptureResult | null>(null);
+  const preferredSurfaceRef = useRef<'monitor' | 'window' | 'browser'>(
+    preferredSurface,
+  );
+  const localVideoTrackRef = useRef<LocalVideoTrack | null>(null);
+  const localAudioTrackRef = useRef<LocalAudioTrack | null>(null);
+  const outgoingAudioControllerRef = useRef<OutgoingAudioController>(
+    new OutgoingAudioController(),
+  );
+  const outgoingAudioMutedRef = useRef<boolean>(outgoingAudioMuted);
+  const outgoingAudioVolumeRef = useRef<number>(outgoingAudioVolume);
+  const statsSnapshotRef = useRef<StatsPrevSnapshot | null>(null);
+  const audioStatsSnapshotRef = useRef<AudioStatsPrevSnapshot | null>(null);
+  const bitrateControllerRef = useRef<BroadcasterBitrateController | null>(null);
+  const perfProtectionControllerRef =
+    useRef<BroadcasterPerformanceProtectionController>(
+      new BroadcasterPerformanceProtectionController(),
+    );
+  const audioBitrateControllerRef =
+    useRef<AdaptiveAudioBitrateController | null>(null);
+  const connectionQualityRef = useRef<ConnectionQuality>(
+    ConnectionQuality.Unknown,
+  );
+  const publishPlanRef = useRef<PublishCodecPlan | null>(null);
+  const publishConfigRef = useRef<{
+    simulcastLayers: VideoPreset[];
+    maxBitrate: number;
+    quality: StreamQuality;
+    fps: StreamFps;
+  } | null>(null);
+  const qualityRef = useRef<StreamQuality>(quality);
+  const fpsRef = useRef<StreamFps>(fps);
+  const manualBitrateMbpsRef = useRef<number | null>(manualBitrateMbps);
+  const reconfiguringRef = useRef(false);
+  const isSwitchingSourceRef = useRef(false);
+  const isShareInterruptedRef = useRef(false);
+  const isUserEndingRef = useRef(false);
+  const reconnectingLoopActiveRef = useRef(false);
+  const encoderSessionRef = useRef<AdaptiveEncoderSessionManager | null>(null);
+  const activePublishTargetRef = useRef<AdaptiveCodecCandidate | null>(null);
+  const activeCapsRef = useRef<HardwareCapabilitiesReport | null>(hwCapabilities);
+  const blackHardwareProfileRef = useRef<BlackHardwareProfile | null>(null);
+  const blackNetworkEngineRef = useRef<BlackNetworkEngine>(
+    new BlackNetworkEngine(),
+  );
+  const blackBoostConfigRef = useRef<BlackBoostConfig>(blackBoostConfig);
+  const blackBoostTelemetryRef = useRef<BlackBoostTelemetry | null>(null);
+  const demotedCodecsRef = useRef<Set<VideoCodec>>(new Set());
+  const observedNvencOverloadOrMixedRef = useRef<boolean>(false);
+  const liveDiagRef = useRef<LiveEncoderDiagnostics>(EMPTY_DIAGNOSTICS);
+  const liveAudioDiagRef = useRef<LiveAudioDiagnostics>(
+    EMPTY_AUDIO_DIAGNOSTICS,
+  );
+  const lastTelemetrySyncAtRef = useRef<number>(0);
+  const lastSyncedOriginKeyRef = useRef<string>('');
+  const sessionRef = useRef<{
+    roomName: string;
+    hostSecret: string;
+  } | null>(null);
+  const endingRef = useRef(false);
+  const captureTestAbortRef = useRef<AbortController | null>(null);
+  const diagnosticsExpandedRef = useRef(diagnosticsExpanded);
+  const diagnosticHistoryRef = useRef<BroadcasterDiagnosticHistoryBuffer>(
+    new BroadcasterDiagnosticHistoryBuffer(
+      BROADCASTER_DIAGNOSTIC_HISTORY_CAPACITY,
+    ),
+  );
+  const historyCopyTimerRef = useRef<number | null>(null);
+  const codeCopyTimerRef = useRef<number | null>(null);
+  const linkCopyTimerRef = useRef<number | null>(null);
+  const shareInviteTimerRef = useRef<number | null>(null);
+  const floatingPanelRef = useRef<FloatingControlPanelHandle | null>(null);
+  const [isFloatingPanelExternal, setIsFloatingPanelExternal] = useState(false);
+  const isFloatingPanelExternalRef = useRef(false);
+  isFloatingPanelExternalRef.current = isFloatingPanelExternal;
+  const p2pSessionRef = useRef<P2PRoomSession | null>(null);
+  const p2pAudioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const p2pTelemetryRef = useRef<P2PSessionTelemetry | null>(null);
+  const selectedBroadcastModeRef = useRef<StreamMode>(selectedBroadcastMode);
+  const activeStreamModeRef = useRef<StreamMode>(activeStreamMode);
+  const isAuthenticatedRef = useRef<boolean>(isAuthenticated);
+  const authLoadingRef = useRef<boolean>(authLoading);
+
+  qualityRef.current = quality;
+  fpsRef.current = fps;
+  manualBitrateMbpsRef.current = manualBitrateMbps;
+  preferredSurfaceRef.current = preferredSurface;
+  outgoingAudioMutedRef.current = outgoingAudioMuted;
+  outgoingAudioVolumeRef.current = outgoingAudioVolume;
+  diagnosticsExpandedRef.current = diagnosticsExpanded;
+  activeCapsRef.current = activeCaps;
+  blackBoostConfigRef.current = blackBoostConfig;
+  selectedBroadcastModeRef.current = selectedBroadcastMode;
+  activeStreamModeRef.current = activeStreamMode;
+  isAuthenticatedRef.current = isAuthenticated;
+  authLoadingRef.current = authLoading;
+
+  function getTargetedNvencPolicy(
+    targetQuality: StreamQuality,
+    targetFps: StreamFps,
+    transport: 'livekit' | 'p2p' = 'livekit',
+    capsOverride?: HardwareCapabilitiesReport | null,
+    diagOverride?: LiveEncoderDiagnostics | null,
+  ) {
+    const diag = diagOverride ?? liveDiagRef.current;
+    const gpu = (capsOverride ?? activeCapsRef.current)?.gpu ?? null;
+    const hasLiveSample =
+      diag.encodeFps !== null ||
+      diag.encodeTimeMs !== null ||
+      Boolean(diag.encoderImplementation);
+    const nvencConfirmed = Boolean(
+      gpu?.vendor === 'NVIDIA' &&
+        !gpu.isSoftwareRenderer &&
+        diag.encoderMode === 'hardware' &&
+        !isMixedSimulcastImplementation(diag.encoderImplementation),
+    );
+    return buildTargetedNvencStreamPolicy({
+      gpu,
+      hardwareProfile: blackHardwareProfileRef.current,
+      quality: targetQuality,
+      fps: targetFps,
+      transport,
+      liveTelemetry:
+        hasLiveSample || observedNvencOverloadOrMixedRef.current
+          ? {
+              encoderImplementation: diag.encoderImplementation,
+              encoderMode: diag.encoderMode,
+              encodeFps: diag.encodeFps,
+              captureFps: diag.mediaSourceFps ?? diag.captureFps,
+              encodeTimeMs: diag.encodeTimeMs,
+              qualityLimitationReason: diag.qualityLimitationReason,
+              framesDropped: diag.framesDropped,
+              activeLayersCount: diag.activeLayersCount,
+              nvencConfirmed,
+              observedSessionOverloadOrMixed:
+                observedNvencOverloadOrMixedRef.current,
+              networkBandwidthConstrained:
+                diag.qualityLimitationReason === 'bandwidth',
+            }
+          : null,
+    });
+  }
+
+  function resolveCurrentP2pConnectionPath(): P2PConnectionPath {
+    const telemetry = p2pTelemetryRef.current;
+    if (!telemetry) return 'unknown';
+    if (
+      telemetry.usingRelayFallback ||
+      telemetry.dominantCandidateType === 'relay'
+    ) {
+      return 'turn-relay';
+    }
+    if (
+      telemetry.dominantCandidateType === 'host' ||
+      telemetry.dominantCandidateType === 'srflx' ||
+      telemetry.dominantCandidateType === 'prflx' ||
+      telemetry.connectedPeers > 0
+    ) {
+      return 'direct-stun';
+    }
+    return 'unknown';
+  }
+
+  useEffect(() => {
+    if (bitrateControllerRef.current) {
+      bitrateControllerRef.current.setBlackBoostConfig(blackBoostConfig);
+      const nextTelemetry = bitrateControllerRef.current.getBlackBoostTelemetry();
+      blackBoostTelemetryRef.current = nextTelemetry;
+      setBlackBoostTelemetry(nextTelemetry);
+    }
+  }, [blackBoostConfig]);
+
+  useEffect(() => {
+    if (hwCapabilities) {
+      setActiveCaps(hwCapabilities);
+    }
+  }, [hwCapabilities]);
+
+  const latestShortcutActionsRef = useRef<{
+    toggleFloatingPanel: () => void;
+    toggleLiveControlsPanel: () => void;
+    startBroadcast: () => void;
+    requestStopBroadcast: () => void;
+    selectSource: () => void;
+    switchSource: () => void;
+    toggleAudio: () => void;
+    applyQuality: (q: StreamQuality) => void;
+    setOutgoingVolume: (v: number) => void;
+    confirmStop: () => void;
+  }>({
+    toggleFloatingPanel: () => {},
+    toggleLiveControlsPanel: () => {},
+    startBroadcast: () => {},
+    requestStopBroadcast: () => {},
+    selectSource: () => {},
+    switchSource: () => {},
+    toggleAudio: () => {},
+    applyQuality: () => {},
+    setOutgoingVolume: () => {},
+    confirmStop: () => {},
+  });
+
+  useEffect(() => {
+    onLiveStatusChange?.(phase === 'live' || phase === 'connecting');
+  }, [phase, onLiveStatusChange]);
+
+  // Sync Electron always-on-top floating overlay visibility & commands while live
+  useEffect(() => {
+    if (phase !== 'live') {
+      floatingPanelRef.current?.closeExternalPiP();
+      setFloatingPanelOpen(false);
+      setIsFloatingPanelExternal(false);
+      setConfirmStopModalOpen(false);
+      setShortcutConflictNotice(null);
+      window.blackStreamDesktop?.toggleAlwaysOnTopOverlay?.(false);
+      window.blackStreamDesktop?.updateElectronOverlayState?.({ live: false });
+      return undefined;
+    }
+
+    if (autoOpenFloatingPanel) {
+      setFloatingPanelOpen(true);
+    }
+
+    let disposeVisibility: (() => void) | undefined;
+    let disposeOverlayCmd: (() => void) | undefined;
+
+    if (window.blackStreamDesktop?.onOverlayVisibilityChanged) {
+      disposeVisibility = window.blackStreamDesktop.onOverlayVisibilityChanged(
+        (visible) => {
+          setFloatingPanelOpen(visible);
+        },
+      );
+    }
+
+    if (window.blackStreamDesktop?.onElectronOverlayCommand) {
+      disposeOverlayCmd = window.blackStreamDesktop.onElectronOverlayCommand(
+        (cmd) => {
+          if (!cmd || typeof cmd.type !== 'string') return;
+          if (cmd.type === 'toggle-mute') {
+            latestShortcutActionsRef.current.toggleAudio();
+          } else if (cmd.type === 'set-volume') {
+            latestShortcutActionsRef.current.setOutgoingVolume(
+              Number(cmd.payload ?? 1),
+            );
+          } else if (cmd.type === 'set-quality' && cmd.payload) {
+            latestShortcutActionsRef.current.applyQuality(
+              cmd.payload as StreamQuality,
+            );
+          } else if (cmd.type === 'switch-source') {
+            latestShortcutActionsRef.current.switchSource();
+          } else if (cmd.type === 'request-stop') {
+            setConfirmStopModalOpen(true);
+          } else if (cmd.type === 'cancel-stop') {
+            setConfirmStopModalOpen(false);
+          } else if (cmd.type === 'confirm-stop') {
+            setConfirmStopModalOpen(false);
+            latestShortcutActionsRef.current.confirmStop();
+          } else if (cmd.type === 'close-overlay') {
+            setFloatingPanelOpen(false);
+          }
+        },
+      );
+    }
+
+    return () => {
+      disposeVisibility?.();
+      disposeOverlayCmd?.();
+    };
+  }, [phase, autoOpenFloatingPanel]);
+
+  useEffect(() => {
+    if (phase === 'live') {
+      window.blackStreamDesktop?.toggleAlwaysOnTopOverlay?.(floatingPanelOpen);
+    }
+  }, [phase, floatingPanelOpen]);
+
+  // Keep Electron floating HUD state in sync whenever live telemetry or settings change
+  useEffect(() => {
+    if (phase !== 'live' || !captureResult) return;
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.updateElectronOverlayState) return;
+
+    const capturedH = captureResult.actualHeight ?? null;
+    const supportedQualities: StreamQuality[] = QUALITIES.filter((q) => {
+      if (q === quality) return true;
+      if (!capturedH) return true;
+      if (q === '1440p') return capturedH >= 1260;
+      if (q === '1080p') return capturedH >= 940;
+      if (q === '720p') return capturedH >= 640;
+      return true;
+    });
+
+    const compactRes =
+      liveDiag.txWidth && liveDiag.txHeight
+        ? `${liveDiag.txHeight}p`
+        : formatStreamQualityLabel(quality);
+    const compactFpsVal =
+      liveDiag.encodeFps && liveDiag.encodeFps > 0
+        ? liveDiag.encodeFps
+        : liveDiag.captureFps ?? captureResult.actualFps;
+
+    bridge.updateElectronOverlayState({
+      live: true,
+      title: activeStream?.title || title.trim() || 'Transmissão ao vivo',
+      quality,
+      supportedQualities,
+      currentFps: compactFpsVal,
+      currentResolution: compactRes,
+      hasAudioTrack: captureResult.hasTabAudio,
+      outgoingAudioMuted,
+      outgoingAudioVolume,
+      hotkeyLabel:
+        shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label,
+      confirmingStop: confirmStopModalOpen,
+    });
+  }, [
+    phase,
+    captureResult,
+    quality,
+    liveDiag.txWidth,
+    liveDiag.txHeight,
+    liveDiag.encodeFps,
+    liveDiag.captureFps,
+    activeStream?.title,
+    title,
+    outgoingAudioMuted,
+    outgoingAudioVolume,
+    shortcutMap?.floatingPanelToggle?.label,
+    overlayHotkey.label,
+    confirmStopModalOpen,
+  ]);
+
+  const handleToggleFloatingPanel = () => {
+    if (phase !== 'live') return;
+    const isElectron = Boolean(window.blackStreamDesktop?.toggleAlwaysOnTopOverlay);
+    if (!isElectron && getDocumentPiPApi() && floatingPanelRef.current) {
+      if (isFloatingPanelExternalRef.current) {
+        floatingPanelRef.current.closeExternalPiP();
+        setFloatingPanelOpen(false);
+        return;
+      }
+      void floatingPanelRef.current.openExternalPiPFromGesture().then((opened) => {
+        if (opened) {
+          setFloatingPanelOpen(false);
+        } else {
+          setFloatingPanelOpen((prev) => !prev);
+        }
+      });
+      return;
+    }
+    setFloatingPanelOpen((prev) => !prev);
+  };
+
+  // Populate always-fresh shortcut handlers for App-level dispatcher
+  latestShortcutActionsRef.current = {
+    toggleFloatingPanel: () => {
+      if (phase === 'live') {
+        handleToggleFloatingPanel();
+      } else if (phase === 'setup') {
+        setShortcutConflictNotice(
+          'Inicie a transmissão para abrir o painel rápido sobre jogos.',
+        );
+        window.setTimeout(() => setShortcutConflictNotice(null), 2600);
+      }
+    },
+    toggleLiveControlsPanel: () => {
+      if (phase === 'live') {
+        setLiveControlsVisible((prev) => !prev);
+      }
+    },
+    startBroadcast: () => {
+      if (
+        phase === 'setup' &&
+        captureTestPhase !== 'running' &&
+        !(!isAuthenticatedRef.current && authLoadingRef.current)
+      ) {
+        void handleStartBroadcast();
+      }
+    },
+    requestStopBroadcast: () => {
+      if (phase === 'live') {
+        setConfirmStopModalOpen(true);
+      }
+    },
+    selectSource: () => {
+      if (
+        phase === 'setup' &&
+        captureTestPhase !== 'running' &&
+        !(!isAuthenticatedRef.current && authLoadingRef.current)
+      ) {
+        void handleStartBroadcast();
+      } else if (
+        phase === 'live' &&
+        !isSwitchingSource &&
+        !isUpdatingSettings &&
+        !isNetworkReconnecting
+      ) {
+        void handleSwitchShareSource();
+      }
+    },
+    switchSource: () => {
+      if (
+        phase === 'live' &&
+        !isSwitchingSource &&
+        !isUpdatingSettings &&
+        !isNetworkReconnecting
+      ) {
+        void handleSwitchShareSource();
+      }
+    },
+    toggleAudio: () => {
+      if (phase === 'live' && !captureRef.current?.hasTabAudio) {
+        setShortcutConflictNotice(
+          'Nenhuma faixa de áudio foi capturada nesta transmissão.',
+        );
+        window.setTimeout(() => setShortcutConflictNotice(null), 2600);
+        return;
+      }
+      void applyOutgoingAudioState(
+        outgoingAudioVolumeRef.current,
+        !outgoingAudioMutedRef.current,
+      );
+    },
+    applyQuality: (q: StreamQuality) => {
+      void applyLiveStreamSettings(q, fpsRef.current);
+    },
+    setOutgoingVolume: (v: number) => {
+      void applyOutgoingAudioState(v, false);
+    },
+    confirmStop: () => {
+      void handleStopBroadcast();
+    },
+  };
+
+  useEffect(() => {
+    if (!onRegisterShortcutHandlers) return;
+    onRegisterShortcutHandlers({
+      floatingPanelToggle: () =>
+        latestShortcutActionsRef.current.toggleFloatingPanel(),
+      broadcastPanelToggle: () =>
+        latestShortcutActionsRef.current.toggleLiveControlsPanel(),
+      broadcastStart: () =>
+        latestShortcutActionsRef.current.startBroadcast(),
+      broadcastStopRequest: () =>
+        latestShortcutActionsRef.current.requestStopBroadcast(),
+      broadcastSelectSource: () =>
+        latestShortcutActionsRef.current.selectSource(),
+      broadcastSwitchSource: () =>
+        latestShortcutActionsRef.current.switchSource(),
+      broadcastAudioToggle: () =>
+        latestShortcutActionsRef.current.toggleAudio(),
+    });
+  }, [onRegisterShortcutHandlers]);
+
+  function stopCaptureResultTracks(
+    target: ScreenCaptureResult | null | undefined,
+    excludeTracks?: Set<MediaStreamTrack>,
+  ) {
+    if (!target) return;
+    const tracks = new Set<MediaStreamTrack>();
+    tracks.add(target.videoTrack);
+    if (target.audioTrack) {
+      tracks.add(target.audioTrack);
+    }
+    try {
+      for (const t of target.mediaStream?.getTracks?.() ?? []) {
+        tracks.add(t);
+      }
+    } catch {
+      // ignore
+    }
+    for (const track of tracks) {
+      if (excludeTracks?.has(track)) continue;
+      if (
+        captureRef.current?.videoTrack === track ||
+        captureRef.current?.audioTrack === track
+      ) {
+        continue;
+      }
+      try {
+        track.onended = null;
+        if (track.readyState !== 'ended') {
+          track.stop();
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function cleanupBroadcast(notifyServer: boolean) {
+    if (endingRef.current) return;
+    endingRef.current = true;
+    reconnectingLoopActiveRef.current = false;
+    setIsNetworkReconnecting(false);
+    setReconnectAttempt(0);
+
+    const currentSession = sessionRef.current;
+    const currentCapture = captureRef.current;
+    const currentRoom = roomRef.current;
+    const currentP2p = p2pSessionRef.current;
+
+    outgoingAudioControllerRef.current.dispose();
+
+    if (currentCapture) {
+      try {
+        currentCapture.videoTrack.onended = null;
+        currentCapture.videoTrack.stop();
+      } catch {
+        // ignore
+      }
+      if (currentCapture.audioTrack) {
+        try {
+          currentCapture.audioTrack.onended = null;
+          currentCapture.audioTrack.stop();
+        } catch {
+          // ignore
+        }
+      }
+      captureRef.current = null;
+    }
+
+    localVideoTrackRef.current = null;
+    localAudioTrackRef.current = null;
+    p2pAudioTrackRef.current = null;
+    isSwitchingSourceRef.current = false;
+    isShareInterruptedRef.current = false;
+    setIsSwitchingSource(false);
+    setIsShareInterrupted(false);
+    setSwitchSourceNotice(null);
+    setFloatingPanelOpen(false);
+    statsSnapshotRef.current = null;
+    audioStatsSnapshotRef.current = null;
+    liveAudioDiagRef.current = EMPTY_AUDIO_DIAGNOSTICS;
+    bitrateControllerRef.current = null;
+    blackBoostTelemetryRef.current = null;
+    setBlackBoostTelemetry(null);
+    p2pTelemetryRef.current = null;
+    audioBitrateControllerRef.current = null;
+    connectionQualityRef.current = ConnectionQuality.Unknown;
+    publishPlanRef.current = null;
+    publishConfigRef.current = null;
+    encoderSessionRef.current = null;
+    activePublishTargetRef.current = null;
+    demotedCodecsRef.current.clear();
+    observedNvencOverloadOrMixedRef.current = false;
+    lastSyncedOriginKeyRef.current = '';
+    lastTelemetrySyncAtRef.current = 0;
+    diagnosticHistoryRef.current.clear();
+    if (historyCopyTimerRef.current !== null) {
+      window.clearTimeout(historyCopyTimerRef.current);
+      historyCopyTimerRef.current = null;
+    }
+    if (codeCopyTimerRef.current !== null) {
+      window.clearTimeout(codeCopyTimerRef.current);
+      codeCopyTimerRef.current = null;
+    }
+    if (linkCopyTimerRef.current !== null) {
+      window.clearTimeout(linkCopyTimerRef.current);
+      linkCopyTimerRef.current = null;
+    }
+    if (shareInviteTimerRef.current !== null) {
+      window.clearTimeout(shareInviteTimerRef.current);
+      shareInviteTimerRef.current = null;
+    }
+    setConnectedViewers([]);
+    setViewersListExpanded(false);
+    setShareInviteStatus('idle');
+    updateBroadcasterDiagnostics(null);
+
+    if (currentP2p) {
+      try {
+        await currentP2p.disconnect(notifyServer);
+      } catch {
+        // ignore
+      }
+      p2pSessionRef.current = null;
+    }
+
+    if (currentRoom) {
+      try {
+        await currentRoom.disconnect(true);
+      } catch {
+        // ignore
+      }
+      roomRef.current = null;
+    }
+
+    if (notifyServer && currentSession) {
+      await endStreamSession(
+        currentSession.roomName,
+        currentSession.hostSecret,
+        activeStreamModeRef.current,
+      );
+    }
+    sessionRef.current = null;
+  }
+
+  // Ensure tab close / navigation cleans up room & avoids ghost streams
+  useEffect(() => {
+    function handlePageLeave() {
+      const session = sessionRef.current;
+      if (session) {
+        sendEndStreamBeacon(
+          session.roomName,
+          session.hostSecret,
+          activeStreamModeRef.current,
+        );
+      }
+    }
+
+    window.addEventListener('pagehide', handlePageLeave);
+    window.addEventListener('beforeunload', handlePageLeave);
+
+    return () => {
+      window.removeEventListener('pagehide', handlePageLeave);
+      window.removeEventListener('beforeunload', handlePageLeave);
+      captureTestAbortRef.current?.abort();
+      isUserEndingRef.current = true;
+      void cleanupBroadcast(true);
+    };
+  }, []);
+
+  const lastDesktopResolutionRef =
+    useRef<DesktopSelectionResolutionPayload | null>(null);
+
+  // Forward Electron desktop source resolution telemetry (including retries, match kind, and zero silent screen fallback)
+  useEffect(() => {
+    const unsub = window.blackStreamDesktop?.onDesktopSelectionResolved?.((ev) => {
+      lastDesktopResolutionRef.current = ev;
+      recordWindowSelectionResolution({
+        mode: 'electron',
+        requestedSourceId: ev.requestedSourceId,
+        requestedKind: ev.requestedKind,
+        requestedName: ev.requestedName,
+        processHint: ev.processHint,
+        matchedSourceId: ev.matchedSourceId,
+        matchedKind: ev.matchedKind,
+        matchedBy: ev.matchedBy,
+        matchAttempts: ev.matchAttempts,
+        durationMs: ev.durationMs,
+        fallbackToScreenOccurred: ev.fallbackToScreenOccurred,
+        error: ev.error,
+        timestamp: ev.timestamp,
+      });
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
+
+  // Automatically pause local <video> preview rendering when browser tab is backgrounded
+  // (e.g. while playing a fullscreen game) without interrupting WebRTC capture or publishing.
+  useEffect(() => {
+    if (phase !== 'live') {
+      setIsTabHidden(false);
+      return undefined;
+    }
+
+    const handleVisibilityChange = () => {
+      const hidden = document.visibilityState === 'hidden';
+      setIsTabHidden(hidden);
+      if (!hidden) {
+        setPreviewRecoveryTrigger((v) => v + 1);
+      }
+    };
+
+    handleVisibilityChange();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [phase]);
+
+  // Periodic heartbeat while live with real measured WebRTC resolution & capture cadence
+  useEffect(() => {
+    if (phase !== 'live') return undefined;
+
+    const timer = window.setInterval(() => {
+      const session = sessionRef.current;
+      const room = roomRef.current;
+      const p2p = p2pSessionRef.current;
+      const cap = captureRef.current;
+      const diag = liveDiagRef.current;
+      if (!session || (!room && !p2p)) return;
+
+      const count = room
+        ? room.remoteParticipants.size
+        : p2p
+          ? p2p.getConnectedPeerCount()
+          : 0;
+      setViewerCount(count);
+
+      const curQuality = qualityRef.current;
+      const curFps = fpsRef.current;
+      const preset = QUALITY_PRESETS[curQuality];
+      const maxSourceWidth = cap?.actualWidth
+        ? Math.min(cap.actualWidth, preset.width)
+        : preset.width;
+      const maxSourceHeight = cap?.actualHeight
+        ? Math.min(cap.actualHeight, preset.height)
+        : preset.height;
+      const maxSourceFps =
+        cap?.actualFps && cap.actualFps > 0
+          ? Math.min(cap.actualFps, curFps)
+          : curFps;
+
+      // Always report the real maximum capability of the captured/configured source
+      // so transient encoder/BWE dips or static frames never disable 1080p/60fps for viewers,
+      // while also sharing measured originDiagnostics separately.
+      void sendStreamHeartbeat(
+        session.roomName,
+        session.hostSecret,
+        {
+          viewerCount: count,
+          quality: curQuality,
+          fps: curFps,
+          actualWidth: maxSourceWidth,
+          actualHeight: maxSourceHeight,
+          actualFps: maxSourceFps,
+          hasTabAudio: cap?.hasTabAudio ?? false,
+          p2pConnectionPath:
+            p2p && !room ? resolveCurrentP2pConnectionPath() : undefined,
+          originDiagnostics: buildOriginDiagnostics(
+            diag,
+            cap,
+            liveAudioDiagRef.current,
+            encoderSessionRef.current?.getObservabilitySnapshot() ?? null,
+            blackBoostTelemetryRef.current,
+          ),
+        },
+        activeStreamModeRef.current,
+        (viewers) => {
+          setConnectedViewers(viewers);
+        },
+      );
+    }, 6000);
+
+    return () => window.clearInterval(timer);
+  }, [phase]);
+
+  // Measure real WebRTC capture, encoder, codec, bitrate & dropped frames via RTCRtpSender.getStats()
+  useEffect(() => {
+    if (phase !== 'live') {
+      setLiveDiag(EMPTY_DIAGNOSTICS);
+      setLiveAudioDiag(EMPTY_AUDIO_DIAGNOSTICS);
+      liveAudioDiagRef.current = EMPTY_AUDIO_DIAGNOSTICS;
+      statsSnapshotRef.current = null;
+      audioStatsSnapshotRef.current = null;
+      return undefined;
+    }
+
+    let cancelled = false;
+
+    async function executeAdaptiveCodecSwitch(
+      nextCandidate: AdaptiveCodecCandidate,
+      switchReason:
+        | 'stall'
+        | 'slow-software'
+        | 'encoder-bottleneck'
+        | 'rollback-best-measured',
+      measuredDiag: LiveEncoderDiagnostics,
+    ) {
+      const room = roomRef.current;
+      const cap = captureRef.current;
+      const pubCfg = publishConfigRef.current;
+      const currentPlan = publishPlanRef.current;
+      const sessionMgr = encoderSessionRef.current;
+      if (
+        !room ||
+        !cap ||
+        !pubCfg ||
+        !currentPlan ||
+        !sessionMgr ||
+        cancelled ||
+        endingRef.current ||
+        reconfiguringRef.current ||
+        isSwitchingSourceRef.current ||
+        room.state !== ConnectionState.Connected ||
+        cap.videoTrack.readyState !== 'live'
+      ) {
+        return;
+      }
+
+      reconfiguringRef.current = true;
+
+      const previousCandidate: AdaptiveCodecCandidate = {
+        codec: currentPlan.primaryCodec,
+        scalabilityMode: currentPlan.scalabilityMode,
+        expectedHardware: currentPlan.expectedHardware,
+        reason: currentPlan.fallbackToSoftware ? 'software-safe' : 'probe-hw',
+      };
+
+      const buildPublishOptions = (
+        candidate: AdaptiveCodecCandidate,
+      ): TrackPublishOptions => {
+        activePublishTargetRef.current = candidate;
+        const nvencPolicy = getTargetedNvencPolicy(
+          pubCfg.quality,
+          pubCfg.fps,
+          'livekit',
+        );
+        return {
+          name: 'screen-video',
+          stream: 'black-stream-av',
+          source: Track.Source.ScreenShare,
+          videoCodec: candidate.codec,
+          scalabilityMode: candidate.scalabilityMode,
+          simulcast: pubCfg.simulcastLayers.length > 0,
+          screenShareSimulcastLayers:
+            pubCfg.simulcastLayers.length > 0
+              ? pubCfg.simulcastLayers
+              : undefined,
+          backupCodec: false,
+          screenShareEncoding: {
+            maxBitrate: pubCfg.maxBitrate,
+            maxFramerate: pubCfg.fps,
+            priority: 'high',
+          },
+          degradationPreference: resolveBroadcastDegradationPreference(
+            pubCfg.quality,
+            pubCfg.fps,
+            {
+              preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps,
+              networkConstrained:
+                liveDiagRef.current.qualityLimitationReason === 'bandwidth',
+              singleLayerConfirmedHardware:
+                nvencPolicy.singleLayerRecommended &&
+                liveDiagRef.current.encoderMode === 'hardware',
+            },
+          ),
+        };
+      };
+
+      try {
+        const swapRes = await switchLiveKitPublishCodecSafely({
+          room,
+          rawVideoTrack: cap.videoTrack,
+          targetCandidate: nextCandidate,
+          previousCandidate,
+          buildPublishOptions,
+        });
+
+        if (swapRes.videoTrack) {
+          localVideoTrackRef.current = swapRes.videoTrack;
+        }
+
+        const effectiveCandidate =
+          swapRes.appliedCandidate ?? previousCandidate;
+
+        if (!swapRes.ok) {
+          recordStreamLifecycleEvent({
+            role: 'broadcaster',
+            roomName: sessionRef.current?.roomName ?? null,
+            transport: 'livekit',
+            category: 'codec-switch',
+            event: swapRes.recoveredToFallback
+              ? 'adaptive-codec-switch-recovered'
+              : 'adaptive-codec-switch-failed',
+            reason: `${previousCandidate.codec} -> ${nextCandidate.codec} (${switchReason})`,
+            detail: swapRes.error ?? null,
+          });
+          demotedCodecsRef.current.add(nextCandidate.codec);
+          demotedCodecsRef.current.delete(effectiveCandidate.codec);
+          sessionMgr.revertFailedSwitch(nextCandidate.codec, effectiveCandidate);
+          sessionMgr.recordPublishResult({
+            action:
+              switchReason === 'rollback-best-measured' ? 'rollback' : 'switch',
+            fromCodec: previousCandidate.codec,
+            toCodec: nextCandidate.codec,
+            reason: switchReason,
+            outcome: swapRes.recoveredToFallback ? 'recovered' : 'failed',
+            error: swapRes.error ?? null,
+          });
+          if (swapRes.appliedCandidate && swapRes.recoveredToFallback) {
+            sessionMgr.recordPublishResult({
+              action: 'recovery',
+              fromCodec: nextCandidate.codec,
+              toCodec: swapRes.appliedCandidate.codec,
+              reason: `recovered-after-${nextCandidate.codec}-publish-error`,
+              outcome: 'published',
+              error: swapRes.error ?? null,
+            });
+          }
+          publishPlanRef.current = {
+            primaryCodec: effectiveCandidate.codec,
+            backupCodec: false,
+            scalabilityMode: effectiveCandidate.scalabilityMode,
+            expectedHardware: effectiveCandidate.expectedHardware,
+            fallbackToSoftware: !effectiveCandidate.expectedHardware,
+            notice: null,
+          };
+          setHardwareNotice(
+            swapRes.recoveredToFallback
+              ? `Não foi possível publicar em ${nextCandidate.codec.toUpperCase()}; transmissão mantida em ${effectiveCandidate.codec.toUpperCase()}.`
+              : `Não foi possível concluir a troca segura de codec ao vivo (${swapRes.error ?? 'erro desconhecido'}).`,
+          );
+          return;
+        }
+
+        if (switchReason !== 'rollback-best-measured') {
+          demotedCodecsRef.current.add(previousCandidate.codec);
+        }
+        recordStreamLifecycleEvent({
+          role: 'broadcaster',
+          roomName: sessionRef.current?.roomName ?? null,
+          transport: 'livekit',
+          category: 'codec-switch',
+          event:
+            switchReason === 'rollback-best-measured'
+              ? 'adaptive-codec-rollback-published'
+              : 'adaptive-codec-switch-published',
+          reason: `${previousCandidate.codec} -> ${nextCandidate.codec} (${switchReason})`,
+          detail: null,
+          resolvedAt: Date.now(),
+        });
+        sessionMgr.confirmSwitchPublished(
+          nextCandidate.codec,
+          switchReason !== 'rollback-best-measured',
+        );
+        sessionMgr.recordPublishResult({
+          action:
+            switchReason === 'rollback-best-measured' ? 'rollback' : 'switch',
+          fromCodec: previousCandidate.codec,
+          toCodec: nextCandidate.codec,
+          reason: switchReason,
+          outcome: 'published',
+          error: null,
+        });
+
+        publishPlanRef.current = {
+          primaryCodec: nextCandidate.codec,
+          backupCodec: false,
+          scalabilityMode: nextCandidate.scalabilityMode,
+          expectedHardware: nextCandidate.expectedHardware,
+          fallbackToSoftware: !nextCandidate.expectedHardware,
+          notice: null,
+        };
+
+        const perfCtrl = perfProtectionControllerRef.current;
+        const swapNvencPolicy = getTargetedNvencPolicy(
+          pubCfg.quality,
+          pubCfg.fps,
+          'livekit',
+        );
+        const fallbackPresetRes = await enforceSenderEncodingPreset(
+          localVideoTrackRef.current,
+          {
+            quality: pubCfg.quality,
+            fps: pubCfg.fps,
+            nativeWidth: cap.actualWidth,
+            nativeHeight: cap.actualHeight,
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+            scalabilityMode: nextCandidate.scalabilityMode,
+            performanceScaleStep: perfCtrl.getScaleStep(),
+            disableExtraSimulcastLayers: perfCtrl.areExtraLayersDisabled(),
+            preserveResolutionAt60Fps: swapNvencPolicy.preserveResolutionAt60Fps,
+          },
+        );
+        sessionMgr.recordNegotiationStatus({
+          scalabilityModeRejected:
+            fallbackPresetRes.scalabilityModeRejected ?? false,
+        });
+        bitrateControllerRef.current = new BroadcasterBitrateController(
+          pubCfg.maxBitrate,
+          {
+            quality: pubCfg.quality,
+            fps: pubCfg.fps,
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+            blackBoostConfig: blackBoostConfigRef.current,
+          },
+        );
+        const initialBoost = bitrateControllerRef.current.getBlackBoostTelemetry();
+        blackBoostTelemetryRef.current = initialBoost;
+        setBlackBoostTelemetry(initialBoost);
+        statsSnapshotRef.current = null;
+
+        const prevCodecLabel = (
+          measuredDiag.codec || currentPlan.primaryCodec
+        ).toUpperCase();
+        const prevImpl = measuredDiag.encoderImplementation
+          ? ` (${measuredDiag.encoderImplementation})`
+          : '';
+        const detailMetric =
+          switchReason === 'stall'
+            ? '0 frames codificados'
+            : switchReason === 'rollback-best-measured'
+              ? 'melhor desempenho medido na sessão'
+              : `${measuredDiag.encodeTimeMs?.toFixed(1).replace('.', ',') ?? '?'} ms/frame · ${measuredDiag.encodeFps ?? 0} FPS`;
+
+        if (!fallbackPresetRes.ok) {
+          setHardwareNotice(
+            `Alternado para ${nextCandidate.codec.toUpperCase()} após gargalo em ${prevCodecLabel}${prevImpl} (${detailMetric}), mas parte dos parâmetros de envio não foi aceita (${fallbackPresetRes.error ?? 'erro desconhecido'}).`,
+          );
+        } else if (switchReason === 'rollback-best-measured') {
+          setHardwareNotice(
+            `Retornado para ${nextCandidate.codec.toUpperCase()} (${detailMetric}) sem interromper a sala ou o áudio.`,
+          );
+        } else {
+          setHardwareNotice(
+            `Codificação em ${prevCodecLabel}${prevImpl} apresentou gargalo sustentado (${detailMetric}); alternado para ${nextCandidate.codec.toUpperCase()} sem interromper a sala.`,
+          );
+        }
+      } catch {
+        setHardwareNotice(
+          'Não foi possível concluir a troca segura de codec ao vivo; mantendo transmissão atual.',
+        );
+      } finally {
+        reconfiguringRef.current = false;
+      }
+    }
+
+    async function pollDiagnostics() {
+      const p2p = p2pSessionRef.current;
+      const track = localVideoTrackRef.current;
+      const rawTrack = captureRef.current?.videoTrack ?? null;
+      if (cancelled) return;
+
+      if (p2p && !roomRef.current) {
+        try {
+          const telemetry = await p2p.collectTelemetry();
+          if (cancelled) return;
+          p2pTelemetryRef.current = telemetry;
+          setViewerCount(telemetry.connectedPeers);
+
+          const now = Date.now();
+          const rawSettings = rawTrack?.getSettings?.();
+          const trackSrcW =
+            typeof rawSettings?.width === 'number'
+              ? rawSettings.width
+              : captureRef.current?.actualWidth ?? null;
+          const trackSrcH =
+            typeof rawSettings?.height === 'number'
+              ? rawSettings.height
+              : captureRef.current?.actualHeight ?? null;
+          const srcW = telemetry.mediaSourceWidth ?? trackSrcW;
+          const srcH = telemetry.mediaSourceHeight ?? trackSrcH;
+          const trackSettingsFps =
+            typeof rawSettings?.frameRate === 'number'
+              ? Math.round(rawSettings.frameRate)
+              : captureRef.current?.actualFps ?? null;
+          const realMediaSourceFps = telemetry.mediaSourceFps ?? null;
+          const realEncodeFps = telemetry.encodeFps ?? null;
+          const realSentFps = telemetry.sentFps ?? null;
+          const txW = telemetry.outboundWidth ?? null;
+          const txH = telemetry.outboundHeight ?? null;
+          const p2pEncoderMode = classifyEncoderImplementation(
+            telemetry.encoderImplementation ?? null,
+            telemetry.powerEfficientEncoder ?? undefined,
+          );
+          const p2pBottleneck = classifyOriginBottleneck({
+            targetFps: fpsRef.current,
+            trackSettingsFps,
+            mediaSourceFps: realMediaSourceFps,
+            encodeFps: realEncodeFps,
+            sentFps: realSentFps,
+            framesEncoded: telemetry.framesEncodedDelta ?? null,
+            encodeTimeMs: telemetry.encodeTimeMs ?? null,
+            encoderMode: p2pEncoderMode,
+            qualityLimitationReason: telemetry.qualityLimitationReason ?? null,
+            qualityLimitationDurationsDelta:
+              telemetry.qualityLimitationDurationsDelta ?? null,
+            packetLossRate: telemetry.packetLossRate,
+            sourceHeight: srcH,
+            txHeight: txH,
+          });
+          const p2pDiag: LiveEncoderDiagnostics = {
+            ...EMPTY_DIAGNOSTICS,
+            encoderMode: p2pEncoderMode,
+            codec: telemetry.codec,
+            sourceWidth: srcW,
+            sourceHeight: srcH,
+            captureFps: realMediaSourceFps,
+            trackSettingsFps,
+            mediaSourceFps: realMediaSourceFps,
+            encodeFps: realEncodeFps,
+            sentFps: realSentFps,
+            txWidth: txW,
+            txHeight: txH,
+            bitrateBps: telemetry.aggregateOutboundBitrateBps,
+            framesEncoded: telemetry.framesEncoded ?? null,
+            framesDropped: telemetry.framesDropped ?? null,
+            encodeTimeMs: telemetry.encodeTimeMs ?? null,
+            encoderImplementation: telemetry.encoderImplementation ?? null,
+            qualityLimitationReason: telemetry.qualityLimitationReason ?? null,
+            qualityLimitationDurations:
+              telemetry.qualityLimitationDurations ?? null,
+            qualityLimitationDurationsDelta:
+              telemetry.qualityLimitationDurationsDelta ?? null,
+            availableOutgoingBitrate: telemetry.availableOutgoingBitrateBps ?? null,
+            packetLossRate: telemetry.packetLossRate,
+            jitterMs: telemetry.jitterMs,
+            rttMs: telemetry.rttMs,
+            bottleneck: p2pBottleneck,
+            activeLayersCount: telemetry.connectedPeers > 0 ? 1 : 0,
+            qpDelta: telemetry.qpDelta ?? null,
+            framesEncodedDelta: telemetry.framesEncodedDelta ?? null,
+            powerEfficientEncoder: telemetry.powerEfficientEncoder ?? null,
+          };
+          liveDiagRef.current = p2pDiag;
+          setLiveDiag(p2pDiag);
+          diagnosticHistoryRef.current.push(
+            createBroadcasterDiagnosticSample(p2pDiag, now),
+          );
+
+          const p2pNetEval = blackNetworkEngineRef.current.evaluate({
+            rttMs: telemetry.rttMs,
+            jitterMs: telemetry.jitterMs,
+            packetLossRate: telemetry.packetLossRate,
+            availableOutgoingBitrateBps: telemetry.availableOutgoingBitrateBps ?? null,
+            targetBitrateBps: resolveTargetBitrateBps(
+              qualityRef.current,
+              fpsRef.current,
+              manualBitrateMbpsRef.current,
+            ),
+            bandwidthLimited: telemetry.qualityLimitationReason === 'bandwidth',
+            candidateType: telemetry.dominantCandidateType,
+            transport: 'p2p',
+            now,
+          });
+          if (
+            manualBitrateMbpsRef.current === null &&
+            !reconfiguringRef.current &&
+            telemetry.connectedPeers > 0
+          ) {
+            void p2p.applyAdaptiveBitrateScale(p2pNetEval.recommendedBitrateScale);
+          }
+
+          const hwProfile =
+            blackHardwareProfileRef.current ??
+            buildBlackHardwareProfileFromReport(activeCapsRef.current);
+          const p2pVerification = verifyActiveEncoderFromStats(
+            activeCapsRef.current?.gpu ?? null,
+            {
+              encoderMode: p2pDiag.encoderMode,
+              encoderImplementation: p2pDiag.encoderImplementation,
+              codec: p2pDiag.codec,
+              encodeTimeMs: p2pDiag.encodeTimeMs,
+              encodeFps: p2pDiag.encodeFps,
+              powerEfficientEncoder: p2pDiag.powerEfficientEncoder,
+            },
+          );
+          const p2pComplexity = estimateSceneComplexity({
+            qpDelta: p2pDiag.qpDelta,
+            framesEncodedDelta: p2pDiag.framesEncodedDelta,
+            actualBitrateBps: p2pDiag.bitrateBps,
+            targetBitrateBps: resolveTargetBitrateBps(
+              qualityRef.current,
+              fpsRef.current,
+              manualBitrateMbpsRef.current,
+            ),
+            codec: p2pDiag.codec,
+          });
+          const p2pEngineSnap = buildBroadcasterUniversalSnapshot({
+            updatedAt: now,
+            transport: 'p2p',
+            roomName: sessionRef.current?.roomName ?? null,
+            targetQuality: qualityRef.current,
+            targetFps: fpsRef.current,
+            hardware: hwProfile,
+            diagnostics: p2pDiag,
+            verification: p2pVerification,
+            complexity: p2pComplexity,
+            network: p2pNetEval,
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+            performanceProtection: perfProtectionState,
+          });
+          updateBroadcasterDiagnostics({
+            updatedAt: now,
+            roomName: sessionRef.current?.roomName ?? null,
+            targetQuality: qualityRef.current,
+            targetFps: fpsRef.current,
+            diagnostics: p2pDiag,
+            history: diagnosticHistoryRef.current.toArray(),
+            audioDiagnostics: captureRef.current?.hasTabAudio
+              ? liveAudioDiagRef.current
+              : null,
+            blackEngine: p2pEngineSnap,
+          });
+        } catch {
+          // ignore transient WebRTC P2P stats error
+        }
+        return;
+      }
+
+      if (!track) return;
+
+      try {
+        const audioTrack = localAudioTrackRef.current;
+        const rawAudioTrack = captureRef.current?.audioTrack ?? null;
+        const displaySurface = captureRef.current?.displaySurface ?? 'unknown';
+
+        const [videoRes, audioRes] = await Promise.all([
+          readLiveEncoderDiagnostics(
+            track,
+            rawTrack,
+            statsSnapshotRef.current,
+            fpsRef.current,
+          ),
+          rawAudioTrack
+            ? readLiveAudioDiagnostics(
+                audioTrack,
+                rawAudioTrack,
+                displaySurface,
+                audioStatsSnapshotRef.current,
+              )
+            : Promise.resolve({
+                diagnostics: {
+                  ...EMPTY_AUDIO_DIAGNOSTICS,
+                  displaySurface,
+                },
+                nextSnapshot: null,
+              }),
+        ]);
+        if (cancelled) return;
+
+        const { diagnostics, nextSnapshot } = videoRes;
+        statsSnapshotRef.current = nextSnapshot;
+        const prevLiveDiag = liveDiagRef.current;
+        liveDiagRef.current = diagnostics;
+        if (
+          diagnosticsExpandedRef.current ||
+          hasLiveSummaryChanged(prevLiveDiag, diagnostics)
+        ) {
+          setLiveDiag(diagnostics);
+        }
+
+        audioStatsSnapshotRef.current = audioRes.nextSnapshot;
+        const prevAudioDiag = liveAudioDiagRef.current;
+        liveAudioDiagRef.current = audioRes.diagnostics;
+        if (
+          diagnosticsExpandedRef.current ||
+          hasAudioAlertChanged(prevAudioDiag, audioRes.diagnostics)
+        ) {
+          setLiveAudioDiag(audioRes.diagnostics);
+        }
+
+        const now = Date.now();
+        const plan = publishPlanRef.current;
+        const sessionMgr = encoderSessionRef.current;
+        const activeViewers = roomRef.current?.remoteParticipants.size ?? 0;
+
+        const perfCtrl = perfProtectionControllerRef.current;
+        let senderEncodings: RTCRtpEncodingParameters[] = [];
+        try {
+          senderEncodings = track.sender?.getParameters?.()?.encodings ?? [];
+        } catch {
+          senderEncodings = [];
+        }
+        const hasSimulcastLayers = senderEncodings.length > 1;
+        const hasActiveExtraLayers =
+          hasSimulcastLayers &&
+          senderEncodings.some((enc, idx) => {
+            const layerQ = resolveLayerQualityForEncoding({
+              rid: enc.rid,
+              index: idx,
+              total: senderEncodings.length,
+              topQuality: qualityRef.current,
+            });
+            return layerQ !== qualityRef.current && enc.active !== false;
+          });
+
+        const liveMixedSimulcast = isMixedSimulcastImplementation(
+          diagnostics.encoderImplementation,
+        );
+        if (liveMixedSimulcast) {
+          observedNvencOverloadOrMixedRef.current = true;
+        }
+
+        // Evaluate sustained measured encoding performance with hysteresis, cooldown,
+        // attempt budget, and automatic rollback to best measured encoder.
+        // Passes hasActiveExtraSimulcastLayers so mixed HW+SW simulcast sheds extra
+        // layers to single-layer hardware FIRST instead of demoting H.264 GPU to CPU VP8.
+        let pendingSwitch:
+          | {
+              target: AdaptiveCodecCandidate;
+              reason:
+                | 'stall'
+                | 'slow-software'
+                | 'encoder-bottleneck'
+                | 'rollback-best-measured';
+            }
+          | null = null;
+
+        if (
+          plan &&
+          sessionMgr &&
+          !reconfiguringRef.current &&
+          !isSwitchingSourceRef.current &&
+          !endingRef.current &&
+          roomRef.current?.state === ConnectionState.Connected
+        ) {
+          const decision = sessionMgr.ingestAndDecide({
+            diagnostics,
+            targetFps: fpsRef.current,
+            activeViewers,
+            hasActiveExtraSimulcastLayers: hasActiveExtraLayers,
+            now,
+          });
+
+          if (
+            (decision.action === 'switch' || decision.action === 'rollback') &&
+            decision.target &&
+            decision.reason
+          ) {
+            pendingSwitch = {
+              target: decision.target,
+              reason: decision.reason,
+            };
+          }
+        }
+
+        const probeCoordination = shouldDeferPerformanceScaleDuringCodecProbe({
+          encoderSettled: sessionMgr ? sessionMgr.isSettled() : null,
+          encoderSwitchInFlight: Boolean(pendingSwitch),
+          hasAlternativeCodecCandidate: sessionMgr
+            ? !sessionMgr.isLockedToBest()
+            : false,
+          encoderMode: diagnostics.encoderMode,
+          isMixedSimulcast: liveMixedSimulcast,
+          hasActiveExtraLayers,
+        });
+
+        const liveNvencPolicy = getTargetedNvencPolicy(
+          qualityRef.current,
+          fpsRef.current,
+          'livekit',
+          undefined,
+          diagnostics,
+        );
+        const perfEval = perfCtrl.evaluate({
+          diagnostics,
+          targetQuality: qualityRef.current,
+          targetFps: fpsRef.current,
+          nativeWidth: captureRef.current?.actualWidth ?? null,
+          nativeHeight: captureRef.current?.actualHeight ?? null,
+          hasSimulcastLayers,
+          hasActiveExtraLayers,
+          deferDuringCodecProbe: probeCoordination.defer,
+          isMixedSimulcast: liveMixedSimulcast,
+          fastShedExtraLayersOnContention:
+            liveNvencPolicy.fastShedExtraLayersOnContention,
+          now,
+        });
+
+        if (perfEval.state.extraLayersDisabled) {
+          observedNvencOverloadOrMixedRef.current = true;
+        }
+
+        const shouldReassertExtraLayerDisable =
+          !perfEval.needsSenderUpdate &&
+          perfCtrl.isEnabled() &&
+          perfCtrl.areExtraLayersDisabled() &&
+          hasActiveExtraLayers;
+
+        const effectiveSingleLayerHw =
+          diagnostics.encoderMode === 'hardware' &&
+          !liveMixedSimulcast &&
+          (!hasSimulcastLayers ||
+            perfEval.state.extraLayersDisabled ||
+            !hasActiveExtraLayers);
+
+        if (
+          (perfEval.needsSenderUpdate || shouldReassertExtraLayerDisable) &&
+          !reconfiguringRef.current
+        ) {
+          await enforceSenderEncodingPreset(track, {
+            quality: qualityRef.current,
+            fps: fpsRef.current,
+            nativeWidth: captureRef.current?.actualWidth ?? null,
+            nativeHeight: captureRef.current?.actualHeight ?? null,
+            bitrateScale: bitrateControllerRef.current?.getCurrentScale() ?? 1,
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+            scalabilityMode: publishPlanRef.current?.scalabilityMode,
+            performanceScaleStep: perfEval.state.scaleStep,
+            disableExtraSimulcastLayers: perfEval.state.extraLayersDisabled,
+            restoreExtraSimulcastLayers: perfEval.restoreExtraLayers,
+            preserveResolutionAt60Fps: liveNvencPolicy.preserveResolutionAt60Fps,
+            networkConstrained: diagnostics.qualityLimitationReason === 'bandwidth',
+            singleLayerConfirmedHardware: effectiveSingleLayerHw,
+          });
+          if (perfEval.restoreExtraLayers) {
+            const trackWithDynacast = track as unknown as {
+              refreshSubscribedCodecs?: () => Promise<void>;
+            };
+            await trackWithDynacast.refreshSubscribedCodecs?.();
+          }
+        }
+
+        if (perfEval.changed || diagnosticsExpandedRef.current) {
+          setPerfProtectionState((prev) => {
+            const next = perfEval.state;
+            if (
+              prev.enabled === next.enabled &&
+              prev.scaleStep === next.scaleStep &&
+              prev.extraLayersDisabled === next.extraLayersDisabled &&
+              prev.sentWidth === next.sentWidth &&
+              prev.sentHeight === next.sentHeight &&
+              prev.lastReason === next.lastReason &&
+              prev.lastEvent === next.lastEvent
+            ) {
+              return prev;
+            }
+            return next;
+          });
+        }
+
+        const perfHistoryEvent:
+          | BroadcasterPerformanceProtectionHistoryEvent
+          | undefined = perfEval.changed
+          ? {
+              ativa: perfEval.state.enabled,
+              degrau: perfEval.state.scaleStep,
+              resolucaoEnviada: `${perfEval.state.sentWidth}×${perfEval.state.sentHeight}`,
+              camadasExtrasDesligadas: perfEval.state.extraLayersDisabled,
+              evento: perfEval.state.lastEvent,
+              motivo: perfEval.state.lastReason,
+            }
+          : undefined;
+
+        const historySample = createBroadcasterDiagnosticSample(
+          diagnostics,
+          now,
+          perfHistoryEvent,
+        );
+        diagnosticHistoryRef.current.push(historySample);
+        const historySnapshot = diagnosticHistoryRef.current.toArray();
+
+        // Silent intelligent bitrate & BLACK BOOST adjustment based on real WebRTC RTT, jitter, loss & BWE
+        await bitrateControllerRef.current?.step(
+          track,
+          connectionQualityRef.current,
+          () => reconfiguringRef.current,
+          {
+            targetFps: fpsRef.current,
+            bottleneck: diagnostics.bottleneck,
+            encodeFps: diagnostics.encodeFps,
+          },
+        );
+
+        const nextBlackBoost =
+          bitrateControllerRef.current?.getBlackBoostTelemetry() ?? null;
+        const prevBoost = blackBoostTelemetryRef.current;
+        blackBoostTelemetryRef.current = nextBlackBoost;
+        if (
+          diagnosticsExpandedRef.current ||
+          prevBoost?.mode !== nextBlackBoost?.mode ||
+          prevBoost?.cappedBy !== nextBlackBoost?.cappedBy ||
+          Math.abs((prevBoost?.boostScale ?? 1) - (nextBlackBoost?.boostScale ?? 1)) >= 0.03
+        ) {
+          setBlackBoostTelemetry(nextBlackBoost);
+        }
+
+        const adaptiveObs = sessionMgr?.getObservabilitySnapshot(now) ?? null;
+        const originSnapshot = buildOriginDiagnostics(
+          diagnostics,
+          captureRef.current,
+          audioRes.diagnostics,
+          adaptiveObs,
+          nextBlackBoost,
+        );
+
+        const lkNetEval = blackNetworkEngineRef.current.evaluate({
+          rttMs: diagnostics.rttMs,
+          jitterMs: diagnostics.jitterMs,
+          packetLossRate: diagnostics.packetLossRate,
+          availableOutgoingBitrateBps: diagnostics.availableOutgoingBitrate,
+          targetBitrateBps: diagnostics.senderMaxBitrateBps,
+          bandwidthLimited: diagnostics.qualityLimitationReason === 'bandwidth',
+          transport: 'livekit',
+          now,
+        });
+        const lkHwProfile =
+          blackHardwareProfileRef.current ??
+          buildBlackHardwareProfileFromReport(activeCapsRef.current);
+        const lkVerification = verifyActiveEncoderFromStats(
+          activeCapsRef.current?.gpu ?? null,
+          {
+            encoderMode: diagnostics.encoderMode,
+            encoderImplementation: diagnostics.encoderImplementation,
+            codec: diagnostics.codec,
+            encodeTimeMs: diagnostics.encodeTimeMs,
+            encodeFps: diagnostics.encodeFps,
+            powerEfficientEncoder: diagnostics.powerEfficientEncoder,
+          },
+        );
+        const lkComplexity = estimateSceneComplexity({
+          qpDelta: diagnostics.qpDelta,
+          framesEncodedDelta: diagnostics.framesEncodedDelta,
+          actualBitrateBps: diagnostics.bitrateBps,
+          targetBitrateBps: diagnostics.senderMaxBitrateBps,
+          codec: diagnostics.codec,
+        });
+        const lkEngineSnap = buildBroadcasterUniversalSnapshot({
+          updatedAt: now,
+          transport: 'livekit',
+          roomName: sessionRef.current?.roomName ?? null,
+          targetQuality: qualityRef.current,
+          targetFps: fpsRef.current,
+          hardware: lkHwProfile,
+          diagnostics,
+          verification: lkVerification,
+          complexity: lkComplexity,
+          network: lkNetEval,
+          manualBitrateMbps: manualBitrateMbpsRef.current,
+          blackBoost: nextBlackBoost,
+          performanceProtection: perfEval.state,
+          encoderSettled: sessionMgr ? sessionMgr.isSettled() : null,
+          coordinationNote: probeCoordination.note,
+        });
+
+        updateBroadcasterDiagnostics({
+          updatedAt: now,
+          roomName: sessionRef.current?.roomName ?? null,
+          targetQuality: quality,
+          targetFps: fps,
+          diagnostics,
+          history: historySnapshot,
+          audioDiagnostics: rawAudioTrack ? audioRes.diagnostics : null,
+          adaptiveEncoder: adaptiveObs,
+          originDiagnostics: originSnapshot,
+          performanceProtection: perfEval.state,
+          blackBoost: nextBlackBoost,
+          blackEngine: lkEngineSnap,
+        });
+
+        if (
+          audioTrack &&
+          audioBitrateControllerRef.current &&
+          !reconfiguringRef.current
+        ) {
+          await audioBitrateControllerRef.current.step(
+            audioTrack,
+            audioRes.diagnostics,
+            connectionQualityRef.current,
+          );
+        }
+
+        // Promptly sync originDiagnostics to server when codec/resolution/limitation/audio/adaptive changes
+        const session = sessionRef.current;
+        const cap = captureRef.current;
+        const aDiag = audioRes.diagnostics;
+        const originSyncKey = `${diagnostics.codec ?? ''}|${diagnostics.encoderMode}|${diagnostics.encoderImplementation ?? ''}|${diagnostics.txWidth ?? ''}x${diagnostics.txHeight ?? ''}|${diagnostics.qualityLimitationReason ?? ''}|${diagnostics.bottleneck}|${aDiag.codec ?? ''}|${aDiag.channelCount ?? ''}|${aDiag.clippingDetected ? 1 : 0}|${aDiag.echoCancellation ? 1 : 0}${aDiag.noiseSuppression ? 1 : 0}${aDiag.autoGainControl ? 1 : 0}|${adaptiveObs?.currentCodec ?? ''}|${adaptiveObs?.attemptsUsed ?? 0}|${adaptiveObs?.switchHistory.length ?? 0}|${adaptiveObs?.lastDecisionReason ?? ''}|${nextBlackBoost?.mode ?? ''}:${nextBlackBoost?.boostScale.toFixed(2) ?? ''}`;
+        if (
+          session &&
+          roomRef.current &&
+          originSyncKey !== lastSyncedOriginKeyRef.current &&
+          now - lastTelemetrySyncAtRef.current >= 2500
+        ) {
+          lastSyncedOriginKeyRef.current = originSyncKey;
+          lastTelemetrySyncAtRef.current = now;
+          const curQ = qualityRef.current;
+          const curF = fpsRef.current;
+          const presetCap = QUALITY_PRESETS[curQ];
+          void sendStreamHeartbeat(
+            session.roomName,
+            session.hostSecret,
+            {
+              viewerCount: roomRef.current.remoteParticipants.size,
+              quality: curQ,
+              fps: curF,
+              actualWidth: cap?.actualWidth
+                ? Math.min(cap.actualWidth, presetCap.width)
+                : presetCap.width,
+              actualHeight: cap?.actualHeight
+                ? Math.min(cap.actualHeight, presetCap.height)
+                : presetCap.height,
+              actualFps:
+                cap?.actualFps && cap.actualFps > 0
+                  ? Math.min(cap.actualFps, curF)
+                  : curF,
+              hasTabAudio: cap?.hasTabAudio ?? false,
+              originDiagnostics: originSnapshot,
+            },
+            activeStreamModeRef.current,
+          );
+        }
+
+        if (pendingSwitch) {
+          void executeAdaptiveCodecSwitch(
+            pendingSwitch.target,
+            pendingSwitch.reason,
+            diagnostics,
+          );
+          return;
+        }
+
+        // Inform honestly when browser runs in software encoder implementation
+        if (
+          hwMode !== 'disabled' &&
+          plan?.expectedHardware &&
+          diagnostics.encoderMode === 'software' &&
+          (encoderSessionRef.current?.getAttemptedCodecs().size ?? 0) <= 1
+        ) {
+          const encName =
+            diagnostics.encoderImplementation || diagnostics.codec || 'CPU';
+          setHardwareNotice(
+            `O navegador está utilizando codificação por software (${encName}) neste momento; monitorando desempenho real.`,
+          );
+        }
+      } catch {
+        // Ignore transient stats read failures
+      }
+    }
+
+    let timeoutId: number | null = null;
+
+    const scheduleNextPoll = () => {
+      if (cancelled) return;
+      const sessionMgr = encoderSessionRef.current;
+      const delayMs = sessionMgr && !sessionMgr.isSettled() ? 2000 : 5000;
+      timeoutId = window.setTimeout(() => {
+        void runPollCycle();
+      }, delayMs);
+    };
+
+    const runPollCycle = async () => {
+      if (cancelled) return;
+      await pollDiagnostics();
+      scheduleNextPoll();
+    };
+
+    void runPollCycle();
+
+    return () => {
+      cancelled = true;
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [phase, hwMode, quality, fps]);
+
+  async function publishScreenVideoTrack(
+    room: Room,
+    capture: ScreenCaptureResult,
+    targetQuality: StreamQuality,
+    targetFps: StreamFps,
+    resolvedCaps: HardwareCapabilitiesReport | null,
+  ) {
+    const nvencPolicy = getTargetedNvencPolicy(
+      targetQuality,
+      targetFps,
+      'livekit',
+      resolvedCaps,
+    );
+    const layerPlan = buildScreenShareLayerPlan({
+      quality: targetQuality,
+      fps: targetFps,
+      nativeWidth: capture.actualWidth,
+      nativeHeight: capture.actualHeight,
+      manualBitrateMbps: manualBitrateMbpsRef.current,
+      maxExtraSimulcastLayers: nvencPolicy.maxExtraSimulcastLayers,
+    });
+
+    const serverVersion = (
+      room.engine as { serverVersion?: string } | undefined
+    )?.serverVersion;
+
+    const queue = buildAdaptiveCodecQueue({
+      hwMode,
+      caps: resolvedCaps,
+      roomEnabledCodecs: room.localParticipant.enabledPublishVideoCodecs,
+      avoidCodecs: demotedCodecsRef.current,
+    });
+    const plan = optimizePublishCodecPlan({
+      hwMode,
+      caps: resolvedCaps,
+      roomEnabledCodecs: room.localParticipant.enabledPublishVideoCodecs,
+      usingSimulcast: layerPlan.simulcastLayers.length > 0,
+      quality: targetQuality,
+      fps: targetFps,
+      serverVersion,
+      avoidCodecs: demotedCodecsRef.current,
+    });
+    const initialCandidate: AdaptiveCodecCandidate =
+      queue.find((c) => c.codec === plan.primaryCodec) ?? {
+        codec: plan.primaryCodec,
+        scalabilityMode: plan.scalabilityMode,
+        expectedHardware: plan.expectedHardware,
+        reason: plan.fallbackToSoftware ? 'software-safe' : 'probe-hw',
+      };
+    const availableCandidateCodecs = queue.map((c) => c.codec);
+    const sessionManager = new AdaptiveEncoderSessionManager({
+      queue,
+      initialCandidate,
+      availableCandidateCodecs,
+      maxSwitchAttempts: 3,
+      cooldownMs: 8000,
+      hysteresisSamples: 3,
+    });
+    encoderSessionRef.current = sessionManager;
+    activePublishTargetRef.current = initialCandidate;
+    publishPlanRef.current = plan;
+    publishConfigRef.current = {
+      simulcastLayers: layerPlan.simulcastLayers,
+      maxBitrate: layerPlan.maxBitrate,
+      quality: targetQuality,
+      fps: targetFps,
+    };
+    bitrateControllerRef.current = new BroadcasterBitrateController(
+      layerPlan.maxBitrate,
+      {
+        quality: targetQuality,
+        fps: targetFps,
+        manualBitrateMbps: manualBitrateMbpsRef.current,
+        blackBoostConfig: blackBoostConfigRef.current,
+      },
+    );
+    const pubBoost = bitrateControllerRef.current.getBlackBoostTelemetry();
+    blackBoostTelemetryRef.current = pubBoost;
+    setBlackBoostTelemetry(pubBoost);
+    setHardwareNotice(plan.notice ?? null);
+
+    let videoPublication;
+    try {
+      videoPublication = await room.localParticipant.publishTrack(
+        capture.videoTrack,
+        {
+          name: 'screen-video',
+          stream: 'black-stream-av',
+          source: Track.Source.ScreenShare,
+          videoCodec: plan.primaryCodec,
+          scalabilityMode: plan.scalabilityMode,
+          simulcast: layerPlan.simulcastLayers.length > 0,
+          screenShareSimulcastLayers:
+            layerPlan.simulcastLayers.length > 0
+              ? layerPlan.simulcastLayers
+              : undefined,
+          backupCodec: false,
+          screenShareEncoding: {
+            maxBitrate: layerPlan.maxBitrate,
+            maxFramerate: targetFps,
+            priority: 'high',
+          },
+          degradationPreference: resolveBroadcastDegradationPreference(
+            targetQuality,
+            targetFps,
+            { preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps },
+          ),
+        },
+      );
+      sessionManager.recordPublishResult({
+        action: 'initial-publish',
+        fromCodec: null,
+        toCodec: plan.primaryCodec,
+        reason: initialCandidate.reason,
+        outcome: 'published',
+        error: null,
+      });
+    } catch (publishErr) {
+      const errMsg =
+        publishErr instanceof Error ? publishErr.message : 'publishTrack failed';
+      sessionManager.recordPublishResult({
+        action: 'initial-publish',
+        fromCodec: null,
+        toCodec: plan.primaryCodec,
+        reason: initialCandidate.reason,
+        outcome: 'failed',
+        error: errMsg,
+      });
+      if (plan.primaryCodec !== 'vp8') {
+        const fallbackNotice =
+          'Falha ao iniciar com codec prioritário; usando VP8 como alternativa segura.';
+        const vp8FallbackCandidate: AdaptiveCodecCandidate = {
+          codec: 'vp8',
+          expectedHardware: false,
+          reason: 'software-safe',
+        };
+        activePublishTargetRef.current = vp8FallbackCandidate;
+        sessionManager.markCandidateFailedToPublish(plan.primaryCodec);
+        sessionManager.recordExternalSwitch(vp8FallbackCandidate, true);
+        publishPlanRef.current = {
+          primaryCodec: 'vp8',
+          backupCodec: false,
+          expectedHardware: false,
+          fallbackToSoftware: true,
+          notice: fallbackNotice,
+        };
+        setHardwareNotice(fallbackNotice);
+        videoPublication = await room.localParticipant.publishTrack(
+          capture.videoTrack,
+          {
+            name: 'screen-video',
+            stream: 'black-stream-av',
+            source: Track.Source.ScreenShare,
+            videoCodec: 'vp8',
+            simulcast: layerPlan.simulcastLayers.length > 0,
+            screenShareSimulcastLayers:
+              layerPlan.simulcastLayers.length > 0
+                ? layerPlan.simulcastLayers
+                : undefined,
+            backupCodec: false,
+            screenShareEncoding: {
+              maxBitrate: layerPlan.maxBitrate,
+              maxFramerate: targetFps,
+              priority: 'high',
+            },
+            degradationPreference: resolveBroadcastDegradationPreference(
+              targetQuality,
+              targetFps,
+              { preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps },
+            ),
+          },
+        );
+        sessionManager.recordPublishResult({
+          action: 'recovery',
+          fromCodec: plan.primaryCodec,
+          toCodec: 'vp8',
+          reason: 'initial-publish-fallback-vp8',
+          outcome: 'published',
+          error: errMsg,
+        });
+      } else {
+        throw publishErr;
+      }
+    }
+
+    const publishedVideoTrack = videoPublication.videoTrack ?? null;
+    localVideoTrackRef.current = publishedVideoTrack;
+
+    // Enforce selected resolution ceiling (scaleResolutionDownBy), maxFramerate & bitrate
+    // inside serialized senderLock after LiveKit's senderCreated hook finishes.
+    const presetResult = await enforceSenderEncodingPreset(publishedVideoTrack, {
+      quality: targetQuality,
+      fps: targetFps,
+      nativeWidth: capture.actualWidth,
+      nativeHeight: capture.actualHeight,
+      manualBitrateMbps: manualBitrateMbpsRef.current,
+      scalabilityMode: publishPlanRef.current?.scalabilityMode,
+      preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps,
+      networkConstrained:
+        liveDiagRef.current.qualityLimitationReason === 'bandwidth',
+      singleLayerConfirmedHardware:
+        layerPlan.simulcastLayers.length === 0 &&
+        liveDiagRef.current.encoderMode === 'hardware',
+    });
+    sessionManager.recordNegotiationStatus({
+      scalabilityModeRejected: presetResult.scalabilityModeRejected ?? false,
+    });
+    if (!presetResult.ok) {
+      setHardwareNotice(
+        `Transmissão iniciada, mas o navegador não confirmou todos os parâmetros do sender (${presetResult.error ?? 'setParameters falhou'}).`,
+      );
+    }
+
+    return { videoPublication, layerPlan, sessionManager };
+  }
+
+  async function applyOutgoingAudioState(
+    nextVolume: number,
+    nextMuted: boolean,
+  ) {
+    const clampedVol = Math.max(0, Math.min(1, Number(nextVolume.toFixed(2))));
+    setOutgoingAudioVolume(clampedVol);
+    setOutgoingAudioMuted(nextMuted);
+    outgoingAudioVolumeRef.current = clampedVol;
+    outgoingAudioMutedRef.current = nextMuted;
+
+    if (localAudioTrackRef.current) {
+      await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
+        localAudioTrack: localAudioTrackRef.current,
+        rawAudioTrack: captureRef.current?.audioTrack ?? null,
+        volume: clampedVol,
+        muted: nextMuted,
+      });
+    }
+  }
+
+  async function copyTextToClipboard(value: string): Promise<boolean> {
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = value;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    return copied;
+  }
+
+  function getGuestInviteLink(): string | null {
+    if (!privateAccessCode || typeof window === 'undefined') return null;
+    return `${window.location.origin}/?invite=${encodeURIComponent(privateAccessCode)}`;
+  }
+
+  async function handleCopyPrivateCode() {
+    if (!privateAccessCode) return;
+    const copied = await copyTextToClipboard(privateAccessCode);
+    if (copied) {
+      setCodeCopyStatus('copied');
+      if (codeCopyTimerRef.current !== null) {
+        window.clearTimeout(codeCopyTimerRef.current);
+      }
+      codeCopyTimerRef.current = window.setTimeout(() => {
+        setCodeCopyStatus('idle');
+        codeCopyTimerRef.current = null;
+      }, 2400);
+    }
+  }
+
+  async function handleCopyPrivateLink() {
+    const link = getGuestInviteLink();
+    if (!link) return;
+    const copied = await copyTextToClipboard(link);
+    if (copied) {
+      setLinkCopyStatus('copied');
+      if (linkCopyTimerRef.current !== null) {
+        window.clearTimeout(linkCopyTimerRef.current);
+      }
+      linkCopyTimerRef.current = window.setTimeout(() => {
+        setLinkCopyStatus('idle');
+        linkCopyTimerRef.current = null;
+      }, 2400);
+    }
+  }
+
+  async function handleSharePrivateInvite() {
+    const link = getGuestInviteLink();
+    if (!privateAccessCode || !link) return;
+    const streamLabel =
+      activeStream?.title || title.trim() || 'Live privada no BLACK STREAM';
+    const shareText = `Assista à minha Live privada "${streamLabel}" no BLACK STREAM.\nCódigo: ${privateAccessCode}\nLink: ${link}`;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `${streamLabel} — BLACK STREAM`,
+          text: `Entre na minha Live privada usando o código ${privateAccessCode}`,
+          url: link,
+        });
+        setShareInviteStatus('shared');
+        if (shareInviteTimerRef.current !== null) {
+          window.clearTimeout(shareInviteTimerRef.current);
+        }
+        shareInviteTimerRef.current = window.setTimeout(() => {
+          setShareInviteStatus('idle');
+          shareInviteTimerRef.current = null;
+        }, 2400);
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
+    const copied = await copyTextToClipboard(shareText);
+    if (copied) {
+      setShareInviteStatus('copied');
+      if (shareInviteTimerRef.current !== null) {
+        window.clearTimeout(shareInviteTimerRef.current);
+      }
+      shareInviteTimerRef.current = window.setTimeout(() => {
+        setShareInviteStatus('idle');
+        shareInviteTimerRef.current = null;
+      }, 2400);
+    }
+  }
+
+  function syncLiveKitConnectedViewers(room: Room) {
+    const list: ConnectedStreamViewer[] = [];
+    for (const participant of room.remoteParticipants.values()) {
+      const identity = participant.identity || 'viewer';
+      const isGuest = identity.startsWith('guest-');
+      list.push({
+        viewerIdentity: identity,
+        displayName:
+          participant.name?.trim() || (isGuest ? 'Convidado' : 'Espectador'),
+        principalType: isGuest ? 'guest' : 'user',
+        joinedAt: participant.joinedAt
+          ? participant.joinedAt.getTime()
+          : Date.now(),
+      });
+    }
+    setConnectedViewers(list);
+  }
+
+  async function handleRevokeGuestInvite() {
+    const session = sessionRef.current;
+    if (!session || activeStreamModeRef.current !== 'guest-private') return;
+    setInviteActionBusy('revoke');
+    setInviteActionNotice(null);
+    try {
+      await revokeGuestStreamInvite(session.roomName, session.hostSecret);
+      setGuestInviteRevoked(true);
+      setPrivateAccessCode(null);
+      setGuestInviteExpiresAt(null);
+      setViewerCount(0);
+      setConnectedViewers([]);
+      setInviteActionNotice(
+        'Convite revogado. Espectadores conectados foram desconectados e o código anterior não funciona mais.',
+      );
+    } catch (err) {
+      setInviteActionNotice(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível revogar o convite agora.',
+      );
+    } finally {
+      setInviteActionBusy(null);
+    }
+  }
+
+  async function handleRegenerateGuestInvite() {
+    const session = sessionRef.current;
+    if (!session || activeStreamModeRef.current !== 'guest-private') return;
+    setInviteActionBusy('regenerate');
+    setInviteActionNotice(null);
+    try {
+      const res = await regenerateGuestStreamInvite(
+        session.roomName,
+        session.hostSecret,
+        inviteExpiresInMinutes,
+      );
+      setPrivateAccessCode(res.inviteCode);
+      setGuestInviteExpiresAt(res.inviteExpiresAt);
+      setGuestInviteRevoked(false);
+      setViewerCount(0);
+      setConnectedViewers([]);
+      setInviteActionNotice(
+        'Novo código e link exclusivos gerados. O convite anterior foi invalidado.',
+      );
+    } catch (err) {
+      setInviteActionNotice(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível gerar um novo convite agora.',
+      );
+    } finally {
+      setInviteActionBusy(null);
+    }
+  }
+
+  function attachLiveCaptureLifecycleHandlers(capture: ScreenCaptureResult) {
+    const trackedAudio = capture.audioTrack;
+    if (trackedAudio && (localAudioTrackRef.current || capture.hasTabAudio)) {
+      trackedAudio.onended = () => {
+        if (
+          endingRef.current ||
+          captureRef.current?.audioTrack !== trackedAudio
+        ) {
+          return;
+        }
+        outgoingAudioControllerRef.current.rebindReset();
+        localAudioTrackRef.current = null;
+        audioBitrateControllerRef.current = null;
+        audioStatsSnapshotRef.current = null;
+        liveAudioDiagRef.current = EMPTY_AUDIO_DIAGNOSTICS;
+        setLiveAudioDiag(EMPTY_AUDIO_DIAGNOSTICS);
+        const current = captureRef.current;
+        if (!current) return;
+        const updatedCapture: ScreenCaptureResult = {
+          ...current,
+          audioTrack: null,
+          hasTabAudio: false,
+          audioNotice:
+            current.audioNotice ??
+            'A faixa de áudio da captura foi encerrada pelo navegador.',
+        };
+        captureRef.current = updatedCapture;
+        setCaptureResult(updatedCapture);
+      };
+    }
+
+    // Never terminate the room when Chrome's native "Stop sharing" ends the track.
+    // Keep the room and spectators open so the broadcaster can pick a new source.
+    const trackedVideo = capture.videoTrack;
+    trackedVideo.onunmute = () => {
+      if (captureRef.current?.videoTrack === trackedVideo) {
+        setPreviewRecoveryTrigger((v) => v + 1);
+      }
+    };
+    trackedVideo.onended = () => {
+      if (
+        endingRef.current ||
+        isSwitchingSourceRef.current ||
+        captureRef.current?.videoTrack !== trackedVideo
+      ) {
+        return;
+      }
+
+      localVideoTrackRef.current = null;
+      statsSnapshotRef.current = null;
+      liveDiagRef.current = EMPTY_DIAGNOSTICS;
+      setLiveDiag(EMPTY_DIAGNOSTICS);
+      isShareInterruptedRef.current = true;
+      setIsShareInterrupted(true);
+      recordStreamLifecycleEvent({
+        role: 'broadcaster',
+        roomName: sessionRef.current?.roomName ?? null,
+        transport: p2pSessionRef.current && !roomRef.current ? 'p2p' : 'livekit',
+        category: 'interruption',
+        event: 'capture-track-ended',
+        reason: 'display-video-track-ended',
+        detail: captureRef.current?.displaySurface ?? null,
+      });
+      setSwitchSourceNotice(
+        'O compartilhamento anterior foi interrompido pelo navegador ou a janela foi fechada. A transmissão continua aberta — clique em "Trocar compartilhamento" para escolher outra tela, janela ou guia.',
+      );
+
+      const current = captureRef.current;
+      if (current?.audioTrack && current.audioTrack.readyState !== 'live') {
+        const endedAudio = localAudioTrackRef.current;
+        if (
+          endedAudio &&
+          roomRef.current?.state === ConnectionState.Connected
+        ) {
+          void roomRef.current.localParticipant
+            .unpublishTrack(endedAudio, false)
+            .catch(() => undefined);
+        }
+        outgoingAudioControllerRef.current.rebindReset();
+        localAudioTrackRef.current = null;
+        audioBitrateControllerRef.current = null;
+        audioStatsSnapshotRef.current = null;
+        liveAudioDiagRef.current = EMPTY_AUDIO_DIAGNOSTICS;
+        setLiveAudioDiag(EMPTY_AUDIO_DIAGNOSTICS);
+        const updatedCapture: ScreenCaptureResult = {
+          ...current,
+          audioTrack: null,
+          hasTabAudio: false,
+        };
+        captureRef.current = updatedCapture;
+        setCaptureResult(updatedCapture);
+      }
+    };
+  }
+
+  async function connectAndPublishToRoom(params: {
+    wsUrl: string;
+    token: string;
+    roomName: string;
+    hostSecret: string;
+    capture: ScreenCaptureResult;
+    targetQuality: StreamQuality;
+    targetFps: StreamFps;
+    resolvedCaps: HardwareCapabilitiesReport | null;
+  }): Promise<PublicStream> {
+    const {
+      wsUrl,
+      token,
+      roomName,
+      hostSecret,
+      targetQuality,
+      targetFps,
+      resolvedCaps,
+    } = params;
+    let capture = params.capture;
+
+    const targetPreset = QUALITY_PRESETS[targetQuality];
+    const fallbackCaptureWidth = capture.actualWidth
+      ? Math.min(capture.actualWidth, targetPreset.width)
+      : targetPreset.width;
+    const fallbackCaptureHeight = capture.actualHeight
+      ? Math.min(capture.actualHeight, targetPreset.height)
+      : targetPreset.height;
+
+    const room = new Room({
+      adaptiveStream: false,
+      dynacast: false,
+      stopLocalTrackOnUnpublish: false,
+      disconnectOnPageLeave: true,
+      videoCaptureDefaults: {
+        resolution: {
+          width: fallbackCaptureWidth,
+          height: fallbackCaptureHeight,
+          frameRate: targetFps,
+        },
+      },
+      reconnectPolicy: new DefaultReconnectPolicy([
+        150, 500, 1200, 2500, 4000, 6000, 7000,
+      ]),
+    });
+    roomRef.current = room;
+
+    room.localParticipant.on(
+      ParticipantEvent.LocalSenderCreated,
+      (sender, track) => {
+        const isVideo =
+          track?.kind === Track.Kind.Video || sender?.track?.kind === 'video';
+        if (!isVideo) return;
+
+        const target = activePublishTargetRef.current;
+        const sessionMgr = encoderSessionRef.current;
+        if (!target) return;
+
+        // Apply publisher transceiver codec & H.264 sdpFmtpLine preferences synchronously
+        // right after addTransceiver and before RTCPeerConnection.createOffer() runs.
+        const senderNvencPolicy = getTargetedNvencPolicy(
+          publishConfigRef.current?.quality ?? qualityRef.current,
+          publishConfigRef.current?.fps ?? fpsRef.current,
+          'livekit',
+        );
+        const prefResult = applyPublisherCodecPreferences({
+          room,
+          sender,
+          targetCodec: target.codec,
+          caps: activeCapsRef.current,
+          preferBaselineH264ForNvenc:
+            senderNvencPolicy.preferBaselineH264ForNvenc,
+        });
+        sessionMgr?.recordNegotiationStatus({
+          preferredFmtpLines: prefResult.preferredFmtpLinesByCodec,
+          codecPreferencesApplied: prefResult.applied,
+          codecPreferencesError: prefResult.error ?? null,
+        });
+
+        // Align VP9/AV1 scalabilityMode (L1T1 vs L1T3) after LocalParticipant's synchronous
+        // setDegradationPreference call and before debounced createOffer() negotiates.
+        if (target.scalabilityMode && track) {
+          queueMicrotask(() => {
+            const pubCfg = publishConfigRef.current;
+            const cap = captureRef.current;
+            if (!pubCfg) return;
+            const microNvencPolicy = getTargetedNvencPolicy(
+              pubCfg.quality,
+              pubCfg.fps,
+              'livekit',
+            );
+            void enforceSenderEncodingPreset(track as LocalVideoTrack, {
+              quality: pubCfg.quality,
+              fps: pubCfg.fps,
+              nativeWidth: cap?.actualWidth ?? null,
+              nativeHeight: cap?.actualHeight ?? null,
+              manualBitrateMbps: manualBitrateMbpsRef.current,
+              scalabilityMode: target.scalabilityMode,
+              preserveResolutionAt60Fps:
+                microNvencPolicy.preserveResolutionAt60Fps,
+            }).then((presetRes) => {
+              sessionMgr?.recordNegotiationStatus({
+                scalabilityModeRejected:
+                  presetRes.scalabilityModeRejected ?? false,
+              });
+            });
+          });
+        }
+      },
+    );
+
+    room.on(RoomEvent.ConnectionStateChanged, (state) => {
+      if (roomRef.current !== room) return;
+      setConnectionState(state);
+      if (state === ConnectionState.Reconnecting) {
+        recordStreamLifecycleEvent({
+          role: 'broadcaster',
+          roomName,
+          transport: 'livekit',
+          category: 'reconnect',
+          event: 'livekit-reconnecting',
+          reason: 'connection-state-reconnecting',
+        });
+      }
+    });
+
+    room.on(RoomEvent.LocalTrackUnpublished, (publication) => {
+      if (roomRef.current !== room || endingRef.current) return;
+      if (
+        publication.source === Track.Source.ScreenShare &&
+        (!localVideoTrackRef.current ||
+          publication.track === localVideoTrackRef.current)
+      ) {
+        localVideoTrackRef.current = null;
+      }
+      if (
+        publication.source === Track.Source.ScreenShareAudio &&
+        (!localAudioTrackRef.current ||
+          publication.track === localAudioTrackRef.current)
+      ) {
+        localAudioTrackRef.current = null;
+        audioBitrateControllerRef.current = null;
+      }
+    });
+
+    room.on(RoomEvent.Reconnected, () => {
+      if (roomRef.current !== room) return;
+      resolveStreamLifecycleEvents({
+        role: 'broadcaster',
+        roomName,
+        categories: ['reconnect', 'interruption'],
+      });
+      recordStreamLifecycleEvent({
+        role: 'broadcaster',
+        roomName,
+        transport: 'livekit',
+        category: 'recovery',
+        event: 'livekit-reconnected',
+        reason: 'room-reconnected',
+        resolvedAt: Date.now(),
+      });
+      statsSnapshotRef.current = null;
+      audioStatsSnapshotRef.current = null;
+      setIsNetworkReconnecting(false);
+      setReconnectAttempt(0);
+      const cap = captureRef.current;
+      if (localVideoTrackRef.current && cap) {
+        const reconnectNvencPolicy = getTargetedNvencPolicy(
+          qualityRef.current,
+          fpsRef.current,
+          'livekit',
+        );
+        void enforceSenderEncodingPreset(localVideoTrackRef.current, {
+          quality: qualityRef.current,
+          fps: fpsRef.current,
+          nativeWidth: cap.actualWidth,
+          nativeHeight: cap.actualHeight,
+          manualBitrateMbps: manualBitrateMbpsRef.current,
+          preserveResolutionAt60Fps:
+            reconnectNvencPolicy.preserveResolutionAt60Fps,
+        });
+      }
+      if (localAudioTrackRef.current && audioBitrateControllerRef.current) {
+        void enforceAudioSenderEncoding(
+          localAudioTrackRef.current,
+          audioBitrateControllerRef.current.getCurrentTargetBitrateBps(),
+        );
+      }
+      const session = sessionRef.current;
+      if (session && cap) {
+        const curQ = qualityRef.current;
+        const curF = fpsRef.current;
+        const presetCap = QUALITY_PRESETS[curQ];
+        void sendStreamHeartbeat(
+          session.roomName,
+          session.hostSecret,
+          {
+            viewerCount: room.remoteParticipants.size,
+            quality: curQ,
+            fps: curF,
+            actualWidth: cap.actualWidth
+              ? Math.min(cap.actualWidth, presetCap.width)
+              : presetCap.width,
+            actualHeight: cap.actualHeight
+              ? Math.min(cap.actualHeight, presetCap.height)
+              : presetCap.height,
+            actualFps:
+              cap.actualFps && cap.actualFps > 0
+                ? Math.min(cap.actualFps, curF)
+                : curF,
+            hasTabAudio: cap.hasTabAudio,
+            originDiagnostics: buildOriginDiagnostics(
+              liveDiagRef.current,
+              cap,
+              liveAudioDiagRef.current,
+              encoderSessionRef.current?.getObservabilitySnapshot() ?? null,
+              blackBoostTelemetryRef.current,
+            ),
+          },
+          activeStreamModeRef.current,
+        );
+      }
+    });
+
+    room.on(RoomEvent.ConnectionQualityChanged, (q, participant) => {
+      if (roomRef.current !== room) return;
+      if (participant.isLocal) {
+        connectionQualityRef.current = q;
+      }
+    });
+
+    room.on(RoomEvent.ParticipantConnected, () => {
+      if (roomRef.current !== room) return;
+      setViewerCount(room.remoteParticipants.size);
+      syncLiveKitConnectedViewers(room);
+    });
+
+    room.on(RoomEvent.ParticipantDisconnected, () => {
+      if (roomRef.current !== room) return;
+      setViewerCount(room.remoteParticipants.size);
+      syncLiveKitConnectedViewers(room);
+    });
+
+    room.on(RoomEvent.Disconnected, () => {
+      if (roomRef.current !== room) return;
+      if (isUserEndingRef.current || endingRef.current) return;
+      recordStreamLifecycleEvent({
+        role: 'broadcaster',
+        roomName,
+        transport: 'livekit',
+        category: 'interruption',
+        event: 'livekit-disconnected',
+        reason: 'room-disconnected-unexpectedly',
+      });
+      void attemptReconnectToSameRoom();
+    });
+
+    await room.connect(wsUrl, token, {
+      autoSubscribe: false,
+    });
+    recordRouteTransition({
+      role: 'broadcaster',
+      roomName,
+      fromTransport: 'none',
+      toTransport: 'livekit',
+      reason: 'livekit-connected',
+    });
+
+    const initialNvencPolicy = getTargetedNvencPolicy(
+      targetQuality,
+      targetFps,
+      'livekit',
+    );
+    let effectiveLayerPlan = buildScreenShareLayerPlan({
+      quality: targetQuality,
+      fps: targetFps,
+      nativeWidth: capture.actualWidth,
+      nativeHeight: capture.actualHeight,
+      manualBitrateMbps: manualBitrateMbpsRef.current,
+      maxExtraSimulcastLayers: initialNvencPolicy.maxExtraSimulcastLayers,
+    });
+    let sessionManager: AdaptiveEncoderSessionManager | null =
+      encoderSessionRef.current;
+
+    if (capture.videoTrack.readyState === 'live') {
+      const pubRes = await publishScreenVideoTrack(
+        room,
+        capture,
+        targetQuality,
+        targetFps,
+        resolvedCaps,
+      );
+      effectiveLayerPlan = pubRes.layerPlan;
+      sessionManager = pubRes.sessionManager;
+    } else {
+      isShareInterruptedRef.current = true;
+      setIsShareInterrupted(true);
+    }
+
+    let audioTrackPublished = false;
+    if (capture.audioTrack && capture.audioTrack.readyState === 'live') {
+      try {
+        const audioPlan = buildDisplayAudioPublishOptions(
+          capture.audioTrack,
+          capture.displaySurface,
+        );
+        audioBitrateControllerRef.current = new AdaptiveAudioBitrateController(
+          audioPlan.forceStereo,
+        );
+        const audioPub = await room.localParticipant.publishTrack(
+          capture.audioTrack,
+          audioPlan.publishOptions,
+        );
+        const publishedAudioTrack = audioPub?.audioTrack ?? null;
+        localAudioTrackRef.current = publishedAudioTrack;
+        audioTrackPublished = Boolean(audioPub?.track);
+        if (publishedAudioTrack) {
+          await enforceAudioSenderEncoding(
+            publishedAudioTrack,
+            audioPlan.targetBitrateBps,
+          );
+          if (
+            outgoingAudioMutedRef.current ||
+            outgoingAudioVolumeRef.current < 0.99
+          ) {
+            await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
+              localAudioTrack: publishedAudioTrack,
+              rawAudioTrack: capture.audioTrack,
+              volume: outgoingAudioVolumeRef.current,
+              muted: outgoingAudioMutedRef.current,
+            });
+          }
+        }
+      } catch {
+        localAudioTrackRef.current = null;
+        audioBitrateControllerRef.current = null;
+        audioTrackPublished = false;
+      }
+    }
+
+    if (capture.hasTabAudio && !audioTrackPublished) {
+      capture = {
+        ...capture,
+        hasTabAudio: false,
+        audioNotice:
+          capture.audioNotice ??
+          'O navegador retornou uma faixa de áudio, mas não foi possível publicá-la no LiveKit.',
+      };
+      captureRef.current = capture;
+      setCaptureResult(capture);
+    }
+
+    attachLiveCaptureLifecycleHandlers(capture);
+
+    const initialAdaptive = sessionManager?.getObservabilitySnapshot() ?? null;
+    const initialOriginDiag = buildOriginDiagnostics(
+      liveDiagRef.current,
+      capture,
+      liveAudioDiagRef.current,
+      initialAdaptive,
+      blackBoostTelemetryRef.current,
+    );
+    const confirmed = await confirmStreamLive(
+      roomName,
+      hostSecret,
+      {
+        actualWidth: effectiveLayerPlan.effectiveWidth,
+        actualHeight: effectiveLayerPlan.effectiveHeight,
+        actualFps:
+          capture.actualFps && capture.actualFps > 0
+            ? Math.min(capture.actualFps, targetFps)
+            : targetFps,
+        hasTabAudio: capture.hasTabAudio,
+        displaySurface: capture.displaySurface,
+        originDiagnostics: initialOriginDiag,
+      },
+      activeStreamModeRef.current,
+    );
+
+    setActiveStream(confirmed);
+    setViewerCount(room.remoteParticipants.size);
+    syncLiveKitConnectedViewers(room);
+    setConnectionState(room.state);
+    return confirmed;
+  }
+
+  function createP2PLocalAudioTrackShim(
+    initialTrack: MediaStreamTrack,
+  ): LocalAudioTrack {
+    let activeTrack = initialTrack;
+    let muted = !initialTrack.enabled;
+    p2pAudioTrackRef.current = initialTrack;
+
+    const shim = {
+      get isMuted() {
+        return muted;
+      },
+      async mute() {
+        muted = true;
+        activeTrack.enabled = false;
+      },
+      async unmute() {
+        muted = false;
+        activeTrack.enabled = true;
+      },
+      async replaceTrack(nextTrack: MediaStreamTrack) {
+        activeTrack = nextTrack;
+        activeTrack.enabled = !muted;
+        p2pAudioTrackRef.current = nextTrack;
+        const p2p = p2pSessionRef.current;
+        const videoTrack = captureRef.current?.videoTrack ?? null;
+        if (p2p) {
+          await p2p.replaceTracks(videoTrack, nextTrack);
+        }
+      },
+    };
+    return shim as unknown as LocalAudioTrack;
+  }
+
+  async function connectAndPublishP2P(params: {
+    roomName: string;
+    hostSecret: string;
+    bootstrap: P2PSignalingBootstrap;
+    reason: StreamTransportReason;
+    capture: ScreenCaptureResult;
+    targetQuality: StreamQuality;
+    targetFps: StreamFps;
+  }) {
+    const {
+      roomName,
+      hostSecret,
+      bootstrap,
+      capture,
+      targetQuality,
+      targetFps,
+    } = params;
+
+    p2pTelemetryRef.current = null;
+    blackNetworkEngineRef.current.reset();
+    const p2pCodecPlan = selectUniversalEncoderPlan({
+      hardwareProfile: blackHardwareProfileRef.current,
+      caps: activeCapsRef.current,
+      hardwareMode: hwMode,
+      targetQuality,
+      targetFps,
+      transport: 'p2p',
+    });
+
+    const p2p = new P2PRoomSession({
+      roomName,
+      bootstrap,
+      encoding: {
+        quality: targetQuality,
+        fps: targetFps,
+        manualBitrateMbps: manualBitrateMbpsRef.current,
+        nativeWidth: capture.actualWidth,
+        nativeHeight: capture.actualHeight,
+        preferredCodec: p2pCodecPlan.primaryCodec,
+        hardwareCaps: activeCapsRef.current,
+      },
+      callbacks: {
+        onPeerCountChange: (connectedCount) => {
+          setViewerCount(connectedCount);
+          if (connectedCount === 0) {
+            setConnectedViewers([]);
+          }
+          const activeSession = sessionRef.current;
+          if (activeSession) {
+            void sendStreamHeartbeat(
+              activeSession.roomName,
+              activeSession.hostSecret,
+              {
+                viewerCount: connectedCount,
+                p2pConnectionPath: resolveCurrentP2pConnectionPath(),
+              },
+              activeStreamModeRef.current,
+              (viewers) => {
+                setConnectedViewers(viewers);
+              },
+            );
+          }
+        },
+        onConnectionStateChange: (state) => {
+          if (state === 'connected') {
+            setConnectionState(ConnectionState.Connected);
+            resolveStreamLifecycleEvents({
+              role: 'broadcaster',
+              roomName,
+              categories: ['reconnect', 'interruption'],
+            });
+          } else if (state === 'reconnecting') {
+            setConnectionState(ConnectionState.Reconnecting);
+            recordStreamLifecycleEvent({
+              role: 'broadcaster',
+              roomName,
+              transport: 'p2p',
+              category: 'reconnect',
+              event: 'p2p-reconnecting',
+              reason: 'p2p-connection-reconnecting',
+            });
+          } else if (state === 'connecting') {
+            setConnectionState(ConnectionState.Connecting);
+          } else {
+            setConnectionState(ConnectionState.Disconnected);
+            if (state === 'failed') {
+              recordStreamLifecycleEvent({
+                role: 'broadcaster',
+                roomName,
+                transport: 'p2p',
+                category: 'interruption',
+                event: 'p2p-connection-failed',
+                reason: 'p2p-state-failed',
+              });
+            }
+          }
+        },
+        onRouteTransition: (ev) => {
+          recordRouteTransition({
+            role: 'broadcaster',
+            roomName,
+            peerId: ev.remotePeerId,
+            fromTransport: ev.fromTransport,
+            toTransport: ev.toTransport,
+            fromCandidateType: ev.fromCandidateType,
+            toCandidateType: ev.toCandidateType,
+            iceState: ev.iceState,
+            usingRelayFallback: ev.usingRelayFallback,
+            reason: ev.reason,
+          });
+        },
+        onError: (msg) => {
+          setHardwareNotice(msg);
+          recordStreamLifecycleEvent({
+            role: 'broadcaster',
+            roomName,
+            transport: 'p2p',
+            category: 'interruption',
+            event: 'p2p-error',
+            reason: 'p2p-session-error',
+            detail: msg,
+          });
+        },
+      },
+    });
+    p2pSessionRef.current = p2p;
+
+    await p2p.connect();
+    recordRouteTransition({
+      role: 'broadcaster',
+      roomName,
+      fromTransport: 'none',
+      toTransport: 'p2p',
+      usingRelayFallback: false,
+      reason: `p2p-connected:${params.reason}`,
+    });
+    await p2p.setLocalTracks(capture.videoTrack, capture.audioTrack ?? null, {
+      quality: targetQuality,
+      fps: targetFps,
+      manualBitrateMbps: manualBitrateMbpsRef.current,
+      nativeWidth: capture.actualWidth,
+      nativeHeight: capture.actualHeight,
+    });
+
+    if (capture.audioTrack) {
+      const audioShim = createP2PLocalAudioTrackShim(capture.audioTrack);
+      localAudioTrackRef.current = audioShim;
+      if (outgoingAudioMutedRef.current || outgoingAudioVolumeRef.current < 0.99) {
+        await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
+          localAudioTrack: audioShim,
+          rawAudioTrack: capture.audioTrack,
+          volume: outgoingAudioVolumeRef.current,
+          muted: outgoingAudioMutedRef.current,
+        });
+      }
+    } else {
+      localAudioTrackRef.current = null;
+      p2pAudioTrackRef.current = null;
+    }
+
+    attachLiveCaptureLifecycleHandlers(capture);
+
+    const preset = QUALITY_PRESETS[targetQuality];
+    const reportedWidth = capture.actualWidth
+      ? Math.min(capture.actualWidth, preset.width)
+      : preset.width;
+    const reportedHeight = capture.actualHeight
+      ? Math.min(capture.actualHeight, preset.height)
+      : preset.height;
+
+    const confirmed = await confirmStreamLive(
+      roomName,
+      hostSecret,
+      {
+        actualWidth: reportedWidth,
+        actualHeight: reportedHeight,
+        actualFps:
+          capture.actualFps && capture.actualFps > 0
+            ? Math.min(capture.actualFps, targetFps)
+            : targetFps,
+        hasTabAudio: capture.hasTabAudio,
+        displaySurface: capture.displaySurface,
+        originDiagnostics: buildOriginDiagnostics(
+          liveDiagRef.current,
+          capture,
+          liveAudioDiagRef.current,
+          null,
+          null,
+        ),
+      },
+      activeStreamModeRef.current,
+    );
+
+    setActiveStream(confirmed);
+    setViewerCount(p2p.getConnectedPeerCount());
+    setConnectionState(ConnectionState.Connected);
+    return confirmed;
+  }
+
+  async function attemptReconnectToSameRoom() {
+    const session = sessionRef.current;
+    const cap = captureRef.current;
+    if (
+      !session ||
+      !cap ||
+      isUserEndingRef.current ||
+      endingRef.current ||
+      reconnectingLoopActiveRef.current
+    ) {
+      return;
+    }
+
+    reconnectingLoopActiveRef.current = true;
+    setIsNetworkReconnecting(true);
+    setReconnectAttempt(1);
+    recordStreamLifecycleEvent({
+      role: 'broadcaster',
+      roomName: session.roomName,
+      transport: p2pSessionRef.current && !roomRef.current ? 'p2p' : 'livekit',
+      category: 'reconnect',
+      event: 'broadcaster-room-reconnect-started',
+      reason: 'attempt-reconnect-to-same-room',
+    });
+    setHardwareNotice(
+      'Conexão com a rede perdida. Reconectando automaticamente à mesma sala sem desconectar os espectadores...',
+    );
+
+    const previousRoom = roomRef.current;
+    const previousP2p = p2pSessionRef.current;
+    roomRef.current = null;
+    p2pSessionRef.current = null;
+    localVideoTrackRef.current = null;
+    localAudioTrackRef.current = null;
+    p2pAudioTrackRef.current = null;
+    audioBitrateControllerRef.current = null;
+    outgoingAudioControllerRef.current.rebindReset();
+    if (previousP2p) {
+      try {
+        await previousP2p.disconnect(false);
+      } catch {
+        // ignore
+      }
+    }
+    if (previousRoom) {
+      try {
+        await previousRoom.disconnect(true);
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      const maxAttempts = 14;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (
+          isUserEndingRef.current ||
+          endingRef.current ||
+          !sessionRef.current ||
+          !captureRef.current
+        ) {
+          return;
+        }
+        setReconnectAttempt(attempt);
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          await new Promise<void>((resolve) => {
+            const onOnline = () => {
+              window.removeEventListener('online', onOnline);
+              window.clearTimeout(waitTimer);
+              resolve();
+            };
+            const waitTimer = window.setTimeout(() => {
+              window.removeEventListener('online', onOnline);
+              resolve();
+            }, 3500);
+            window.addEventListener('online', onOnline, { once: true });
+          });
+          if (isUserEndingRef.current || endingRef.current) return;
+        }
+
+        try {
+          const rejoinRes = await rejoinStreamSession(
+            session.roomName,
+            session.hostSecret,
+            activeStreamModeRef.current,
+          );
+          if (rejoinRes.inviteCode ?? rejoinRes.accessCode) {
+            setPrivateAccessCode(rejoinRes.inviteCode ?? rejoinRes.accessCode ?? null);
+          }
+          if (rejoinRes.inviteExpiresAt !== undefined) {
+            setGuestInviteExpiresAt(rejoinRes.inviteExpiresAt ?? null);
+          }
+
+          if (rejoinRes.transport === 'p2p' && rejoinRes.p2p) {
+            await connectAndPublishP2P({
+              roomName: rejoinRes.stream.roomName,
+              hostSecret: session.hostSecret,
+              bootstrap: rejoinRes.p2p,
+              reason: rejoinRes.transportReason ?? 'livekit-unavailable',
+              capture: captureRef.current,
+              targetQuality: qualityRef.current,
+              targetFps: fpsRef.current,
+            });
+          } else {
+            await connectAndPublishToRoom({
+              wsUrl: rejoinRes.wsUrl,
+              token: rejoinRes.token,
+              roomName: rejoinRes.stream.roomName,
+              hostSecret: session.hostSecret,
+              capture: captureRef.current,
+              targetQuality: qualityRef.current,
+              targetFps: fpsRef.current,
+              resolvedCaps: activeCapsRef.current,
+            });
+          }
+
+          setIsNetworkReconnecting(false);
+          setReconnectAttempt(0);
+          resolveStreamLifecycleEvents({
+            role: 'broadcaster',
+            roomName: session.roomName,
+            categories: ['reconnect', 'interruption'],
+          });
+          recordStreamLifecycleEvent({
+            role: 'broadcaster',
+            roomName: session.roomName,
+            transport: rejoinRes.transport === 'p2p' ? 'p2p' : 'livekit',
+            category: 'recovery',
+            event: 'broadcaster-room-reconnected',
+            reason: `reconnected-on-attempt-${attempt}`,
+            resolvedAt: Date.now(),
+          });
+          setHardwareNotice(
+            'Conexão restabelecida automaticamente na mesma sala sem encerrar a live.',
+          );
+          setPhase('live');
+          return;
+        } catch (err) {
+          const status = (err as { status?: number } | undefined)?.status;
+          if (status === 404 || status === 403) {
+            setErrorMessage(
+              'A janela de tolerância de reconexão expirou e a sala foi fechada no servidor.',
+            );
+            await cleanupBroadcast(false);
+            setPhase('ended');
+            return;
+          }
+          if (attempt < maxAttempts) {
+            await new Promise((r) => window.setTimeout(r, 3000));
+          }
+        }
+      }
+
+      setErrorMessage(
+        'Não foi possível restabelecer a conexão com o servidor após várias tentativas.',
+      );
+      await cleanupBroadcast(true);
+      setPhase('ended');
+    } finally {
+      reconnectingLoopActiveRef.current = false;
+    }
+  }
+
+  async function startBroadcastWithCapture(
+    initialCapture: ScreenCaptureResult | null,
+  ) {
+    captureTestAbortRef.current?.abort();
+    setPreviewDisabled(true);
+    setDiagnosticsExpanded(false);
+    setErrorMessage(null);
+    setErrorDetail(null);
+    setHardwareNotice(null);
+    setSwitchSourceNotice(null);
+    setNeedsNewTab(false);
+    setPrivateAccessCode(null);
+    setGuestInviteExpiresAt(null);
+    setGuestInviteRevoked(false);
+    setInviteActionNotice(null);
+    setConnectedViewers([]);
+    setViewersListExpanded(false);
+    setIsNetworkReconnecting(false);
+    setReconnectAttempt(0);
+    endingRef.current = false;
+    isUserEndingRef.current = false;
+    reconnectingLoopActiveRef.current = false;
+    isSwitchingSourceRef.current = false;
+    isShareInterruptedRef.current = false;
+    setIsSwitchingSource(false);
+    setIsShareInterrupted(false);
+    encoderSessionRef.current = null;
+    demotedCodecsRef.current.clear();
+    observedNvencOverloadOrMixedRef.current = false;
+    diagnosticHistoryRef.current.clear();
+    setHistoryCopyStatus('idle');
+    setPhase('connecting');
+
+    // Initial optimistic mode; re-verified against live auth session right before /start
+    const initialMode: StreamMode = isAuthenticatedRef.current
+      ? selectedBroadcastModeRef.current
+      : 'guest-private';
+    activeStreamModeRef.current = initialMode;
+    setActiveStreamMode(initialMode);
+
+    let capture: ScreenCaptureResult | null = initialCapture;
+
+    try {
+      const capsPromise = (
+        onRefreshCapabilities
+          ? onRefreshCapabilities()
+          : detectHardwareCapabilities()
+      ).catch(() => activeCaps);
+
+      if (capture) {
+        const appliedMeta = await applyVideoCaptureConstraints(
+          capture.videoTrack,
+          quality,
+          fps,
+        );
+        capture = {
+          ...capture,
+          displaySurface: appliedMeta.displaySurface,
+          actualWidth: appliedMeta.actualWidth,
+          actualHeight: appliedMeta.actualHeight,
+          actualFps: appliedMeta.actualFps,
+          capabilityMaxFps: appliedMeta.capabilityMaxFps,
+          constraintsMaxFps: appliedMeta.constraintsMaxFps,
+          qualityNotice: appliedMeta.qualityNotice,
+        };
+      } else {
+        // Trigger native browser picker immediately inside user click activation
+        const requestedKind =
+          preferredSurfaceRef.current === 'window'
+            ? 'window'
+            : preferredSurfaceRef.current === 'monitor'
+              ? 'screen'
+              : 'browser';
+        try {
+          capture = await captureExclusiveTabScreen(
+            quality,
+            fps,
+            preferredSurfaceRef.current,
+          );
+          const matchedKind =
+            capture.displaySurface === 'window'
+              ? 'window'
+              : capture.displaySurface === 'monitor'
+                ? 'screen'
+                : capture.displaySurface === 'browser'
+                  ? 'browser'
+                  : 'unknown';
+          recordWindowSelectionResolution({
+            mode: 'browser',
+            requestedKind,
+            matchedKind,
+            matchedBy: 'browser-picker',
+            fallbackToScreenOccurred:
+              requestedKind === 'window' && matchedKind === 'screen',
+          });
+        } catch (capErr) {
+          recordWindowSelectionResolution({
+            mode: 'browser',
+            requestedKind,
+            matchedKind: null,
+            matchedBy: 'unmatched',
+            fallbackToScreenOccurred: false,
+            error: capErr instanceof Error ? capErr.message : String(capErr),
+          });
+          throw capErr;
+        }
+      }
+
+      // Authoritatively determine broadcast modality after capture selection:
+      // - Authenticated account -> respects chosen modality ('friends' or 'guest-private')
+      // - Visitor without account -> always 'guest-private' with high-entropy invite code
+      let resolvedAuthenticated = isAuthenticatedRef.current;
+      let liveToken: string | null = null;
+      if (isSupabaseConfigured()) {
+        liveToken = await getSupabaseAccessToken().catch(() => null);
+        if (liveToken) {
+          resolvedAuthenticated = true;
+        }
+      }
+      const targetMode: StreamMode = resolvedAuthenticated
+        ? selectedBroadcastModeRef.current
+        : 'guest-private';
+      activeStreamModeRef.current = targetMode;
+      setActiveStreamMode(targetMode);
+
+      if (resolvedAuthenticated && isSupabaseConfigured() && liveToken) {
+        // Ensure verified HttpOnly auth-bridge cookie is in sync before starting
+        // either a friends live or an authenticated private-by-code live
+        await syncSupabaseBackendSession(liveToken).catch(() => false);
+      }
+
+      const resolvedCaps = (await capsPromise) ?? activeCaps;
+      if (resolvedCaps) {
+        setActiveCaps(resolvedCaps);
+        void detectBlackHardwareProfile(resolvedCaps)
+          .then((profile) => {
+            blackHardwareProfileRef.current = profile;
+          })
+          .catch(() => {});
+      }
+      blackNetworkEngineRef.current.reset();
+      captureRef.current = capture;
+      setCaptureResult(capture);
+
+      // Automatic connection selection: LiveKit primary -> WebRTC P2P -> STUN -> Cloudflare TURN
+      const preset = QUALITY_PRESETS[quality];
+      const hostName = userName?.trim() || getOrCreateAutoHostName();
+      const startRes = await startStreamSession(
+        {
+          title: title.trim() || undefined,
+          hostName,
+          quality,
+          fps,
+          isPrivate: false,
+          preferredTransport: 'auto',
+          inviteExpiresInMinutes:
+            targetMode === 'guest-private' ? inviteExpiresInMinutes : null,
+          actualWidth: capture.actualWidth
+            ? Math.min(capture.actualWidth, preset.width)
+            : preset.width,
+          actualHeight: capture.actualHeight
+            ? Math.min(capture.actualHeight, preset.height)
+            : preset.height,
+          actualFps: capture.actualFps ?? fps,
+          hasTabAudio: capture.hasTabAudio,
+          displaySurface: capture.displaySurface,
+        },
+        targetMode,
+      );
+
+      sessionRef.current = {
+        roomName: startRes.stream.roomName,
+        hostSecret: startRes.hostSecret,
+      };
+      if (targetMode === 'guest-private') {
+        setPrivateAccessCode(startRes.inviteCode ?? startRes.accessCode ?? null);
+        setGuestInviteExpiresAt(startRes.inviteExpiresAt ?? null);
+        setGuestInviteRevoked(false);
+        onGuestStreamCreated?.();
+      } else {
+        setPrivateAccessCode(null);
+        setGuestInviteExpiresAt(null);
+      }
+
+      const perfReset =
+        perfProtectionControllerRef.current.resetForNewStreamConfig({
+          targetQuality: quality,
+          nativeWidth: capture.actualWidth,
+          nativeHeight: capture.actualHeight,
+        });
+      setPerfProtectionState(perfReset);
+
+      if (startRes.transport === 'p2p' && startRes.p2p) {
+        await connectAndPublishP2P({
+          roomName: startRes.stream.roomName,
+          hostSecret: startRes.hostSecret,
+          bootstrap: startRes.p2p,
+          reason: startRes.transportReason ?? 'livekit-unavailable',
+          capture,
+          targetQuality: quality,
+          targetFps: fps,
+        });
+      } else {
+        p2pTelemetryRef.current = null;
+        await connectAndPublishToRoom({
+          wsUrl: startRes.wsUrl,
+          token: startRes.token,
+          roomName: startRes.stream.roomName,
+          hostSecret: startRes.hostSecret,
+          capture,
+          targetQuality: quality,
+          targetFps: fps,
+          resolvedCaps,
+        });
+      }
+
+      setPhase('live');
+    } catch (err) {
+      if (capture) {
+        stopCaptureResultTracks(capture);
+      }
+      if (
+        capture ||
+        sessionRef.current ||
+        roomRef.current ||
+        p2pSessionRef.current
+      ) {
+        await cleanupBroadcast(true);
+      }
+      setCaptureResult(null);
+      setPrivateAccessCode(null);
+      setGuestInviteExpiresAt(null);
+      setPhase('setup');
+
+      if (err instanceof ScreenCaptureError) {
+        setErrorMessage(err.message);
+        setErrorDetail(err.rawDetail || null);
+        setNeedsNewTab(
+          err.reason === 'iframe-policy' ||
+            (err.reason === 'user-cancelled' && captureSupport.inIframe),
+        );
+      } else if (err instanceof StartStreamError) {
+        setErrorMessage(err.message);
+        setErrorDetail(err.code ? `Código: ${err.code}` : null);
+      } else if (
+        typeof navigator !== 'undefined' &&
+        navigator.onLine === false
+      ) {
+        setErrorMessage(
+          'Sua conexão local com a internet parece estar offline. Restabeleça a rede e tente novamente.',
+        );
+        setErrorDetail(err instanceof Error ? err.message : null);
+      } else if (err instanceof Error) {
+        setErrorMessage(err.message);
+        setErrorDetail(`${err.name}: ${err.message}`);
+      } else {
+        setErrorMessage('Não foi possível iniciar a transmissão.');
+      }
+    }
+  }
+
+  async function handleStartBroadcast() {
+    if (phase === 'connecting' || captureTestPhase === 'running') {
+      return;
+    }
+    if (!isAuthenticatedRef.current && authLoadingRef.current) {
+      return;
+    }
+
+    if (
+      window.blackStreamDesktop?.listDesktopSources &&
+      window.blackStreamDesktop?.selectDesktopSource &&
+      preferredSurfaceRef.current !== 'browser'
+    ) {
+      setDesktopPickerPurpose('start');
+      return;
+    }
+
+    await startBroadcastWithCapture(null);
+  }
+
+  async function applyLiveSwitchCapture(newCapture: ScreenCaptureResult) {
+    const currentRoom = roomRef.current;
+    const currentP2p = p2pSessionRef.current;
+    const currentSession = sessionRef.current;
+    const isLiveKitReady =
+      Boolean(currentRoom) && currentRoom?.state === ConnectionState.Connected;
+    const isP2pReady = Boolean(currentP2p);
+
+    if (
+      endingRef.current ||
+      !currentSession ||
+      (!isLiveKitReady && !isP2pReady)
+    ) {
+      stopMediaTrackSafely(newCapture.videoTrack);
+      stopMediaTrackSafely(newCapture.audioTrack);
+      isSwitchingSourceRef.current = false;
+      setIsSwitchingSource(false);
+      setSwitchSourceNotice(
+        'A transmissão foi encerrada ou desconectada durante a seleção da nova fonte.',
+      );
+      return;
+    }
+
+    if (!newCapture.videoTrack || newCapture.videoTrack.readyState !== 'live') {
+      stopMediaTrackSafely(newCapture.videoTrack);
+      stopMediaTrackSafely(newCapture.audioTrack);
+      isSwitchingSourceRef.current = false;
+      setIsSwitchingSource(false);
+      setSwitchSourceNotice(
+        isShareInterruptedRef.current
+          ? 'A fonte selecionada não forneceu vídeo ativo. Tente novamente.'
+          : 'A nova fonte selecionada não forneceu vídeo ativo; a transmissão atual foi mantida.',
+      );
+      return;
+    }
+
+    if (currentP2p && !currentRoom) {
+      reconfiguringRef.current = true;
+      try {
+        const curQuality = qualityRef.current;
+        const curFps = fpsRef.current;
+        const oldCapture = captureRef.current;
+
+        outgoingAudioControllerRef.current.rebindReset();
+        await currentP2p.replaceTracks(
+          newCapture.videoTrack,
+          newCapture.audioTrack ?? null,
+          {
+            quality: curQuality,
+            fps: curFps,
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+            nativeWidth: newCapture.actualWidth,
+            nativeHeight: newCapture.actualHeight,
+          },
+        );
+
+        if (oldCapture) {
+          stopMediaTrackSafely(oldCapture.videoTrack);
+          stopMediaTrackSafely(oldCapture.audioTrack);
+        }
+
+        captureRef.current = newCapture;
+        setCaptureResult(newCapture);
+
+        if (newCapture.audioTrack) {
+          const audioShim = createP2PLocalAudioTrackShim(newCapture.audioTrack);
+          localAudioTrackRef.current = audioShim;
+          if (
+            outgoingAudioMutedRef.current ||
+            outgoingAudioVolumeRef.current < 0.99
+          ) {
+            await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
+              localAudioTrack: audioShim,
+              rawAudioTrack: newCapture.audioTrack,
+              volume: outgoingAudioVolumeRef.current,
+              muted: outgoingAudioMutedRef.current,
+            });
+          }
+        } else {
+          localAudioTrackRef.current = null;
+          p2pAudioTrackRef.current = null;
+        }
+
+        isShareInterruptedRef.current = false;
+        setIsShareInterrupted(false);
+        setPreviewRecoveryTrigger((v) => v + 1);
+        attachLiveCaptureLifecycleHandlers(newCapture);
+        setSwitchSourceNotice(
+          `Fonte alterada para ${formatSurfaceLabel(newCapture.displaySurface)} sem encerrar a transmissão.`,
+        );
+
+        const preset = QUALITY_PRESETS[curQuality];
+        const updated = await sendStreamHeartbeat(
+          currentSession.roomName,
+          currentSession.hostSecret,
+          {
+            viewerCount: currentP2p.getConnectedPeerCount(),
+            quality: curQuality,
+            fps: curFps,
+            actualWidth: newCapture.actualWidth
+              ? Math.min(newCapture.actualWidth, preset.width)
+              : preset.width,
+            actualHeight: newCapture.actualHeight
+              ? Math.min(newCapture.actualHeight, preset.height)
+              : preset.height,
+            actualFps:
+              newCapture.actualFps && newCapture.actualFps > 0
+                ? Math.min(newCapture.actualFps, curFps)
+                : curFps,
+            hasTabAudio: newCapture.hasTabAudio,
+            displaySurface: newCapture.displaySurface,
+            p2pConnectionPath: resolveCurrentP2pConnectionPath(),
+            originDiagnostics: buildOriginDiagnostics(
+              liveDiagRef.current,
+              newCapture,
+              liveAudioDiagRef.current,
+              null,
+              null,
+            ),
+          },
+          activeStreamModeRef.current,
+        );
+        if (updated) {
+          setActiveStream(updated);
+        }
+      } catch (err) {
+        stopMediaTrackSafely(newCapture.videoTrack);
+        stopMediaTrackSafely(newCapture.audioTrack);
+        const detail =
+          err instanceof Error ? err.message : 'erro inesperado ao trocar fonte';
+        setSwitchSourceNotice(
+          `Não foi possível concluir a troca de compartilhamento (${detail}).`,
+        );
+      } finally {
+        reconfiguringRef.current = false;
+        isSwitchingSourceRef.current = false;
+        setIsSwitchingSource(false);
+      }
+      return;
+    }
+
+    if (!currentRoom) return;
+
+    reconfiguringRef.current = true;
+    try {
+      const curQuality = qualityRef.current;
+      const curFps = fpsRef.current;
+      const perfCtrl = perfProtectionControllerRef.current;
+      const prevExtraDisabled = perfCtrl.areExtraLayersDisabled();
+
+      const switchResult = await switchActiveScreenShareSource({
+        room: currentRoom,
+        oldCapture: captureRef.current,
+        newCapture,
+        currentLocalVideoTrack: localVideoTrackRef.current,
+        currentLocalAudioTrack: localAudioTrackRef.current,
+        currentAudioBitrateController: audioBitrateControllerRef.current,
+        quality: curQuality,
+        fps: curFps,
+        manualBitrateMbps: manualBitrateMbpsRef.current,
+        scalabilityMode: publishPlanRef.current?.scalabilityMode,
+        performanceScaleStep: 1,
+        disableExtraSimulcastLayers: false,
+        republishVideoTrack: async (capToPublish) => {
+          encoderSessionRef.current = null;
+          const pubRes = await publishScreenVideoTrack(
+            currentRoom,
+            capToPublish,
+            curQuality,
+            curFps,
+            activeCapsRef.current,
+          );
+          return {
+            localVideoTrack: pubRes.videoPublication.videoTrack ?? null,
+            layerPlan: pubRes.layerPlan,
+          };
+        },
+      });
+
+      if (!switchResult.ok) {
+        stopMediaTrackSafely(newCapture.videoTrack);
+        stopMediaTrackSafely(newCapture.audioTrack);
+        setSwitchSourceNotice(
+          switchResult.error ??
+            'Não foi possível trocar a fonte de compartilhamento neste momento.',
+        );
+        return;
+      }
+
+      const finalCapture = switchResult.finalCapture;
+      captureRef.current = finalCapture;
+      setCaptureResult(finalCapture);
+      localVideoTrackRef.current = switchResult.localVideoTrack;
+      localAudioTrackRef.current = switchResult.localAudioTrack;
+      audioBitrateControllerRef.current = switchResult.audioBitrateController;
+
+      if (switchResult.audioMode !== 'unchanged') {
+        outgoingAudioControllerRef.current.rebindReset();
+      }
+      if (
+        switchResult.localAudioTrack &&
+        finalCapture.audioTrack &&
+        (outgoingAudioMutedRef.current || outgoingAudioVolumeRef.current < 0.99)
+      ) {
+        await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
+          localAudioTrack: switchResult.localAudioTrack,
+          rawAudioTrack: finalCapture.audioTrack,
+          volume: outgoingAudioVolumeRef.current,
+          muted: outgoingAudioMutedRef.current,
+        });
+      }
+
+      if (
+        switchResult.videoMode === 'replaced' &&
+        prevExtraDisabled &&
+        switchResult.localVideoTrack
+      ) {
+        const trackWithDynacast = switchResult.localVideoTrack as unknown as {
+          refreshSubscribedCodecs?: () => Promise<void>;
+        };
+        await trackWithDynacast.refreshSubscribedCodecs?.();
+      }
+
+      const perfReset = perfCtrl.resetForNewStreamConfig({
+        targetQuality: curQuality,
+        nativeWidth: finalCapture.actualWidth,
+        nativeHeight: finalCapture.actualHeight,
+      });
+      setPerfProtectionState(perfReset);
+
+      statsSnapshotRef.current = null;
+      audioStatsSnapshotRef.current = null;
+      if (!switchResult.localAudioTrack) {
+        liveAudioDiagRef.current = {
+          ...EMPTY_AUDIO_DIAGNOSTICS,
+          displaySurface: finalCapture.displaySurface,
+        };
+        setLiveAudioDiag(liveAudioDiagRef.current);
+      }
+
+      if (switchResult.layerPlan && switchResult.videoMode === 'replaced') {
+        publishConfigRef.current = {
+          simulcastLayers: switchResult.layerPlan.simulcastLayers,
+          maxBitrate: switchResult.layerPlan.maxBitrate,
+          quality: curQuality,
+          fps: curFps,
+        };
+        bitrateControllerRef.current?.resetBaseBitrates(
+          switchResult.layerPlan.maxBitrate,
+          {
+            quality: curQuality,
+            fps: curFps,
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+          },
+        );
+      }
+
+      isShareInterruptedRef.current = false;
+      setIsShareInterrupted(false);
+      setPreviewRecoveryTrigger((v) => v + 1);
+      attachLiveCaptureLifecycleHandlers(finalCapture);
+
+      if (isShareInterruptedRef.current) {
+        resolveStreamLifecycleEvents({
+          role: 'broadcaster',
+          roomName: currentSession.roomName,
+          categories: ['interruption'],
+        });
+        recordStreamLifecycleEvent({
+          role: 'broadcaster',
+          roomName: currentSession.roomName,
+          transport: 'livekit',
+          category: 'recovery',
+          event: 'capture-source-recovered',
+          reason: `switched-to-${finalCapture.displaySurface}`,
+          resolvedAt: Date.now(),
+        });
+      }
+      if (switchResult.audioWarning) {
+        setSwitchSourceNotice(switchResult.audioWarning);
+      } else {
+        setSwitchSourceNotice(
+          `Fonte alterada para ${formatSurfaceLabel(finalCapture.displaySurface)} sem encerrar a transmissão.`,
+        );
+      }
+
+      const preset = QUALITY_PRESETS[curQuality];
+      const reportedWidth = finalCapture.actualWidth
+        ? Math.min(finalCapture.actualWidth, preset.width)
+        : preset.width;
+      const reportedHeight = finalCapture.actualHeight
+        ? Math.min(finalCapture.actualHeight, preset.height)
+        : preset.height;
+      const reportedFps =
+        finalCapture.actualFps && finalCapture.actualFps > 0
+          ? Math.min(finalCapture.actualFps, curFps)
+          : curFps;
+
+      const updated = await sendStreamHeartbeat(
+        currentSession.roomName,
+        currentSession.hostSecret,
+        {
+          viewerCount: currentRoom.remoteParticipants.size,
+          quality: curQuality,
+          fps: curFps,
+          actualWidth: reportedWidth,
+          actualHeight: reportedHeight,
+          actualFps: reportedFps,
+          hasTabAudio: finalCapture.hasTabAudio,
+          displaySurface: finalCapture.displaySurface,
+          originDiagnostics: buildOriginDiagnostics(
+            liveDiagRef.current,
+            finalCapture,
+            liveAudioDiagRef.current,
+            encoderSessionRef.current?.getObservabilitySnapshot() ?? null,
+            blackBoostTelemetryRef.current,
+          ),
+        },
+        activeStreamModeRef.current,
+      );
+      if (updated) {
+        setActiveStream(updated);
+      }
+    } catch (err) {
+      stopMediaTrackSafely(newCapture.videoTrack);
+      stopMediaTrackSafely(newCapture.audioTrack);
+      const detail =
+        err instanceof Error ? err.message : 'erro inesperado ao trocar fonte';
+      setSwitchSourceNotice(
+        `Não foi possível concluir a troca de compartilhamento (${detail}).`,
+      );
+    } finally {
+      reconfiguringRef.current = false;
+      isSwitchingSourceRef.current = false;
+      setIsSwitchingSource(false);
+    }
+  }
+
+  async function handleSwitchShareSource() {
+    if (
+      phase !== 'live' ||
+      endingRef.current ||
+      isSwitchingSourceRef.current ||
+      reconfiguringRef.current
+    ) {
+      return;
+    }
+
+    const room = roomRef.current;
+    const p2p = p2pSessionRef.current;
+    const session = sessionRef.current;
+    const liveKitConnected =
+      Boolean(room) && room?.state === ConnectionState.Connected;
+    if (!session || (!liveKitConnected && !p2p)) {
+      setSwitchSourceNotice(
+        'Não foi possível trocar a fonte porque a sala está desconectada.',
+      );
+      return;
+    }
+
+    if (
+      window.blackStreamDesktop?.listDesktopSources &&
+      window.blackStreamDesktop?.selectDesktopSource &&
+      preferredSurfaceRef.current !== 'browser'
+    ) {
+      setDesktopPickerPurpose('switch');
+      return;
+    }
+
+    isSwitchingSourceRef.current = true;
+    setIsSwitchingSource(true);
+    setSwitchSourceNotice(null);
+
+    let newCapture: ScreenCaptureResult | null = null;
+    try {
+      // Invoke getDisplayMedia() as the very first await inside the click handler
+      // so Chrome preserves user activation without rejection.
+      newCapture = await captureExclusiveTabScreen(
+        qualityRef.current,
+        fpsRef.current,
+        preferredSurfaceRef.current,
+      );
+    } catch (err) {
+      isSwitchingSourceRef.current = false;
+      setIsSwitchingSource(false);
+      if (
+        err instanceof ScreenCaptureError &&
+        err.reason === 'user-cancelled'
+      ) {
+        setSwitchSourceNotice(
+          isShareInterruptedRef.current
+            ? 'Seleção cancelada. O compartilhamento anterior continua interrompido — clique em "Trocar compartilhamento" para escolher outra fonte.'
+            : 'Troca cancelada. A transmissão atual continua normalmente.',
+        );
+        return;
+      }
+      const detail =
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível capturar a nova fonte.';
+      setSwitchSourceNotice(
+        isShareInterruptedRef.current
+          ? `Não foi possível iniciar o novo compartilhamento (${detail}).`
+          : `Não foi possível trocar o compartilhamento (${detail}). A transmissão atual continua funcionando.`,
+      );
+      return;
+    }
+
+    await applyLiveSwitchCapture(newCapture);
+  }
+
+  async function handleDesktopPickerConfirm(payload: {
+    source: StableDesktopSource;
+    includeAudio: boolean;
+  }) {
+    const purpose = desktopPickerPurpose;
+    setDesktopPickerPurpose(null);
+    if (!purpose) return;
+
+    const surface: 'monitor' | 'window' =
+      payload.source.kind === 'screen' ? 'monitor' : 'window';
+    setPreferredSurface(surface);
+
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.selectDesktopSource) return;
+
+    lastDesktopResolutionRef.current = null;
+    await bridge.selectDesktopSource({
+      sourceId: payload.source.id,
+      sourceName: payload.source.name,
+      sourceKind: payload.source.kind,
+      processHint: payload.source.processHint,
+      includeAudio: payload.includeAudio,
+    });
+
+    const getUnavailableWindowResolution = (): DesktopSelectionResolutionPayload | null => {
+      if (payload.source.kind !== 'window') return null;
+      const lastRes = lastDesktopResolutionRef.current;
+      if (!lastRes) return null;
+      if (lastRes.requestedSourceId !== payload.source.id) return null;
+      if (
+        lastRes.error === 'requested-window-unavailable' ||
+        lastRes.matchedBy === 'unmatched'
+      ) {
+        return lastRes;
+      }
+      return null;
+    };
+
+    if (purpose === 'start') {
+      try {
+        const chosenCapture = await captureExclusiveTabScreen(
+          qualityRef.current,
+          fpsRef.current,
+          surface,
+        );
+        await startBroadcastWithCapture(chosenCapture);
+      } catch (err) {
+        const unavailableRes = getUnavailableWindowResolution();
+        if (unavailableRes) {
+          setErrorMessage(buildWindowUnavailableGuidance(payload.source.name));
+          setErrorDetail(
+            `Etapa 4: janela solicitada indisponível após ${unavailableRes.matchAttempts ?? 1} tentativa(s) (${unavailableRes.error ?? 'unmatched'}). Fallback silencioso para tela inteira bloqueado.`,
+          );
+        } else if (err instanceof ScreenCaptureError) {
+          setErrorMessage(err.message);
+          setErrorDetail(err.rawDetail || null);
+        } else if (err instanceof Error) {
+          setErrorMessage(err.message);
+        }
+      }
+      return;
+    }
+
+    if (purpose === 'switch') {
+      isSwitchingSourceRef.current = true;
+      setIsSwitchingSource(true);
+      setSwitchSourceNotice(null);
+      try {
+        const newCapture = await captureExclusiveTabScreen(
+          qualityRef.current,
+          fpsRef.current,
+          surface,
+        );
+        await applyLiveSwitchCapture(newCapture);
+      } catch (err) {
+        isSwitchingSourceRef.current = false;
+        setIsSwitchingSource(false);
+        const unavailableRes = getUnavailableWindowResolution();
+        if (unavailableRes) {
+          setSwitchSourceNotice(
+            `${buildWindowUnavailableGuidance(payload.source.name)} A transmissão atual continua funcionando.`,
+          );
+        } else {
+          const detail =
+            err instanceof Error
+              ? err.message
+              : 'Não foi possível capturar a nova fonte.';
+          setSwitchSourceNotice(
+            `Não foi possível trocar o compartilhamento (${detail}). A transmissão atual continua funcionando.`,
+          );
+        }
+      }
+    }
+  }
+
+  async function applyLiveStreamSettings(
+    nextQuality: StreamQuality,
+    nextFps: StreamFps,
+  ) {
+    const room = roomRef.current;
+    const p2p = p2pSessionRef.current;
+    const cap = captureRef.current;
+    const session = sessionRef.current;
+    if ((!room && !p2p) || !cap || !session || reconfiguringRef.current) return;
+
+    const qualityChanged = nextQuality !== qualityRef.current;
+    const fpsChanged = nextFps !== fpsRef.current;
+    if (!qualityChanged && !fpsChanged) return;
+
+    if (
+      isShareInterruptedRef.current ||
+      cap.videoTrack.readyState !== 'live'
+    ) {
+      setQuality(nextQuality);
+      setFps(nextFps);
+      qualityRef.current = nextQuality;
+      fpsRef.current = nextFps;
+      return;
+    }
+
+    reconfiguringRef.current = true;
+    setIsUpdatingSettings(true);
+    setQuality(nextQuality);
+    setFps(nextFps);
+    qualityRef.current = nextQuality;
+    fpsRef.current = nextFps;
+
+    try {
+      const updatedCaptureMeta = await applyVideoCaptureConstraints(
+        cap.videoTrack,
+        nextQuality,
+        nextFps,
+      );
+
+      const nextCapture: ScreenCaptureResult = {
+        ...cap,
+        displaySurface: updatedCaptureMeta.displaySurface,
+        actualWidth: updatedCaptureMeta.actualWidth,
+        actualHeight: updatedCaptureMeta.actualHeight,
+        actualFps: updatedCaptureMeta.actualFps,
+        capabilityMaxFps: updatedCaptureMeta.capabilityMaxFps,
+        constraintsMaxFps: updatedCaptureMeta.constraintsMaxFps,
+        qualityNotice: updatedCaptureMeta.qualityNotice,
+      };
+      captureRef.current = nextCapture;
+      setCaptureResult(nextCapture);
+
+      const preset = QUALITY_PRESETS[nextQuality];
+      const nextMaxBitrate = resolveTargetBitrateBps(
+        nextQuality,
+        nextFps,
+        manualBitrateMbpsRef.current,
+      );
+
+      if (p2p && !room) {
+        await p2p.updateEncodingConfig({
+          quality: nextQuality,
+          fps: nextFps,
+          manualBitrateMbps: manualBitrateMbpsRef.current,
+          nativeWidth: nextCapture.actualWidth,
+          nativeHeight: nextCapture.actualHeight,
+        });
+      } else if (room) {
+        const nextNvencPolicy = getTargetedNvencPolicy(
+          nextQuality,
+          nextFps,
+          'livekit',
+        );
+        const nextLayerPlan = buildScreenShareLayerPlan({
+          quality: nextQuality,
+          fps: nextFps,
+          nativeWidth: nextCapture.actualWidth,
+          nativeHeight: nextCapture.actualHeight,
+          manualBitrateMbps: manualBitrateMbpsRef.current,
+          maxExtraSimulcastLayers: nextNvencPolicy.maxExtraSimulcastLayers,
+        });
+        const currentExtraLayerCount =
+          publishConfigRef.current?.simulcastLayers.length ?? -1;
+        const layerCountChanged =
+          currentExtraLayerCount !== nextLayerPlan.simulcastLayers.length;
+        const canUpdateInPlace =
+          !layerCountChanged &&
+          Boolean(localVideoTrackRef.current) &&
+          cap.videoTrack.readyState === 'live';
+
+        if (qualityChanged && !canUpdateInPlace) {
+          // Simulcast layer count changed (1 vs 2 vs 3 layers): WebRTC setParameters
+          // cannot resize encodings[], so swap only the video track while keeping audio live.
+          recordStreamLifecycleEvent({
+            role: 'broadcaster',
+            roomName: session.roomName,
+            transport: 'livekit',
+            category: 'quality-change',
+            event: 'livekit-quality-tier-republish',
+            reason: `quality-changed-to-${nextQuality}@${nextFps}fps`,
+            classification: 'normal-transition',
+            resolvedAt: Date.now(),
+          });
+          const perfReset =
+            perfProtectionControllerRef.current.resetForNewStreamConfig({
+              targetQuality: nextQuality,
+              nativeWidth: nextCapture.actualWidth,
+              nativeHeight: nextCapture.actualHeight,
+            });
+          setPerfProtectionState(perfReset);
+          encoderSessionRef.current = null;
+          await room.localParticipant.unpublishTrack(cap.videoTrack, false);
+          await publishScreenVideoTrack(
+            room,
+            nextCapture,
+            nextQuality,
+            nextFps,
+            activeCaps,
+          );
+        } else {
+          // Non-destructive in-place update (zero TrackUnsubscribed / zero viewer blackout)
+          if (qualityChanged) {
+            recordStreamLifecycleEvent({
+              role: 'broadcaster',
+              roomName: session.roomName,
+              transport: 'livekit',
+              category: 'quality-change',
+              event: 'livekit-quality-tier-inplace',
+              reason: `inplace-quality-changed-to-${nextQuality}@${nextFps}fps`,
+              classification: 'normal-transition',
+              recoverySucceeded: true,
+              resolvedAt: Date.now(),
+            });
+            const perfReset =
+              perfProtectionControllerRef.current.resetForNewStreamConfig({
+                targetQuality: nextQuality,
+                nativeWidth: nextCapture.actualWidth,
+                nativeHeight: nextCapture.actualHeight,
+              });
+            setPerfProtectionState(perfReset);
+          }
+          publishConfigRef.current = {
+            simulcastLayers: nextLayerPlan.simulcastLayers,
+            maxBitrate: nextMaxBitrate,
+            quality: nextQuality,
+            fps: nextFps,
+          };
+          bitrateControllerRef.current?.resetBaseBitrates(nextMaxBitrate, {
+            quality: nextQuality,
+            fps: nextFps,
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+          });
+          const perfCtrl = perfProtectionControllerRef.current;
+          const presetResult = await enforceSenderEncodingPreset(
+            localVideoTrackRef.current,
+            {
+              quality: nextQuality,
+              fps: nextFps,
+              nativeWidth: nextCapture.actualWidth,
+              nativeHeight: nextCapture.actualHeight,
+              manualBitrateMbps: manualBitrateMbpsRef.current,
+              scalabilityMode: publishPlanRef.current?.scalabilityMode,
+              performanceScaleStep: perfCtrl.getScaleStep(),
+              disableExtraSimulcastLayers: perfCtrl.areExtraLayersDisabled(),
+              preserveResolutionAt60Fps: nextNvencPolicy.preserveResolutionAt60Fps,
+            },
+          );
+          if (!presetResult.ok) {
+            setHardwareNotice(
+              `Não foi possível confirmar a nova taxa no sender (${presetResult.error ?? 'setParameters recusado'}).`,
+            );
+          }
+        }
+      }
+
+      statsSnapshotRef.current = null;
+      const reportedWidth = nextCapture.actualWidth
+        ? Math.min(nextCapture.actualWidth, preset.width)
+        : preset.width;
+      const reportedHeight = nextCapture.actualHeight
+        ? Math.min(nextCapture.actualHeight, preset.height)
+        : preset.height;
+      const reportedFps =
+        nextCapture.actualFps && nextCapture.actualFps > 0
+          ? Math.min(nextCapture.actualFps, nextFps)
+          : nextFps;
+
+      const updated = await sendStreamHeartbeat(
+        session.roomName,
+        session.hostSecret,
+        {
+          viewerCount: room
+            ? room.remoteParticipants.size
+            : p2p
+              ? p2p.getConnectedPeerCount()
+              : 0,
+          quality: nextQuality,
+          fps: nextFps,
+          actualWidth: reportedWidth,
+          actualHeight: reportedHeight,
+          actualFps: reportedFps,
+          hasTabAudio: nextCapture.hasTabAudio,
+          p2pConnectionPath:
+            p2p && !room ? resolveCurrentP2pConnectionPath() : undefined,
+          originDiagnostics: buildOriginDiagnostics(
+            liveDiagRef.current,
+            nextCapture,
+            liveAudioDiagRef.current,
+            (
+              encoderSessionRef.current as AdaptiveEncoderSessionManager | null
+            )?.getObservabilitySnapshot() ?? null,
+            blackBoostTelemetryRef.current,
+          ),
+        },
+        activeStreamModeRef.current,
+      );
+      if (updated) {
+        setActiveStream(updated);
+      }
+    } catch {
+      setHardwareNotice(
+        'Não foi possível aplicar a nova configuração de vídeo neste momento.',
+      );
+    } finally {
+      reconfiguringRef.current = false;
+      setIsUpdatingSettings(false);
+    }
+  }
+
+  async function applyLiveBitrateSetting(nextManualMbps: number | null) {
+    const normalizedManual =
+      typeof nextManualMbps === 'number' && Number.isFinite(nextManualMbps)
+        ? Math.min(
+            MAX_MANUAL_BITRATE_MBPS,
+            Math.max(MIN_MANUAL_BITRATE_MBPS, Math.round(nextManualMbps)),
+          )
+        : null;
+
+    setManualBitrateMbps(normalizedManual);
+    manualBitrateMbpsRef.current = normalizedManual;
+
+    if (phase !== 'live') return;
+
+    const p2p = p2pSessionRef.current;
+    const track = localVideoTrackRef.current;
+    const cap = captureRef.current;
+    if (!cap || reconfiguringRef.current) return;
+
+    if (p2p && !roomRef.current) {
+      await p2p.updateEncodingConfig({
+        quality: qualityRef.current,
+        fps: fpsRef.current,
+        manualBitrateMbps: normalizedManual,
+        nativeWidth: cap.actualWidth,
+        nativeHeight: cap.actualHeight,
+      });
+      return;
+    }
+
+    if (!track) return;
+
+    const curQuality = qualityRef.current;
+    const curFps = fpsRef.current;
+    const nextMaxBitrate = resolveTargetBitrateBps(
+      curQuality,
+      curFps,
+      normalizedManual,
+    );
+
+    const bitrateNvencPolicy = getTargetedNvencPolicy(
+      curQuality,
+      curFps,
+      'livekit',
+    );
+    const layerPlan = buildScreenShareLayerPlan({
+      quality: curQuality,
+      fps: curFps,
+      nativeWidth: cap.actualWidth,
+      nativeHeight: cap.actualHeight,
+      manualBitrateMbps: normalizedManual,
+      maxExtraSimulcastLayers: bitrateNvencPolicy.maxExtraSimulcastLayers,
+    });
+
+    if (publishConfigRef.current) {
+      publishConfigRef.current = {
+        ...publishConfigRef.current,
+        simulcastLayers: layerPlan.simulcastLayers,
+        maxBitrate: nextMaxBitrate,
+      };
+    }
+
+    bitrateControllerRef.current?.resetBaseBitrates(nextMaxBitrate, {
+      quality: curQuality,
+      fps: curFps,
+      manualBitrateMbps: normalizedManual,
+    });
+    if (bitrateControllerRef.current) {
+      const nextBoost = bitrateControllerRef.current.getBlackBoostTelemetry();
+      blackBoostTelemetryRef.current = nextBoost;
+      setBlackBoostTelemetry(nextBoost);
+    }
+
+    const perfCtrl = perfProtectionControllerRef.current;
+    const presetResult = await enforceSenderEncodingPreset(track, {
+      quality: curQuality,
+      fps: curFps,
+      nativeWidth: cap.actualWidth,
+      nativeHeight: cap.actualHeight,
+      manualBitrateMbps: normalizedManual,
+      scalabilityMode: publishPlanRef.current?.scalabilityMode,
+      performanceScaleStep: perfCtrl.getScaleStep(),
+      disableExtraSimulcastLayers: perfCtrl.areExtraLayersDisabled(),
+      preserveResolutionAt60Fps: bitrateNvencPolicy.preserveResolutionAt60Fps,
+    });
+
+    if (manualBitrateMbpsRef.current !== normalizedManual) {
+      return;
+    }
+
+    if (!presetResult.ok) {
+      setHardwareNotice(
+        `Não foi possível aplicar o bitrate no sender (${presetResult.error ?? 'setParameters recusado'}).`,
+      );
+      return;
+    }
+
+    try {
+      const encodings = track.sender?.getParameters?.()?.encodings;
+      const topEnc =
+        encodings && encodings.length > 0
+          ? (encodings.find((e) => e.rid === 'f') ?? encodings[encodings.length - 1])
+          : undefined;
+      if (
+        topEnc &&
+        typeof topEnc.maxBitrate === 'number' &&
+        Number.isFinite(topEnc.maxBitrate) &&
+        topEnc.maxBitrate > 0
+      ) {
+        const appliedSenderMaxBitrate = Math.round(topEnc.maxBitrate);
+        const nextDiag: LiveEncoderDiagnostics = {
+          ...liveDiagRef.current,
+          senderMaxBitrateBps: appliedSenderMaxBitrate,
+        };
+        liveDiagRef.current = nextDiag;
+        setLiveDiag(nextDiag);
+      }
+    } catch {
+      // Ignore getParameters readback error
+    }
+  }
+
+  async function handleTogglePerformanceProtection() {
+    const perfCtrl = perfProtectionControllerRef.current;
+    const cap = captureRef.current;
+    const curQuality = qualityRef.current;
+    const curFps = fpsRef.current;
+    const now = Date.now();
+    const evalRes = perfCtrl.setEnabled(!perfCtrl.isEnabled(), {
+      targetQuality: curQuality,
+      nativeWidth: cap?.actualWidth ?? null,
+      nativeHeight: cap?.actualHeight ?? null,
+      now,
+    });
+    setPerfProtectionState(evalRes.state);
+
+    if (evalRes.changed) {
+      const historySample = createBroadcasterDiagnosticSample(
+        liveDiagRef.current,
+        now,
+        {
+          ativa: evalRes.state.enabled,
+          degrau: evalRes.state.scaleStep,
+          resolucaoEnviada: `${evalRes.state.sentWidth}×${evalRes.state.sentHeight}`,
+          camadasExtrasDesligadas: evalRes.state.extraLayersDisabled,
+          evento: evalRes.state.lastEvent,
+          motivo: evalRes.state.lastReason,
+        },
+      );
+      diagnosticHistoryRef.current.push(historySample);
+      updateBroadcasterDiagnostics({
+        updatedAt: now,
+        roomName: sessionRef.current?.roomName ?? null,
+        targetQuality: curQuality,
+        targetFps: curFps,
+        diagnostics: liveDiagRef.current,
+        history: diagnosticHistoryRef.current.toArray(),
+        audioDiagnostics: cap?.hasTabAudio ? liveAudioDiagRef.current : null,
+        adaptiveEncoder:
+          encoderSessionRef.current?.getObservabilitySnapshot(now) ?? null,
+        originDiagnostics: buildOriginDiagnostics(
+          liveDiagRef.current,
+          cap,
+          liveAudioDiagRef.current,
+          encoderSessionRef.current?.getObservabilitySnapshot(now) ?? null,
+          blackBoostTelemetryRef.current,
+        ),
+        performanceProtection: evalRes.state,
+        blackBoost: blackBoostTelemetryRef.current,
+      });
+    }
+
+    const track = localVideoTrackRef.current;
+    if (
+      evalRes.needsSenderUpdate &&
+      track &&
+      cap &&
+      !reconfiguringRef.current
+    ) {
+      const toggleNvencPolicy = getTargetedNvencPolicy(
+        curQuality,
+        curFps,
+        'livekit',
+      );
+      await enforceSenderEncodingPreset(track, {
+        quality: curQuality,
+        fps: curFps,
+        nativeWidth: cap.actualWidth,
+        nativeHeight: cap.actualHeight,
+        bitrateScale: bitrateControllerRef.current?.getCurrentScale() ?? 1,
+        manualBitrateMbps: manualBitrateMbpsRef.current,
+        scalabilityMode: publishPlanRef.current?.scalabilityMode,
+        performanceScaleStep: evalRes.state.scaleStep,
+        disableExtraSimulcastLayers: evalRes.state.extraLayersDisabled,
+        restoreExtraSimulcastLayers: evalRes.restoreExtraLayers,
+        preserveResolutionAt60Fps: toggleNvencPolicy.preserveResolutionAt60Fps,
+      });
+      if (evalRes.restoreExtraLayers) {
+        const trackWithDynacast = track as unknown as {
+          refreshSubscribedCodecs?: () => Promise<void>;
+        };
+        await trackWithDynacast.refreshSubscribedCodecs?.();
+      }
+    }
+  }
+
+  async function handleCopyDiagnosticHistory() {
+    const historyJson = JSON.stringify(
+      diagnosticHistoryRef.current.toArray(),
+      null,
+      2,
+    );
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(historyJson);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = historyJson;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+
+    setHistoryCopyStatus(copied ? 'copied' : 'error');
+    if (historyCopyTimerRef.current !== null) {
+      window.clearTimeout(historyCopyTimerRef.current);
+    }
+    historyCopyTimerRef.current = window.setTimeout(() => {
+      setHistoryCopyStatus('idle');
+      historyCopyTimerRef.current = null;
+    }, 2500);
+  }
+
+  async function handleStopBroadcast() {
+    isUserEndingRef.current = true;
+    reconnectingLoopActiveRef.current = false;
+    setIsNetworkReconnecting(false);
+    await cleanupBroadcast(true);
+    setPhase('ended');
+  }
+
+  function handleCancelCaptureTest() {
+    captureTestAbortRef.current?.abort();
+    captureTestAbortRef.current = null;
+    setCaptureTestProgress(null);
+    setCaptureTestPhase((prev) =>
+      prev === 'running' ? (captureTestResults.length > 0 ? 'done' : 'idle') : prev,
+    );
+  }
+
+  async function handleRunVariant2Only() {
+    captureTestAbortRef.current?.abort();
+    const controller = new AbortController();
+    captureTestAbortRef.current = controller;
+    setCaptureTestError(null);
+    setCaptureTestPhase('running');
+    setCaptureTestProgress(null);
+
+    try {
+      const res2 = await runIsolatedCaptureVariant({
+        spec: ISOLATED_CAPTURE_VARIANTS[1],
+        durationMs: 15_000,
+        signal: controller.signal,
+        onProgress: (p) => setCaptureTestProgress(p),
+      });
+      setCaptureTestResults((prev) => [
+        ...prev.filter((r) => r.variantId !== res2.variantId),
+        res2,
+      ]);
+      setCaptureTestProgress(null);
+      setCaptureTestPhase('done');
+    } catch (err) {
+      setCaptureTestProgress(null);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setCaptureTestPhase('awaiting-variant-2');
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível concluir a Variante 2 do teste de captura.';
+      setCaptureTestError(msg);
+      setCaptureTestPhase('error');
+    } finally {
+      if (captureTestAbortRef.current === controller) {
+        captureTestAbortRef.current = null;
+      }
+    }
+  }
+
+  async function handleRunCaptureTest() {
+    captureTestAbortRef.current?.abort();
+    const controller = new AbortController();
+    captureTestAbortRef.current = controller;
+
+    setCaptureTestResults([]);
+    setCaptureTestError(null);
+    setCaptureTestProgress(null);
+    setCaptureTestPhase('running');
+
+    try {
+      const res1 = await runIsolatedCaptureVariant({
+        spec: ISOLATED_CAPTURE_VARIANTS[0],
+        durationMs: 15_000,
+        signal: controller.signal,
+        onProgress: (p) => setCaptureTestProgress(p),
+      });
+      setCaptureTestResults([res1]);
+      setCaptureTestProgress(null);
+
+      try {
+        const res2 = await runIsolatedCaptureVariant({
+          spec: ISOLATED_CAPTURE_VARIANTS[1],
+          durationMs: 15_000,
+          signal: controller.signal,
+          onProgress: (p) => setCaptureTestProgress(p),
+        });
+        setCaptureTestResults([res1, res2]);
+        setCaptureTestProgress(null);
+        setCaptureTestPhase('done');
+      } catch (err2) {
+        setCaptureTestProgress(null);
+        if (err2 instanceof DOMException && err2.name === 'AbortError') {
+          setCaptureTestPhase('done');
+          return;
+        }
+        if (isUserActivationRequiredError(err2)) {
+          setCaptureTestPhase('awaiting-variant-2');
+          return;
+        }
+        const msg2 =
+          err2 instanceof Error
+            ? err2.message
+            : 'Não foi possível iniciar a Variante 2 do teste de captura.';
+        setCaptureTestError(msg2);
+        setCaptureTestPhase('error');
+      }
+    } catch (err1) {
+      setCaptureTestProgress(null);
+      if (err1 instanceof DOMException && err1.name === 'AbortError') {
+        setCaptureTestPhase('idle');
+        return;
+      }
+      const msg1 =
+        err1 instanceof Error
+          ? err1.message
+          : 'Não foi possível iniciar o teste de captura.';
+      setCaptureTestError(msg1);
+      setCaptureTestPhase('error');
+    } finally {
+      if (captureTestAbortRef.current === controller) {
+        captureTestAbortRef.current = null;
+      }
+    }
+  }
+
+  if (phase === 'ended') {
+    return (
+      <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+        <main className="flex-1 flex items-center justify-center px-4 py-12">
+          <div className="bs-fx-panel bs-fx-border w-full max-w-md rounded-2xl border border-[#DC2626]/25 bs-panel-surface p-8 text-center">
+            <div className="w-12 h-12 rounded-2xl bg-[#260B11] border border-[#DC2626]/40 flex items-center justify-center mx-auto mb-4">
+              <Radio className="w-5 h-5 text-[#EF4444]" />
+            </div>
+            <h1 className="font-display text-2xl font-semibold text-white">
+              Transmissão encerrada
+            </h1>
+            <p className="mt-2 text-sm text-[#A1A1AA]">
+              Sua sala foi fechada com segurança e removida das listagens.
+            </p>
+            {errorMessage && (
+              <p className="mt-3 text-xs text-[#FCA5A5] rounded-lg border border-[#EF4444]/30 bg-[#EF4444]/10 p-2.5">
+                {errorMessage}
+              </p>
+            )}
+            <div className="mt-6 flex flex-col sm:flex-row gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewDisabled(true);
+                  setDiagnosticsExpanded(false);
+                  setCaptureResult(null);
+                  setActiveStream(null);
+                  setPrivateAccessCode(null);
+                  setErrorMessage(null);
+                  setPhase('setup');
+                }}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-sm transition-colors cursor-pointer"
+              >
+                Nova transmissão
+              </button>
+              <button
+                type="button"
+                onClick={onBackHome}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-white font-medium text-sm transition-colors cursor-pointer"
+              >
+                Voltar ao início
+              </button>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  if (phase === 'live' && captureResult) {
+    const preset = QUALITY_PRESETS[quality];
+    const sourceW = liveDiag.sourceWidth ?? captureResult.actualWidth;
+    const sourceH = liveDiag.sourceHeight ?? captureResult.actualHeight;
+    const sourceResLabel =
+      sourceW && sourceH ? `${sourceW}×${sourceH}` : 'Indisponível';
+    const txResLabel =
+      liveDiag.txWidth && liveDiag.txHeight
+        ? `${liveDiag.txWidth}×${liveDiag.txHeight}`
+        : 'Indisponível';
+    const captureFpsVal = liveDiag.captureFps ?? captureResult.actualFps;
+    const captureFpsText =
+      captureFpsVal !== null ? `${captureFpsVal} FPS` : 'Indisponível';
+
+    const txFpsText =
+      liveDiag.encodeFps !== null && liveDiag.encodeFps > 0
+        ? `Codificação: ${txResLabel} · ${liveDiag.encodeFps} FPS`
+        : viewerCount === 0
+          ? 'Aguardando espectador'
+          : `Codificação: ${txResLabel} · Indisponível`;
+
+    const capturedHeight = captureResult.actualHeight ?? null;
+    const supportedQualities: StreamQuality[] = QUALITIES.filter((q) => {
+      if (q === quality) return true;
+      if (!capturedHeight) return true;
+      if (q === '1440p') return capturedHeight >= 1260;
+      if (q === '1080p') return capturedHeight >= 940;
+      if (q === '720p') return capturedHeight >= 640;
+      return true;
+    });
+
+    const compactResolution =
+      liveDiag.txWidth && liveDiag.txHeight
+        ? `${liveDiag.txHeight}p`
+        : formatStreamQualityLabel(quality);
+
+    const compactFps =
+      liveDiag.encodeFps && liveDiag.encodeFps > 0
+        ? liveDiag.encodeFps
+        : captureFpsVal;
+
+    let encoderNotice: string | null = null;
+    if (
+      viewerCount > 0 &&
+      liveDiag.txHeight !== null &&
+      liveDiag.txHeight > 0 &&
+      liveDiag.txHeight < preset.height - 60 &&
+      (sourceH === null || sourceH >= preset.height - 60)
+    ) {
+      encoderNotice = `A codificação está reduzida para ${liveDiag.txWidth ?? '?'}×${liveDiag.txHeight} (abaixo de ${formatStreamQualityLabel(quality)})${liveDiag.qualityLimitationReason ? ` · Limitação: ${formatLimitationReasonLabel(liveDiag.qualityLimitationReason)}` : ''}.`;
+    } else if (
+      viewerCount > 0 &&
+      captureFpsVal !== null &&
+      captureFpsVal > 0 &&
+      captureFpsVal < fps * 0.85
+    ) {
+      encoderNotice = `A captura do navegador/monitor está entregando ${captureFpsVal} FPS reais (abaixo dos ${fps} FPS escolhidos — limite do monitor, janela ou taxa real da origem).`;
+    } else if (
+      viewerCount > 0 &&
+      liveDiag.encodeTimeMs !== null &&
+      fps >= 55 &&
+      liveDiag.encodeTimeMs > 16.7 &&
+      liveDiag.encodeFps !== null &&
+      liveDiag.encodeFps < fps * 0.92
+    ) {
+      encoderNotice = `O codificador (${formatEncoderModeLabel(liveDiag.encoderMode)}) está levando ${liveDiag.encodeTimeMs.toFixed(1).replace('.', ',')} ms/frame (limite de 16,7 ms para 60 FPS), entregando ${liveDiag.encodeFps} FPS reais.`;
+    } else if (
+      viewerCount > 0 &&
+      liveDiag.encodeFps !== null &&
+      liveDiag.encodeFps > 0 &&
+      liveDiag.encodeFps < fps * 0.85
+    ) {
+      if (liveDiag.qualityLimitationReason === 'cpu') {
+        encoderNotice = `O codificador (CPU/GPU) está entregando ${liveDiag.encodeFps} FPS no momento (abaixo dos ${fps} FPS escolhidos).`;
+      } else if (liveDiag.qualityLimitationReason === 'bandwidth') {
+        encoderNotice = `A rede está limitando o envio real para ${liveDiag.encodeFps} FPS (abaixo dos ${fps} FPS escolhidos).`;
+      } else {
+        encoderNotice = `Taxa de codificação atual em ${liveDiag.encodeFps} FPS (abaixo dos ${fps} FPS escolhidos — pode ocorrer em telas estáticas ou por limite do navegador/dispositivo).`;
+      }
+    }
+
+    const hwVerification = evaluateHardwareEncoderVerification(
+      activeCaps?.gpu,
+      liveDiag,
+    );
+    if (!encoderNotice && viewerCount > 0 && hwVerification.notice) {
+      encoderNotice = hwVerification.notice;
+    }
+
+    const gpuVendorText = activeCaps?.gpu.vendor
+      ? activeCaps.gpu.renderer
+        ? `${activeCaps.gpu.vendor} (${activeCaps.gpu.renderer})`
+        : activeCaps.gpu.vendor
+      : activeCaps?.gpu.renderer || null;
+
+    const encoderDetailText = liveDiag.encoderImplementation
+      ? hwVerification.verifiedNvidiaNvenc && gpuVendorText
+        ? `${liveDiag.encoderImplementation} · NVENC verificado (${gpuVendorText})`
+        : gpuVendorText && liveDiag.encoderMode === 'hardware'
+          ? `${liveDiag.encoderImplementation} · ${gpuVendorText}`
+          : liveDiag.encoderImplementation
+      : hwVerification.label;
+
+    const activeLayersText =
+      liveDiag.activeLayersCount !== null
+        ? liveDiag.activeLayerRids.length > 0
+          ? `${liveDiag.activeLayersCount} (${liveDiag.activeLayerRids.join(', ')})`
+          : `${liveDiag.activeLayersCount} camada(s)`
+        : 'Indisponível';
+
+    const outgoingAudioPercent = Math.round(
+      (outgoingAudioMuted ? 0 : outgoingAudioVolume) * 100,
+    );
+
+    return (
+      <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+        {/* Top bar */}
+        <header className="border-b border-white/[0.08] bg-[#080607]/95 backdrop-blur-md">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold tracking-wide text-[#EF4444] shrink-0">
+                <span className="w-2 h-2 rounded-full bg-[#EF4444]" />
+                AO VIVO
+              </span>
+              <span className="text-sm font-medium text-white truncate">
+                {activeStream?.title || title.trim() || 'Transmissão ao vivo'}
+              </span>
+              {activeStreamMode === 'guest-private' ? (
+                <span className="inline-flex items-center gap-1 rounded-md border border-[#DC2626]/40 bg-[#260B11] px-2 py-0.5 text-[11px] font-semibold text-[#FCA5A5] shrink-0">
+                  <Lock className="w-3 h-3" />
+                  Live privada
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] bg-[#140E10] px-2 py-0.5 text-[11px] font-semibold text-[#E4E4E7] shrink-0">
+                  <Users className="w-3 h-3 text-[#EF4444]" />
+                  Amigos
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setViewersListExpanded((prev) => !prev)}
+                aria-expanded={viewersListExpanded}
+                title="Ver espectadores conectados"
+                className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 tabular-nums transition-colors cursor-pointer whitespace-nowrap mr-0.5 ${
+                  viewersListExpanded
+                    ? 'border-[#DC2626]/60 bg-[#260B11] text-white'
+                    : 'border-white/[0.1] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
+                }`}
+              >
+                <Users className="w-4 h-4 text-[#EF4444]" />
+                <span>
+                  {viewerCount}{' '}
+                  {viewerCount === 1 ? 'espectador' : 'espectadores'}
+                </span>
+                {viewersListExpanded ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLiveControlsVisible((prev) => !prev)}
+                title={`Mostrar ou ocultar painel de transmissão (${shortcutMap?.broadcastPanelToggle?.label || 'F9'})`}
+                className={`bs-fx-btn min-h-[42px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                  liveControlsVisible
+                    ? 'border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
+                    : 'border-[#DC2626] bg-[#260B11] text-white'
+                }`}
+              >
+                {liveControlsVisible ? (
+                  <EyeOff className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 text-[#EF4444]" />
+                )}
+                <span className="hidden lg:inline">Controles</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleFloatingPanel}
+                className={`bs-fx-btn min-h-[42px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                  floatingPanelOpen || isFloatingPanelExternal
+                    ? 'border-[#DC2626] bg-[#260B11] text-white'
+                    : 'border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF4444]" />
+                Painel ({shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label})
+              </button>
+
+              <button
+                type="button"
+                disabled={isSwitchingSource || isUpdatingSettings || isNetworkReconnecting}
+                onClick={() => void handleSwitchShareSource()}
+                className="bs-fx-btn min-h-[42px] px-3.5 py-2 rounded-lg border border-white/[0.14] bg-[#140E10] hover:bg-white/[0.08] active:scale-[0.98] text-white font-medium text-xs sm:text-sm inline-flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 text-[#EF4444] ${isSwitchingSource ? 'animate-spin' : ''}`}
+                />
+                {isSwitchingSource
+                  ? 'Trocando fonte...'
+                  : 'Trocar compartilhamento'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleStopBroadcast()}
+                className="bs-fx-btn min-h-[42px] px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] active:scale-[0.98] text-white font-semibold text-xs sm:text-sm inline-flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                ENCERRAR
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+          {/* Network Reconnect Banner */}
+          {(isNetworkReconnecting ||
+            connectionState === ConnectionState.Reconnecting) && (
+            <div className="rounded-xl border border-[#DC2626]/50 bg-[#260B11] px-4 py-3 flex items-center justify-between gap-3 text-sm text-[#FCA5A5]">
+              <div className="flex items-center gap-2.5">
+                <Wifi className="w-4 h-4 text-[#EF4444] animate-pulse shrink-0" />
+                <span>
+                  Conexão oscilou — reconectando automaticamente à mesma sala sem desconectar os espectadores
+                  {reconnectAttempt > 0 ? ` (tentativa ${reconnectAttempt})` : '...'}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Private Live by Code Invite Controls (for both authenticated hosts choosing private mode and unauthenticated visitors) */}
+          {activeStreamMode === 'guest-private' && (
+            <div className="rounded-xl border border-[#DC2626]/40 bs-panel-surface px-4 py-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#260B11] border border-[#DC2626]/40 flex items-center justify-center shrink-0">
+                    <KeyRound className="w-4 h-4 text-[#EF4444]" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block text-xs font-medium text-[#FCA5A5]">
+                      {guestInviteRevoked
+                        ? 'Convite revogado — novas entradas bloqueadas'
+                        : 'Live privada por código — Convite exclusivo'}
+                    </span>
+                    {!guestInviteRevoked && privateAccessCode ? (
+                      <span className="block font-mono-tabular text-lg font-bold tracking-[0.16em] text-white">
+                        {privateAccessCode}
+                      </span>
+                    ) : (
+                      <span className="block text-xs text-[#A1A1AA]">
+                        Gere um novo convite caso queira liberar acesso novamente.
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!guestInviteRevoked && privateAccessCode && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPrivateCode()}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        {codeCopyStatus === 'copied' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            Código copiado
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            Copiar código
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPrivateLink()}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/[0.14] bg-[#140E10] hover:bg-white/[0.08] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        {linkCopyStatus === 'copied' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            Link copiado
+                          </>
+                        ) : (
+                          <>
+                            <Link2 className="w-3.5 h-3.5 text-[#EF4444]" />
+                            Copiar link
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleSharePrivateInvite()}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/[0.14] bg-[#140E10] hover:bg-white/[0.08] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        {shareInviteStatus !== 'idle' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            {shareInviteStatus === 'shared'
+                              ? 'Convite compartilhado'
+                              : 'Convite copiado'}
+                          </>
+                        ) : (
+                          <>
+                            <Share2 className="w-3.5 h-3.5 text-[#EF4444]" />
+                            Compartilhar convite
+                          </>
+                        )}
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={inviteActionBusy !== null}
+                    onClick={() => void handleRegenerateGuestInvite()}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/[0.14] bg-[#140E10] hover:bg-white/[0.08] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-[#EF4444] ${inviteActionBusy === 'regenerate' ? 'animate-spin' : ''}`}
+                    />
+                    Gerar novo convite
+                  </button>
+
+                  {!guestInviteRevoked && privateAccessCode && (
+                    <button
+                      type="button"
+                      disabled={inviteActionBusy !== null}
+                      onClick={() => void handleRevokeGuestInvite()}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#EF4444]/40 bg-[#260B11] hover:bg-[#3B0D14] text-[#FCA5A5] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <ShieldOff className="w-3.5 h-3.5" />
+                      Revogar convite
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!guestInviteRevoked && privateAccessCode && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06] text-[11px] text-[#A1A1AA]">
+                  <span className="truncate font-mono-tabular">
+                    Link privado: {getGuestInviteLink()}
+                  </span>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setViewersListExpanded((prev) => !prev)}
+                      className="inline-flex items-center gap-1 text-[#FCA5A5] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <Users className="w-3 h-3 text-[#EF4444]" />
+                      {viewersListExpanded
+                        ? 'Ocultar espectadores'
+                        : `Ver espectadores (${viewerCount})`}
+                    </button>
+                    <span className="inline-flex items-center gap-1 text-[#D4D4D8]">
+                      <Clock className="w-3 h-3 text-[#EF4444]" />
+                      {guestInviteExpiresAt
+                        ? `Expira às ${new Date(guestInviteExpiresAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
+                        : 'Válido enquanto ao vivo'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {inviteActionNotice && (
+                <p className="text-xs text-[#FCA5A5] bg-[#260B11]/70 border border-[#DC2626]/30 rounded-lg px-3 py-2">
+                  {inviteActionNotice}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Connected Viewers Panel (Host-only, live updated for both Friends and Private-by-Code lives) */}
+          {viewersListExpanded && (
+            <div className="rounded-xl border border-white/[0.1] bs-panel-surface px-4 py-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Users className="w-3.5 h-3.5 text-[#EF4444]" />
+                  <span>
+                    Espectadores conectados ({Math.max(viewerCount, connectedViewers.length)})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setViewersListExpanded(false)}
+                  className="text-[11px] text-[#A1A1AA] hover:text-white cursor-pointer"
+                >
+                  Fechar
+                </button>
+              </div>
+              {connectedViewers.length === 0 ? (
+                <p className="text-xs text-[#A1A1AA]">
+                  {viewerCount > 0
+                    ? `${viewerCount} ${viewerCount === 1 ? 'espectador conectado' : 'espectadores conectados'} — atualizando lista...`
+                    : 'Nenhum espectador conectado no momento.'}
+                </p>
+              ) : (
+                <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {connectedViewers.map((viewer) => (
+                    <li
+                      key={viewer.viewerIdentity}
+                      className="rounded-lg border border-white/[0.08] bg-[#070506] px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <span className="text-xs font-medium text-white truncate">
+                        {viewer.displayName}
+                      </span>
+                      <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-white/[0.06] text-[#A1A1AA] shrink-0">
+                        {viewer.principalType === 'guest' ? 'Convidado' : 'Conta'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* Screen Preview */}
+          <div className="bs-fx-player bs-fx-border relative w-full aspect-video rounded-2xl border border-white/[0.08] bg-black overflow-hidden">
+            {isShareInterrupted ? (
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090708] text-center px-6 gap-3">
+                <Monitor className="w-7 h-7 text-[#EF4444]" />
+                <div className="space-y-1 max-w-md">
+                  <p className="text-sm font-semibold text-white">
+                    Compartilhamento interrompido
+                  </p>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Sua sala e seus espectadores continuam conectados. Escolha uma nova tela, janela ou guia para retomar o vídeo.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSwitchingSource}
+                  onClick={() => void handleSwitchShareSource()}
+                  className="min-h-[44px] px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`w-4 h-4 ${isSwitchingSource ? 'animate-spin' : ''}`}
+                  />
+                  {isSwitchingSource
+                    ? 'Selecionando nova fonte...'
+                    : 'Trocar compartilhamento'}
+                </button>
+              </div>
+            ) : !previewDisabled ? (
+              <StableVideoStage
+                rawVideoTrack={
+                  isShareInterrupted ? null : captureResult.videoTrack
+                }
+                paused={isTabHidden}
+                recoveryTrigger={previewRecoveryTrigger}
+              />
+            ) : (
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090708] text-center px-6 gap-3">
+                <EyeOff className="w-7 h-7 text-[#A1A1AA]" />
+                <div className="space-y-1 max-w-md">
+                  <p className="text-sm font-semibold text-white">
+                    Prévia local desativada
+                  </p>
+                  <p className="text-xs text-[#A1A1AA]">
+                    A captura e a publicação ao vivo continuam ativas, reduzindo carga local de GPU e navegador durante jogos pesados.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDisabled(false)}
+                  className="min-h-[40px] px-4 py-2 rounded-lg border border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-xs font-medium text-white inline-flex items-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5 text-[#EF4444]" />
+                  Ativar prévia local
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Live status strip */}
+          <div className="flex flex-wrap items-center justify-between gap-4 px-1 text-sm text-[#A1A1AA]">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              {isShareInterrupted ? (
+                <span className="font-medium text-[#EF4444]">
+                  Compartilhamento interrompido · Sala ativa
+                </span>
+              ) : (
+                <>
+                  <span className="font-mono-tabular text-white">
+                    Captura: {sourceResLabel} · {captureFpsText}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-tabular text-[#D4D4D8]">
+                    {txFpsText}
+                  </span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1.5">
+                {captureResult.hasTabAudio ? (
+                  <>
+                    <Volume2 className="w-4 h-4 text-[#EF4444]" />
+                    <span className="text-white">
+                      {captureResult.displaySurface === 'monitor'
+                        ? 'Áudio da tela ativo'
+                        : captureResult.displaySurface === 'window'
+                          ? 'Áudio da janela ativo'
+                          : 'Áudio da guia ativo'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="w-4 h-4 text-[#71717A]" />
+                    <span>Sem áudio capturado</span>
+                  </>
+                )}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3 text-xs text-[#71717A]">
+              <span>Prévia silenciada para evitar eco</span>
+              <button
+                type="button"
+                onClick={() => setPreviewDisabled((prev) => !prev)}
+                className="min-h-[32px] px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#120D0F] hover:bg-white/[0.06] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {previewDisabled ? (
+                  <>
+                    <Eye className="w-3.5 h-3.5 text-[#EF4444]" />
+                    Ativar prévia
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="w-3.5 h-3.5" />
+                    Desativar prévia
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Live Quality, FPS, Bitrate & Outgoing Audio Switcher */}
+          {!liveControlsVisible ? (
+            <div className="rounded-xl border border-white/[0.08] bg-[#0D0A0B] px-4 py-3 flex items-center justify-between gap-3">
+              <span className="text-xs text-[#A1A1AA]">
+                Controles de qualidade, FPS e áudio ocultos para foco na visualização.
+              </span>
+              <button
+                type="button"
+                onClick={() => setLiveControlsVisible(true)}
+                className="min-h-[34px] px-3 rounded-lg bg-[#260B11] border border-[#DC2626]/40 hover:bg-[#DC2626] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Mostrar painel ({shortcutMap?.broadcastPanelToggle?.label || 'F9'})
+              </button>
+            </div>
+          ) : (
+          <section
+            aria-label="Controles de transmissão ao vivo"
+            className="bs-fx-panel bs-fx-border rounded-xl border border-white/[0.08] bs-panel-surface p-4 grid grid-cols-1 lg:grid-cols-4 gap-4"
+          >
+            <div>
+              <span className="block text-xs font-medium text-[#A1A1AA] mb-2">
+                Qualidade da transmissão
+              </span>
+              <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+                {QUALITIES.map((q) => {
+                  const selected = quality === q;
+                  return (
+                    <button
+                      key={q}
+                      type="button"
+                      disabled={isUpdatingSettings}
+                      onClick={() => void applyLiveStreamSettings(q, fps)}
+                      className={`min-h-[40px] px-2 rounded-lg text-xs sm:text-sm font-semibold font-mono-tabular transition-colors cursor-pointer disabled:opacity-60 ${
+                        selected
+                          ? 'bg-[#DC2626] text-white'
+                          : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      {formatStreamQualityLabel(q)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <span className="block text-xs font-medium text-[#A1A1AA] mb-2">
+                FPS da transmissão
+              </span>
+              <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+                {FPS_OPTIONS.map((f) => {
+                  const selected = fps === f;
+                  return (
+                    <button
+                      key={f}
+                      type="button"
+                      disabled={isUpdatingSettings}
+                      onClick={() => void applyLiveStreamSettings(quality, f)}
+                      className={`min-h-[40px] px-2 rounded-lg text-xs sm:text-sm font-semibold font-mono-tabular transition-colors cursor-pointer disabled:opacity-60 ${
+                        selected
+                          ? 'bg-[#DC2626] text-white'
+                          : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <label
+                  htmlFor="live-bitrate-slider"
+                  className="text-xs font-medium text-[#A1A1AA]"
+                >
+                  Bitrate
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold font-mono-tabular text-white">
+                    {manualBitrateMbps !== null
+                      ? `${manualBitrateMbps} Mbps`
+                      : `Auto (${formatBitrate(getBitrateForPreset(quality, fps))})`}
+                  </span>
+                  <button
+                    type="button"
+                    aria-pressed={manualBitrateMbps === null}
+                    disabled={isUpdatingSettings}
+                    onClick={() => void applyLiveBitrateSetting(null)}
+                    className={`min-h-[24px] px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+                      manualBitrateMbps === null
+                        ? 'bg-[#DC2626] text-white'
+                        : 'border border-white/[0.12] bg-[#070506] text-[#A1A1AA] hover:text-white'
+                    }`}
+                  >
+                    Auto
+                  </button>
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#070506] border border-white/[0.08] px-3 py-2">
+                <input
+                  id="live-bitrate-slider"
+                  type="range"
+                  min={MIN_MANUAL_BITRATE_MBPS}
+                  max={MAX_MANUAL_BITRATE_MBPS}
+                  step={1}
+                  disabled={isUpdatingSettings}
+                  value={
+                    manualBitrateMbps ??
+                    Math.min(
+                      MAX_MANUAL_BITRATE_MBPS,
+                      Math.max(
+                        MIN_MANUAL_BITRATE_MBPS,
+                        Math.round(
+                          getBitrateForPreset(quality, fps) / 1_000_000,
+                        ),
+                      ),
+                    )
+                  }
+                  onChange={(e) =>
+                    void applyLiveBitrateSetting(Number(e.target.value))
+                  }
+                  className="w-full accent-[#DC2626] cursor-pointer disabled:opacity-60"
+                />
+                <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[#71717A] mt-0.5">
+                  <span>{MIN_MANUAL_BITRATE_MBPS} Mbps</span>
+                  <span>{MAX_MANUAL_BITRATE_MBPS} Mbps</span>
+                </div>
+              </div>
+              <p className="mt-1 text-[11px] text-[#71717A]">
+                Máx 70% do upload (speedtest.net).
+              </p>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <span className="text-xs font-medium text-[#A1A1AA]">
+                  Áudio enviado na live
+                </span>
+                <span className="text-xs font-semibold font-mono-tabular text-white">
+                  {captureResult.hasTabAudio
+                    ? `${outgoingAudioPercent}%`
+                    : 'Sem faixa'}
+                </span>
+              </div>
+              <div className="rounded-xl bg-[#070506] border border-white/[0.08] p-2.5 space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!captureResult.hasTabAudio}
+                    onClick={() =>
+                      void applyOutgoingAudioState(
+                        outgoingAudioVolume,
+                        !outgoingAudioMuted,
+                      )
+                    }
+                    className={`flex-1 min-h-[32px] px-2 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 ${
+                      outgoingAudioMuted
+                        ? 'bg-[#3B0D14] text-[#FCA5A5] border border-[#EF4444]/50'
+                        : 'bg-[#140E10] text-white border border-white/[0.1] hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    {outgoingAudioMuted ? (
+                      <>
+                        <VolumeX className="w-3.5 h-3.5 text-[#EF4444]" />
+                        Mudo
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5 text-[#EF4444]" />
+                        Ativo
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!captureResult.hasTabAudio}
+                    onClick={() =>
+                      void applyOutgoingAudioState(
+                        Math.max(0, outgoingAudioVolume - 0.1),
+                        false,
+                      )
+                    }
+                    aria-label="Diminuir volume enviado"
+                    className="w-8 h-[32px] rounded-lg border border-white/[0.1] bg-[#140E10] hover:bg-white/[0.08] text-white inline-flex items-center justify-center cursor-pointer disabled:opacity-45"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!captureResult.hasTabAudio}
+                    onClick={() =>
+                      void applyOutgoingAudioState(
+                        Math.min(1, outgoingAudioVolume + 0.1),
+                        false,
+                      )
+                    }
+                    aria-label="Aumentar volume enviado"
+                    className="w-8 h-[32px] rounded-lg border border-white/[0.1] bg-[#140E10] hover:bg-white/[0.08] text-white inline-flex items-center justify-center cursor-pointer disabled:opacity-45"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  disabled={!captureResult.hasTabAudio}
+                  value={outgoingAudioMuted ? 0 : outgoingAudioVolume}
+                  onChange={(e) =>
+                    void applyOutgoingAudioState(Number(e.target.value), false)
+                  }
+                  aria-label="Volume do áudio enviado aos espectadores"
+                  className="w-full accent-[#DC2626] cursor-pointer disabled:opacity-45"
+                />
+              </div>
+            </div>
+          </section>
+          )}
+
+          {(switchSourceNotice ||
+            captureResult.audioNotice ||
+            captureResult.qualityNotice ||
+            encoderNotice ||
+            hardwareNotice ||
+            (captureResult.hasTabAudio &&
+              (liveAudioDiag.clippingDetected === true ||
+                liveAudioDiag.echoCancellation === true ||
+                liveAudioDiag.noiseSuppression === true ||
+                liveAudioDiag.autoGainControl === true))) && (
+            <div className="rounded-xl border border-white/[0.1] bs-panel-surface p-4 flex flex-col gap-2 text-sm text-[#D4D4D8]">
+              {switchSourceNotice && (
+                <div className="flex items-start gap-2.5">
+                  <RefreshCw className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                  <span>{switchSourceNotice}</span>
+                </div>
+              )}
+              {hardwareNotice && (
+                <div className="flex items-start gap-2.5">
+                  <Info className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                  <span>{hardwareNotice}</span>
+                </div>
+              )}
+              {captureResult.audioNotice && (
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                  <span>{captureResult.audioNotice}</span>
+                </div>
+              )}
+              {captureResult.hasTabAudio &&
+                (liveAudioDiag.echoCancellation === true ||
+                  liveAudioDiag.noiseSuppression === true ||
+                  liveAudioDiag.autoGainControl === true) && (
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                    <span>
+                      O navegador ou sistema operacional manteve processamento de áudio ativo na captura ({formatApmStatus(liveAudioDiag)}), o que pode abafar ou comprimir o som original.
+                    </span>
+                  </div>
+                )}
+              {captureResult.hasTabAudio &&
+                liveAudioDiag.clippingDetected === true && (
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                    <span>
+                      Saturação detectada na entrada de áudio capturada (nível no limite máximo). Reduza ligeiramente o volume do jogo, aplicativo ou guia de origem para evitar distorção.
+                    </span>
+                  </div>
+                )}
+              {captureResult.qualityNotice && (
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                  <span>{captureResult.qualityNotice}</span>
+                </div>
+              )}
+              {encoderNotice && (
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                  <span>{encoderNotice}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Real WebRTC Hardware & Encoder Diagnostics */}
+          <section
+            aria-label="Diagnóstico de transmissão"
+            className="bs-fx-panel bs-fx-border rounded-xl border border-white/[0.08] bs-panel-surface p-4 sm:p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-[#EF4444]" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                  Diagnóstico de transmissão (WebRTC real)
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                <span className="text-xs text-[#71717A]">
+                  Preferência: {getHardwareModeLabel(hwMode)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDiagnosticHistory()}
+                  className="min-h-[32px] px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#070506] hover:bg-white/[0.06] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {historyCopyStatus === 'copied' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#22C55E]" />
+                      Histórico copiado
+                    </>
+                  ) : historyCopyStatus === 'error' ? (
+                    <>
+                      <AlertTriangle className="w-3.5 h-3.5 text-[#EF4444]" />
+                      Falha ao copiar
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-[#EF4444]" />
+                      Copiar histórico
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-expanded={diagnosticsExpanded}
+                  onClick={() => {
+                    setDiagnosticsExpanded((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        setLiveDiag(liveDiagRef.current);
+                        setLiveAudioDiag(liveAudioDiagRef.current);
+                        setPerfProtectionState(
+                          perfProtectionControllerRef.current.getState({
+                            targetQuality: qualityRef.current,
+                            nativeWidth: captureRef.current?.actualWidth ?? null,
+                            nativeHeight: captureRef.current?.actualHeight ?? null,
+                          }),
+                        );
+                      }
+                      return next;
+                    });
+                  }}
+                  className="min-h-[32px] px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#070506] hover:bg-white/[0.06] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {diagnosticsExpanded ? (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5" />
+                      Recolher diagnóstico
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      Mostrar diagnóstico
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {diagnosticsExpanded && (
+              <>
+            <div className="rounded-lg border border-white/[0.08] bg-[#070506] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[#71717A]">Conexão da transmissão:</span>
+                <span className="font-semibold text-white">
+                  Seleção automática ativa
+                </span>
+              </div>
+              <span className="font-mono-tabular text-[11px] text-[#A1A1AA]">
+                Espectadores conectados: {viewerCount}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+              <div>
+                <span className="block text-[#71717A]">Codificação</span>
+                <span
+                  className={`mt-0.5 block font-mono-tabular text-sm font-medium ${
+                    liveDiag.encoderMode === 'hardware'
+                      ? 'text-[#EF4444]'
+                      : 'text-white'
+                  }`}
+                >
+                  {formatEncoderModeLabel(liveDiag.encoderMode)}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">Codec real</span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {liveDiag.codec ?? 'Indisponível'}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">
+                  Resolução real (captura)
+                </span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {sourceResLabel}
+                </span>
+                {sourceW &&
+                  sourceH &&
+                  sourceH === preset.height &&
+                  sourceW !== preset.width && (
+                    <span className="mt-0.5 block text-[11px] text-[#71717A]">
+                      Proporção da origem preservada
+                    </span>
+                  )}
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">
+                  Resolução real (codificada)
+                </span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {txResLabel}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">FPS real (captura)</span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {captureFpsVal !== null
+                    ? `${captureFpsVal} FPS`
+                    : 'Indisponível'}
+                </span>
+                <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                  Track:{' '}
+                  {liveDiag.trackSettingsFps !== null
+                    ? `${liveDiag.trackSettingsFps}`
+                    : 'Indisp.'}{' '}
+                  · Src:{' '}
+                  {liveDiag.mediaSourceFps !== null
+                    ? `${liveDiag.mediaSourceFps}`
+                    : 'Indisp.'}
+                  {liveDiag.trackCapabilitiesMaxFps !== null
+                    ? ` · Máx ${liveDiag.trackCapabilitiesMaxFps}`
+                    : ''}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">
+                  FPS real (codificação)
+                </span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {liveDiag.encodeFps !== null
+                    ? `${liveDiag.encodeFps} FPS`
+                    : 'Indisponível'}
+                </span>
+                <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                  Tempo de codificação:{' '}
+                  {liveDiag.encodeTimeMs !== null
+                    ? `${liveDiag.encodeTimeMs.toFixed(1).replace('.', ',')} ms/fr`
+                    : 'Indisponível'}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">FPS real (enviado)</span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {liveDiag.sentFps !== null
+                    ? `${liveDiag.sentFps} FPS`
+                    : 'Indisponível'}
+                </span>
+              </div>
+
+              <div className="col-span-2 grid grid-cols-2 gap-4">
+                <div>
+                  <span className="block text-[#71717A]">
+                    maxBitrate aplicado (sender)
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    {formatBitrate(liveDiag.senderMaxBitrateBps)}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[#71717A]">
+                    Bitrate real (em uso)
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    {formatBitrate(liveDiag.bitrateBps)}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">Frames descartados</span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {liveDiag.framesDropped !== null
+                    ? String(liveDiag.framesDropped)
+                    : 'Indisponível'}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">Perda de pacotes</span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {liveDiag.packetLossRate !== null
+                    ? `${(liveDiag.packetLossRate * 100).toFixed(1).replace('.', ',')}%`
+                    : 'Indisponível'}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">Camadas simulcast</span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {activeLayersText}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-[#71717A]">
+                  Limitação atual (WebRTC)
+                </span>
+                <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                  {formatLimitationReasonLabel(liveDiag.qualityLimitationReason)}
+                </span>
+                <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                  Gargalo: {formatOriginBottleneckLabel(liveDiag.bottleneck)}
+                </span>
+              </div>
+
+              <div className="col-span-2 sm:col-span-4 pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="block text-[#71717A]">
+                    Codificador utilizado
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-xs text-[#E4E4E7] break-all">
+                    {encoderDetailText}
+                  </span>
+                </div>
+                <span className="text-[11px] font-mono-tabular text-[#71717A]">
+                  Jitter:{' '}
+                  {liveDiag.jitterMs !== null
+                    ? `${liveDiag.jitterMs} ms`
+                    : 'Indisponível'}{' '}
+                  · Alvo: {formatStreamQualityLabel(quality)} · {fps} FPS
+                </span>
+              </div>
+            </div>
+
+            {/* BLACK BOOST Upload Utilization Status */}
+            {blackBoostTelemetry && (
+              <div className="rounded-xl border border-white/[0.08] bg-[#070506] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-semibold text-white">
+                      BLACK BOOST ({
+                        blackBoostTelemetry.mode === 'economic'
+                          ? 'Econômico'
+                          : blackBoostTelemetry.mode === 'balanced'
+                            ? 'Equilibrado'
+                            : blackBoostTelemetry.mode === 'high'
+                              ? 'Alto aproveitamento'
+                              : 'Personalizado'
+                      })
+                    </span>
+                    <span className="block text-[11px] text-[#71717A]">
+                      {blackBoostTelemetry.statusLabel}
+                    </span>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-xs font-mono-tabular font-semibold ${
+                      blackBoostTelemetry.boostScale > 1.03
+                        ? 'bg-[#DC2626]/20 border border-[#EF4444]/40 text-[#FCA5A5]'
+                        : 'border border-white/[0.1] bg-[#140E10] text-[#E4E4E7]'
+                    }`}
+                  >
+                    {blackBoostTelemetry.boostScale > 1.01
+                      ? `+${Math.round((blackBoostTelemetry.boostScale - 1) * 100)}%`
+                      : blackBoostTelemetry.boostScale < 0.99
+                        ? `${Math.round((blackBoostTelemetry.boostScale - 1) * 100)}%`
+                        : '100% base'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono-tabular">
+                  <div>
+                    <span className="block text-[11px] font-sans text-[#71717A]">
+                      Alvo efetivo
+                    </span>
+                    <span className="text-white font-medium">
+                      {formatBitrate(blackBoostTelemetry.effectiveTargetBitrateBps)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] font-sans text-[#71717A]">
+                      Upload estimado (BWE)
+                    </span>
+                    <span className="text-white font-medium">
+                      {blackBoostTelemetry.estimatedUploadCapacityBps !== null
+                        ? formatBitrate(blackBoostTelemetry.estimatedUploadCapacityBps)
+                        : 'Medindo...'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] font-sans text-[#71717A]">
+                      Margem segura
+                    </span>
+                    <span className="text-white font-medium">
+                      {blackBoostTelemetry.safeHeadroomBps !== null
+                        ? formatBitrate(blackBoostTelemetry.safeHeadroomBps)
+                        : 'Preset base'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] font-sans text-[#71717A]">
+                      Limitador atual
+                    </span>
+                    <span className="text-[#E4E4E7]">
+                      {blackBoostTelemetry.cappedBy === 'visual-ceiling'
+                        ? 'Teto visual útil'
+                        : blackBoostTelemetry.cappedBy === 'upload-capacity'
+                          ? 'Upload livre'
+                          : blackBoostTelemetry.cappedBy === 'custom-cap'
+                            ? 'Limite personalizado'
+                            : blackBoostTelemetry.cappedBy === 'encoder-load'
+                              ? 'Codificador'
+                              : blackBoostTelemetry.cappedBy === 'congestion'
+                                ? 'Rede / Congestion.'
+                                : 'Preset padrão'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Performance Protection Status & Toggle */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#070506] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <span className="text-xs font-semibold text-white">
+                    Proteção de desempenho
+                  </span>
+                  <span className="block text-[11px] text-[#71717A]">
+                    Só atua sob estresse sustentado de codificação (sem alterar captura)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={perfProtectionState.enabled}
+                  onClick={() => void handleTogglePerformanceProtection()}
+                  className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    perfProtectionState.enabled
+                      ? 'bg-[#DC2626] text-white hover:bg-[#EF4444]'
+                      : 'border border-white/[0.12] bg-[#140E10] text-[#A1A1AA] hover:text-white'
+                  }`}
+                >
+                  {perfProtectionState.enabled ? 'Ativa' : 'Desligada'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <span className="block text-[#71717A]">Degrau atual</span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    {perfProtectionState.scaleStep.toFixed(1).replace('.', ',')}x
+                    {perfProtectionState.extraLayersDisabled
+                      ? ' · extras off'
+                      : ''}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[#71717A]">
+                    Resolução enviada
+                  </span>
+                  <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                    {liveDiag.txWidth && liveDiag.txHeight
+                      ? `${liveDiag.txWidth}×${liveDiag.txHeight}`
+                      : `${perfProtectionState.sentWidth}×${perfProtectionState.sentHeight}`}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[#71717A]">
+                    Motivo da última mudança
+                  </span>
+                  <span className="mt-0.5 block text-xs text-[#E4E4E7] leading-snug">
+                    {perfProtectionState.lastReason}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Real WebRTC Audio Diagnostics */}
+            <div className="pt-4 border-t border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                  Diagnóstico de áudio (WebRTC real)
+                </span>
+                <span className="text-xs text-[#71717A]">
+                  Origem: {formatSurfaceLabel(captureResult.displaySurface)}
+                </span>
+              </div>
+
+              {!captureResult.hasTabAudio ? (
+                <p className="text-xs text-[#71717A]">
+                  Nenhuma faixa de áudio capturada nesta transmissão.
+                </p>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+                  <div>
+                    <span className="block text-[#71717A]">
+                      Codec / Bitrate enviado
+                    </span>
+                    <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                      {liveAudioDiag.codec ?? 'Indisponível'} ·{' '}
+                      {formatBitrate(liveAudioDiag.bitrateBps)}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                      Teto sender:{' '}
+                      {liveAudioDiag.targetBitrateBps
+                        ? formatBitrate(liveAudioDiag.targetBitrateBps)
+                        : 'Indisponível'}
+                    </span>
+                  </div>
+
+                  <div>
+                    <span className="block text-[#71717A]">
+                      Amostragem / Canais
+                    </span>
+                    <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
+                      {formatSampleRateAndChannels(
+                        liveAudioDiag.sampleRate,
+                        liveAudioDiag.channelCount,
+                        liveAudioDiag.stereoSignaled,
+                      )}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                      Faixa:{' '}
+                      {liveAudioDiag.trackState === 'live'
+                        ? 'Ativa'
+                        : liveAudioDiag.trackState === 'ended'
+                          ? 'Encerrada'
+                          : 'Indisponível'}
+                    </span>
+                  </div>
+
+                  <div>
+                    <span className="block text-[#71717A]">
+                      Processamento (AEC / NS / AGC)
+                    </span>
+                    <span className="mt-0.5 block font-mono-tabular text-xs font-medium text-white">
+                      {formatApmStatus(liveAudioDiag)}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-[#71717A]">
+                      Modo: Música / Estéreo puro
+                    </span>
+                  </div>
+
+                  <div>
+                    <span className="block text-[#71717A]">
+                      Saturação / Rede de áudio
+                    </span>
+                    <span
+                      className={`mt-0.5 block font-mono-tabular text-sm font-medium ${
+                        liveAudioDiag.clippingDetected === true
+                          ? 'text-[#EF4444]'
+                          : 'text-white'
+                      }`}
+                    >
+                      {liveAudioDiag.clippingDetected === true
+                        ? 'Clipping detectado'
+                        : liveAudioDiag.audioLevel !== null
+                          ? `Limpo (${Math.round(liveAudioDiag.audioLevel * 100)}%)`
+                          : 'Indisponível'}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                      Jitter:{' '}
+                      {liveAudioDiag.jitterMs !== null
+                        ? `${liveAudioDiag.jitterMs} ms`
+                        : 'Indisp.'}{' '}
+                      · Perda:{' '}
+                      {liveAudioDiag.packetLossRate !== null
+                        ? `${(liveAudioDiag.packetLossRate * 100).toFixed(1).replace('.', ',')}%`
+                        : 'Indisp.'}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+              </>
+            )}
+          </section>
+        </main>
+
+        {shortcutConflictNotice && (
+          <div className="fixed bottom-4 right-4 z-40 max-w-sm rounded-xl border border-[#EF4444]/50 bg-[#24090F] px-4 py-3 text-xs text-[#FCA5A5] shadow-lg">
+            {shortcutConflictNotice}
+          </div>
+        )}
+
+        <FloatingControlPanel
+          ref={floatingPanelRef}
+          open={floatingPanelOpen}
+          hotkeyLabel={
+            shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label
+          }
+          overlayHotkey={overlayHotkey}
+          hasAudioTrack={captureResult.hasTabAudio}
+          outgoingAudioMuted={outgoingAudioMuted}
+          outgoingAudioVolume={outgoingAudioVolume}
+          quality={quality}
+          supportedQualities={supportedQualities}
+          isUpdatingQuality={isUpdatingSettings}
+          currentFps={compactFps}
+          currentResolution={compactResolution}
+          connectionState={connectionState}
+          isReconnectingNetwork={isNetworkReconnecting}
+          previewVideoTrack={captureResult.videoTrack}
+          onSwitchSource={() => void handleSwitchShareSource()}
+          onExternalPiPStateChange={setIsFloatingPanelExternal}
+          onClose={() => setFloatingPanelOpen(false)}
+          onToggleOpen={() => setFloatingPanelOpen((prev) => !prev)}
+          onToggleOutgoingMute={() =>
+            void applyOutgoingAudioState(
+              outgoingAudioVolume,
+              !outgoingAudioMuted,
+            )
+          }
+          onChangeOutgoingVolume={(vol) =>
+            void applyOutgoingAudioState(vol, false)
+          }
+          onSelectQuality={(q) => void applyLiveStreamSettings(q, fps)}
+          onStopBroadcast={() => void handleStopBroadcast()}
+        />
+
+        {confirmStopModalOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bs-confirm-stop-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          >
+            <div className="bs-fx-panel bs-fx-border w-full max-w-sm rounded-2xl border border-[#DC2626]/45 bg-[#0B080A] p-6 space-y-4 shadow-2xl">
+              <div className="space-y-1.5">
+                <h2
+                  id="bs-confirm-stop-title"
+                  className="font-display text-lg font-bold text-white"
+                >
+                  Encerrar transmissão?
+                </h2>
+                <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                  Todos os espectadores conectados serão desconectados da sala atual ao confirmar o encerramento.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmStopModalOpen(false)}
+                  className="min-h-[42px] px-4 rounded-xl border border-white/[0.12] bg-[#150E11] hover:bg-white/[0.08] text-xs font-semibold text-[#E4E4E7] cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmStopModalOpen(false);
+                    void handleStopBroadcast();
+                  }}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white cursor-pointer"
+                >
+                  Confirmar encerramento
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <DesktopSourcePickerModal
+          open={desktopPickerPurpose === 'switch'}
+          initialKind={preferredSurface === 'monitor' ? 'screen' : 'window'}
+          onClose={() => setDesktopPickerPurpose(null)}
+          onConfirmSource={(payload) => void handleDesktopPickerConfirm(payload)}
+        />
+      </div>
+    );
+  }
+
+  if (phase === 'connecting') {
+    return (
+      <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+        <main className="flex-1 flex items-center justify-center px-4 py-12">
+          <div className="w-full max-w-md rounded-2xl border border-[#DC2626]/30 bs-panel-surface p-8 text-center space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-[#260B11] border border-[#DC2626]/40 flex items-center justify-center mx-auto">
+              <Radio className="w-5 h-5 text-[#EF4444] animate-pulse" />
+            </div>
+            <div className="space-y-1.5">
+              <h1 className="font-display text-xl font-semibold text-white">
+                Iniciando transmissão...
+              </h1>
+              <p className="text-xs text-[#A1A1AA]">
+                Conectando à sala, ajustando codificador ({getHardwareModeLabel(hwMode)}) e preparando envio.
+              </p>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // Central de Início de Transmissão (Painel ampliado e centralizado, sem prévia e sem seção de fontes)
+  const previewOutgoingPercent = Math.round(
+    (outgoingAudioMuted ? 0 : outgoingAudioVolume) * 100,
+  );
+  const setupBitrateSummary =
+    manualBitrateMbps !== null
+      ? `${manualBitrateMbps} Mbps`
+      : `Auto (${formatBitrate(getBitrateForPreset(quality, fps))})`;
+
+  return (
+    <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+      <header className="border-b border-white/[0.08] bg-[#080607]/90">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={onBackHome}
+            className="min-h-[40px] px-3 -ml-2 rounded-lg text-sm text-[#A1A1AA] hover:text-white inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Voltar
+          </button>
+
+          <span className="text-xs font-semibold uppercase tracking-widest text-[#FCA5A5] truncate">
+            Central de Início de Transmissão
+          </span>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10 flex flex-col justify-center space-y-6">
+        {/* Main Expanded & Centered Broadcast Configuration Panel */}
+        <section
+          aria-label="Configurações da transmissão"
+          className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bs-panel-surface p-5 sm:p-7 lg:p-9 space-y-7"
+        >
+          {/* Panel Header */}
+          <div className="space-y-1.5 pb-5 border-b border-white/[0.08]">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight text-balance">
+              Configurar transmissão
+            </h1>
+            <p className="text-sm text-[#A1A1AA] leading-relaxed">
+              Ajuste nome, privacidade, qualidade, FPS, bitrate e áudio. Ao iniciar, o seletor nativo do navegador abrirá para escolher a guia, janela ou tela inteira.
+            </p>
+          </div>
+
+          {/* Row 1: Title & Automatic Privacy Mode */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-8 items-start">
+            {/* Title */}
+            <div className="min-w-0 space-y-2">
+              <label
+                htmlFor="stream-title"
+                className="block text-sm font-medium text-[#E4E4E7]"
+              >
+                Nome da transmissão{' '}
+                <span className="text-[#71717A] font-normal">(opcional)</span>
+              </label>
+              <input
+                id="stream-title"
+                type="text"
+                maxLength={80}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Transmissão ao vivo"
+                className="w-full min-h-[46px] px-4 py-2.5 rounded-xl border border-white/[0.1] bg-[#070506] text-white placeholder-[#52525B] text-sm focus:outline-none focus:border-[#DC2626] transition-colors"
+              />
+              <p className="text-xs text-[#71717A] leading-relaxed">
+                Deixe em branco para usar o título padrão da transmissão.
+              </p>
+            </div>
+
+            {/* Broadcast Modality Selector (Authenticated: Friends vs Private by Code; Visitor: Private by Code) */}
+            <div className="min-w-0">
+              <span className="block text-sm font-medium text-[#E4E4E7] mb-2">
+                {isAuthenticated
+                  ? 'Modalidade da transmissão'
+                  : authLoading
+                    ? 'Verificando sessão da conta'
+                    : 'Live privada por código (Visitante)'}
+              </span>
+              {isAuthenticated ? (
+                <div className="space-y-3">
+                  <div
+                    role="radiogroup"
+                    aria-label="Modalidade da transmissão"
+                    className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={selectedBroadcastMode === 'friends'}
+                      onClick={() => setSelectedBroadcastMode('friends')}
+                      className={`text-left rounded-xl border px-3.5 py-3 transition-all cursor-pointer flex items-start gap-2.5 ${
+                        selectedBroadcastMode === 'friends'
+                          ? 'border-[#DC2626] bg-[#24090F] text-white'
+                          : 'border-white/[0.08] bg-[#070506] text-[#A1A1AA] hover:border-white/[0.2] hover:text-white'
+                      }`}
+                    >
+                      <div
+                        className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${
+                          selectedBroadcastMode === 'friends'
+                            ? 'bg-[#DC2626]/20 border-[#DC2626]/50 text-[#EF4444]'
+                            : 'bg-white/[0.04] border-white/[0.08] text-[#A1A1AA]'
+                        }`}
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                      </div>
+                      <div className="min-w-0 space-y-0.5">
+                        <span className="block text-xs font-semibold text-white">
+                          Live para amigos
+                        </span>
+                        <span className="block text-[11px] leading-snug text-[#A1A1AA]">
+                          Visível na lista dos seus amigos aceitos, sem código.
+                        </span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={selectedBroadcastMode === 'guest-private'}
+                      onClick={() => setSelectedBroadcastMode('guest-private')}
+                      className={`text-left rounded-xl border px-3.5 py-3 transition-all cursor-pointer flex items-start gap-2.5 ${
+                        selectedBroadcastMode === 'guest-private'
+                          ? 'border-[#DC2626] bg-[#24090F] text-white'
+                          : 'border-white/[0.08] bg-[#070506] text-[#A1A1AA] hover:border-white/[0.2] hover:text-white'
+                      }`}
+                    >
+                      <div
+                        className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${
+                          selectedBroadcastMode === 'guest-private'
+                            ? 'bg-[#DC2626]/20 border-[#DC2626]/50 text-[#EF4444]'
+                            : 'bg-white/[0.04] border-white/[0.08] text-[#A1A1AA]'
+                        }`}
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                      </div>
+                      <div className="min-w-0 space-y-0.5">
+                        <span className="block text-xs font-semibold text-white">
+                          Live privada por código
+                        </span>
+                        <span className="block text-[11px] leading-snug text-[#A1A1AA]">
+                          Código e link únicos para convidar até quem não tem conta.
+                        </span>
+                      </div>
+                    </button>
+                  </div>
+
+                  {selectedBroadcastMode === 'guest-private' ? (
+                    <div className="space-y-2.5">
+                      <div className="rounded-xl border border-[#DC2626]/30 bg-[#17090C] px-3.5 py-2.5 flex items-start gap-2">
+                        <Lock className="w-3.5 h-3.5 text-[#EF4444] shrink-0 mt-0.5" />
+                        <p className="text-[11px] text-[#FCA5A5]/90 leading-relaxed">
+                          Oculta da lista pública e da lista de amigos. Apenas quem receber o código poderá assistir — convidados não acessam seu perfil, amigos ou outras transmissões.
+                        </p>
+                      </div>
+                      <div>
+                        <span className="block text-xs font-medium text-[#A1A1AA] mb-1.5">
+                          Validade do convite privado
+                        </span>
+                        <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+                          {(
+                            [
+                              { value: 30, label: '30 min' },
+                              { value: 60, label: '1 hora' },
+                              { value: 180, label: '3 horas' },
+                              { value: null, label: 'Ao vivo' },
+                            ] as const
+                          ).map((opt) => {
+                            const selected = inviteExpiresInMinutes === opt.value;
+                            return (
+                              <button
+                                key={opt.label}
+                                type="button"
+                                onClick={() => setInviteExpiresInMinutes(opt.value)}
+                                className={`min-h-[36px] rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                                  selected
+                                    ? 'bg-[#DC2626] text-white'
+                                    : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.04]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#71717A] leading-relaxed">
+                      Exclusiva para seus amigos com amizade aceita. Aparece automaticamente na lista ao vivo deles e nenhum código de convite é gerado.
+                    </p>
+                  )}
+                </div>
+              ) : authLoading ? (
+                <div className="rounded-xl border border-white/[0.08] bg-[#070506] px-4 py-3.5 flex items-start gap-3">
+                  <div className="w-8 h-8 rounded-lg bg-white/[0.05] border border-white/[0.08] flex items-center justify-center shrink-0 mt-0.5">
+                    <Users className="w-4 h-4 text-[#A1A1AA]" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-xs font-semibold text-white">
+                      Sincronizando sua sessão autenticada...
+                    </p>
+                    <p className="text-xs text-[#71717A] leading-relaxed">
+                      Aguarde um instante enquanto confirmamos sua conta para liberar as opções de transmissão.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-[#DC2626]/35 bg-[#24090F] px-4 py-3.5 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Lock className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                        <div className="min-w-0 space-y-1">
+                          <p className="text-xs font-semibold text-white">
+                            Live privada sem necessidade de conta
+                          </p>
+                          <p className="text-xs text-[#FCA5A5]/90 leading-relaxed">
+                            Um código único e um link privado serão gerados automaticamente ao iniciar. Apenas quem receber seu convite poderá assistir.
+                          </p>
+                        </div>
+                      </div>
+                      {onOpenAccount && (
+                        <button
+                          type="button"
+                          onClick={onOpenAccount}
+                          className="px-2.5 py-1.5 rounded-lg border border-white/[0.14] bg-[#140E10] hover:bg-white/[0.08] text-white text-[11px] font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          Entrar na conta
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-medium text-[#A1A1AA] mb-1.5">
+                      Validade do convite privado
+                    </span>
+                    <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+                      {(
+                        [
+                          { value: 30, label: '30 min' },
+                          { value: 60, label: '1 hora' },
+                          { value: 180, label: '3 horas' },
+                          { value: null, label: 'Ao vivo' },
+                        ] as const
+                      ).map((opt) => {
+                        const selected = inviteExpiresInMinutes === opt.value;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            onClick={() => setInviteExpiresInMinutes(opt.value)}
+                            className={`min-h-[38px] rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                              selected
+                                ? 'bg-[#DC2626] text-white'
+                                : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.04]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="border-t border-white/[0.08]" />
+
+          {/* Row 2: Video Quality / Resolution & FPS */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-8 items-start">
+            {/* Quality / Resolution selector */}
+            <div className="min-w-0">
+              <span className="block text-sm font-medium text-[#E4E4E7] mb-2.5">
+                Qualidade e resolução
+              </span>
+              <div className="grid grid-cols-4 gap-2 p-1.5 rounded-xl bg-[#070506] border border-white/[0.08]">
+                {QUALITIES.map((q) => {
+                  const selected = quality === q;
+                  return (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => setQuality(q)}
+                      className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-semibold font-mono-tabular transition-all cursor-pointer whitespace-nowrap ${
+                        selected
+                          ? 'bg-[#DC2626] text-white'
+                          : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      {formatStreamQualityLabel(q)}
+                    </button>
+                  );
+                })}
+              </div>
+              {quality === '1440p' && (
+                <p className="mt-2 text-xs text-[#A1A1AA] leading-relaxed">
+                  {activeCaps?.encode1440pSupported === false
+                    ? 'Aviso: este navegador reportou limitação na codificação 2K por hardware; se necessário, a proteção automática ajustará para manter FPS estável.'
+                    : 'Modo 2K (2560×1440): aproveita monitores QHD/4K e maior upload disponível, com fallback automático para espectadores em 1080p.'}
+                </p>
+              )}
+            </div>
+
+            {/* FPS selector */}
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 mb-2.5">
+                <span className="text-sm font-medium text-[#E4E4E7]">
+                  FPS
+                </span>
+                <InfoTipPopover
+                  title="O que é FPS (Quadros por Segundo)?"
+                  ariaLabel="Saiba o que significa FPS"
+                  body={[
+                    'FPS indica quantas imagens por segundo são enviadas na transmissão. Quanto maior o valor, mais suave e fluido fica o movimento do jogo.',
+                    '• 30 FPS: leve e econômico, ideal para telas estáticas ou internet mais limitada.',
+                    '• 60 FPS: padrão recomendado para jogos — excelente fluidez com bom equilíbrio de desempenho.',
+                    '• 90 / 120 FPS: movimento ultra suave para monitores de alta taxa de atualização, exigindo PC e upload mais fortes.',
+                  ]}
+                />
+              </div>
+              <div className="grid grid-cols-4 gap-2 p-1.5 rounded-xl bg-[#070506] border border-white/[0.08]">
+                {FPS_OPTIONS.map((f) => {
+                  const selected = fps === f;
+                  return (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setFps(f)}
+                      className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-semibold font-mono-tabular transition-all cursor-pointer whitespace-nowrap ${
+                        selected
+                          ? 'bg-[#DC2626] text-white'
+                          : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  );
+                })}
+              </div>
+              {fps >= 90 && (
+                <p className="mt-2 text-xs text-[#71717A] leading-relaxed">
+                  90 e 120 FPS dependem da taxa do monitor e suporte do navegador.
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Row 3: Bitrate & Audio + Hardware Acceleration */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-8 items-start">
+            {/* Bitrate slider */}
+            <div className="min-w-0">
+              <div className="flex items-center justify-between gap-2 mb-2.5">
+                <div className="flex items-center gap-1.5">
+                  <label
+                    htmlFor="setup-bitrate-slider"
+                    className="text-sm font-medium text-[#E4E4E7]"
+                  >
+                    Bitrate da transmissão
+                  </label>
+                  <InfoTipPopover
+                    title="O que é Bitrate da transmissão?"
+                    ariaLabel="Saiba o que significa Bitrate da transmissão"
+                    align="center"
+                    body={[
+                      'Bitrate é a quantidade de dados de vídeo enviados por segundo (em Mbps). Quanto maior o bitrate, mais nítida fica a imagem em cenas rápidas — mas também exige mais da sua velocidade de upload.',
+                      'Se o valor ficar alto demais para a sua internet, a live pode travar ou perder quadros. Se ficar muito baixo, a imagem pode ficar borrada.',
+                      'Dica: na dúvida, deixe em Automático para o BLACK STREAM ajustar automaticamente, ou use no máximo 70% do seu upload.',
+                    ]}
+                  />
+                </div>
+                <button
+                  type="button"
+                  aria-pressed={manualBitrateMbps === null}
+                  onClick={() => void applyLiveBitrateSetting(null)}
+                  className={`min-h-[28px] px-3 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    manualBitrateMbps === null
+                      ? 'bg-[#DC2626] text-white'
+                      : 'border border-white/[0.12] bg-[#070506] text-[#A1A1AA] hover:text-white'
+                  }`}
+                >
+                  Automático
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-[#070506] border border-white/[0.08] p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-[#A1A1AA]">
+                    {manualBitrateMbps === null ? 'Modo padrão' : 'Limite manual'}
+                  </span>
+                  <span className="text-xs font-semibold font-mono-tabular text-white">
+                    {manualBitrateMbps !== null
+                      ? `${manualBitrateMbps} Mbps`
+                      : `Automático (${formatBitrate(getBitrateForPreset(quality, fps))})`}
+                  </span>
+                </div>
+
+                <input
+                  id="setup-bitrate-slider"
+                  type="range"
+                  min={MIN_MANUAL_BITRATE_MBPS}
+                  max={MAX_MANUAL_BITRATE_MBPS}
+                  step={1}
+                  value={
+                    manualBitrateMbps ??
+                    Math.min(
+                      MAX_MANUAL_BITRATE_MBPS,
+                      Math.max(
+                        MIN_MANUAL_BITRATE_MBPS,
+                        Math.round(
+                          getBitrateForPreset(quality, fps) / 1_000_000,
+                        ),
+                      ),
+                    )
+                  }
+                  onChange={(e) =>
+                    void applyLiveBitrateSetting(Number(e.target.value))
+                  }
+                  className="w-full accent-[#DC2626] cursor-pointer"
+                />
+
+                <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#71717A]">
+                  <span>{MIN_MANUAL_BITRATE_MBPS} Mbps</span>
+                  <span>{MAX_MANUAL_BITRATE_MBPS} Mbps</span>
+                </div>
+              </div>
+
+              <p className="mt-2 text-xs text-[#71717A]">
+                Use no máximo 70% do seu upload. Teste em speedtest.net.
+              </p>
+            </div>
+
+            {/* Outgoing Audio Control + Hardware Acceleration */}
+            <div className="min-w-0 space-y-4">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2.5">
+                  <span className="text-sm font-medium text-[#E4E4E7]">
+                    Volume do áudio transmitido
+                  </span>
+                  <span className="text-xs font-mono-tabular font-semibold text-white">
+                    {previewOutgoingPercent}%
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#070506] border border-white/[0.08] p-3.5 flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void applyOutgoingAudioState(
+                        outgoingAudioVolume,
+                        !outgoingAudioMuted,
+                      )
+                    }
+                    className={`min-h-[38px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap ${
+                      outgoingAudioMuted
+                        ? 'border-[#EF4444]/60 bg-[#3B0D14] text-[#FCA5A5]'
+                        : 'border-white/[0.1] bg-[#140E10] text-white hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    {outgoingAudioMuted ? (
+                      <>
+                        <VolumeX className="w-3.5 h-3.5 text-[#EF4444]" />
+                        Mudo
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5 text-[#EF4444]" />
+                        Ativo
+                      </>
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={outgoingAudioMuted ? 0 : outgoingAudioVolume}
+                    onChange={(e) =>
+                      void applyOutgoingAudioState(Number(e.target.value), false)
+                    }
+                    aria-label="Volume inicial do áudio transmitido"
+                    className="w-full accent-[#DC2626] cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              {/* Hardware acceleration quick status */}
+              <div className="rounded-xl border border-white/[0.08] bg-[#070506] px-4 py-3 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <span className="block text-[11px] text-[#71717A]">
+                    Aceleração de hardware
+                  </span>
+                  <span className="block text-xs font-medium text-[#E4E4E7] truncate">
+                    {getHardwareModeLabel(hwMode)}
+                    {activeCaps?.gpu.vendor
+                      ? ` · GPU ${activeCaps.gpu.vendor}`
+                      : ''}
+                  </span>
+                </div>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="min-h-[38px] px-3.5 rounded-lg border border-white/[0.1] bg-[#140E10] hover:bg-white/[0.08] text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    Configurar
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {captureSupport.inIframe && !captureSupport.policyAllowed && (
+            <div className="rounded-xl border border-[#DC2626]/40 bg-[#260B11] p-4 text-xs sm:text-sm text-[#F7F7F8] space-y-3">
+              <p className="leading-relaxed">
+                O Chrome bloqueia o compartilhamento de tela dentro do preview incorporado. Abra o BLACK STREAM em uma nova guia do Chrome.
+              </p>
+              <a
+                href={
+                  typeof window !== 'undefined'
+                    ? window.location.href
+                    : '/?broadcast=1'
+                }
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[40px] px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-xs sm:text-sm inline-flex items-center gap-2 transition-colors"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Abrir em nova guia do Chrome
+              </a>
+            </div>
+          )}
+
+          {errorMessage && (
+            <div className="rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/10 p-4 text-sm text-[#FCA5A5] space-y-2.5">
+              <p>{errorMessage}</p>
+              {needsNewTab && (
+                <a
+                  href={
+                    typeof window !== 'undefined'
+                      ? window.location.href
+                      : '/?broadcast=1'
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[38px] px-3.5 py-2 rounded-lg bg-white text-[#060608] hover:bg-[#DC2626] hover:text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Abrir em nova guia do Chrome
+                </a>
+              )}
+              {errorDetail && (
+                <p className="text-xs font-mono-tabular text-[#F87171]/80 break-all">
+                  {errorDetail}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Action Footer: Configuration Summary + Primary Start CTA */}
+          <div className="pt-5 border-t border-white/[0.08] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono-tabular text-[#A1A1AA]">
+              <span className="text-[#FCA5A5] font-semibold">
+                {!isAuthenticated || selectedBroadcastMode === 'guest-private'
+                  ? 'Privada por código'
+                  : 'Live para amigos'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="text-[#E4E4E7] font-semibold">
+                {formatStreamQualityLabel(quality)}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{fps} FPS</span>
+              <span aria-hidden="true">·</span>
+              <span>{setupBitrateSummary}</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {outgoingAudioMuted
+                  ? 'Áudio mudo'
+                  : `Áudio ${previewOutgoingPercent}%`}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleStartBroadcast()}
+              disabled={
+                captureTestPhase === 'running' ||
+                (!isAuthenticated && authLoading)
+              }
+              className="bs-fx-btn w-full sm:w-auto sm:min-w-[280px] min-h-[52px] px-8 py-3.5 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] active:scale-[0.99] text-white font-semibold text-base tracking-wide inline-flex items-center justify-center gap-2.5 bs-red-glow transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+            >
+              <Radio className="w-4 h-4" />
+              {!isAuthenticated && authLoading
+                ? 'VERIFICANDO SESSÃO...'
+                : 'INICIAR TRANSMISSÃO'}
+            </button>
+          </div>
+        </section>
+
+        {/* Capture Test Section (preserved verbatim functionality) */}
+        <div className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bs-panel-surface p-5 sm:p-6 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="block text-sm font-semibold text-white">
+                Teste de captura isolado
+              </span>
+              <span className="block text-xs text-[#71717A] mt-0.5">
+                Mede FPS real de captura do navegador sem publicar no servidor.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleRunCaptureTest}
+              disabled={captureTestPhase === 'running'}
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-white font-medium text-xs sm:text-sm inline-flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <Activity className="w-4 h-4 text-[#EF4444]" />
+              {captureTestPhase === 'running'
+                ? 'Testando captura...'
+                : 'Teste de captura'}
+            </button>
+          </div>
+
+          {(captureTestPhase !== 'idle' ||
+            captureTestResults.length > 0) && (
+            <section
+              aria-label="Resultado do teste de captura isolado"
+              className="rounded-xl border border-white/[0.08] bg-[#070506] p-3.5 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#E4E4E7]">
+                  Resultado (sem LiveKit / sem encoder)
+                </span>
+                {captureTestPhase === 'running' && (
+                  <button
+                    type="button"
+                    onClick={handleCancelCaptureTest}
+                    className="px-2.5 py-1 rounded-lg border border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-[11px] font-medium text-white cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                )}
+              </div>
+
+              {captureTestPhase === 'running' && (
+                <div className="rounded-lg border border-white/[0.06] bg-[#10090B] p-3 space-y-1.5">
+                  {captureTestProgress ? (
+                    <>
+                      <div className="flex items-center justify-between gap-2 text-[#E4E4E7]">
+                        <span className="font-medium">
+                          {captureTestProgress.label}
+                        </span>
+                        <span className="font-mono-tabular text-[#EF4444]">
+                          {Math.min(
+                            15,
+                            Math.round(
+                              captureTestProgress.elapsedMs / 1000,
+                            ),
+                          )}
+                          s /{' '}
+                          {Math.round(
+                            captureTestProgress.durationMs / 1000,
+                          )}
+                          s
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[#A1A1AA] font-mono-tabular">
+                        <span>
+                          FPS atual:{' '}
+                          {captureTestProgress.currentFps !== null
+                            ? captureTestProgress.currentFps
+                                .toFixed(1)
+                                .replace('.', ',')
+                            : 'Medindo...'}
+                        </span>
+                        <span>
+                          Resolução:{' '}
+                          {captureTestProgress.deliveredWidth &&
+                          captureTestProgress.deliveredHeight
+                            ? `${captureTestProgress.deliveredWidth}×${captureTestProgress.deliveredHeight}`
+                            : 'Indisp.'}
+                        </span>
+                        <span>
+                          displaySurface:{' '}
+                          {captureTestProgress.displaySurface}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-[#A1A1AA]">
+                      Aguardando seleção de tela no navegador...
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {captureTestPhase === 'awaiting-variant-2' && (
+                <div className="rounded-lg border border-[#DC2626]/40 bg-[#260B11] p-3 space-y-2.5 text-[#F7F7F8]">
+                  <p className="leading-relaxed">
+                    Variante 1 concluída. Clique abaixo para abrir o seletor do navegador para a Variante 2 (apenas{' '}
+                    <span className="font-mono-tabular">
+                      frameRate {'{ ideal: 60 }'}
+                    </span>
+                    , sem width/height).
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleRunVariant2Only}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                    Executar Variante 2 (apenas frameRate 60)
+                  </button>
+                </div>
+              )}
+
+              {captureTestError && (
+                <div className="rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-[#FCA5A5]">
+                  {captureTestError}
+                </div>
+              )}
+
+              {captureTestResults.length > 0 && (
+                <div className="space-y-2.5">
+                  {captureTestResults.map((res) => (
+                    <div
+                      key={res.variantId}
+                      className="rounded-lg border border-white/[0.06] bg-[#10090B] p-3 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-white">
+                          {res.label}
+                        </span>
+                        <span className="text-[11px] font-mono-tabular text-[#71717A]">
+                          {res.constraintsSummary}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 font-mono-tabular">
+                        <div>
+                          <span className="block text-[11px] text-[#71717A]">
+                            FPS médio
+                          </span>
+                          <span className="text-sm font-semibold text-[#EF4444]">
+                            {res.avgFps.toFixed(1).replace('.', ',')} FPS
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] text-[#71717A]">
+                            FPS mínimo
+                          </span>
+                          <span className="text-sm font-semibold text-white">
+                            {res.minFps.toFixed(1).replace('.', ',')} FPS
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] text-[#71717A]">
+                            FPS máximo
+                          </span>
+                          <span className="text-sm font-semibold text-white">
+                            {res.maxFps.toFixed(1).replace('.', ',')} FPS
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] text-[#71717A]">
+                            Resolução entregue
+                          </span>
+                          <span className="text-white font-medium">
+                            {res.deliveredWidth && res.deliveredHeight
+                              ? `${res.deliveredWidth}×${res.deliveredHeight}`
+                              : 'Indisponível'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] text-[#71717A]">
+                            displaySurface
+                          </span>
+                          <span className="text-white font-medium">
+                            {res.displaySurface}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] text-[#71717A]">
+                            Frames / Duração
+                          </span>
+                          <span className="text-[#D4D4D8]">
+                            {res.frameCount} ·{' '}
+                            {(res.durationMs / 1000)
+                              .toFixed(1)
+                              .replace('.', ',')}
+                            s{res.endedEarly ? ' (encerrado)' : ''}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </main>
+
+      <DesktopSourcePickerModal
+        open={desktopPickerPurpose === 'start'}
+        initialKind={preferredSurface === 'monitor' ? 'screen' : 'window'}
+        onClose={() => setDesktopPickerPurpose(null)}
+        onConfirmSource={(payload) => void handleDesktopPickerConfirm(payload)}
+      />
+    </div>
+  );
+}

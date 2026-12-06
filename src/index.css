@@ -1,0 +1,3938 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
+    --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --bs-bg: #060608;
+    --bs-surface: #0e090b;
+    --bs-surface-2: #160c10;
+    --bs-accent: #dc2626;
+    --bs-accent-bright: #ef4444;
+    --bs-accent-rgb: 220, 38, 38;
+
+    --bs-fx-primary: #dc2626;
+    --bs-fx-primary-rgb: 220, 38, 38;
+    --bs-fx-secondary: #9333ea;
+    --bs-fx-secondary-rgb: 147, 51, 234;
+    --bs-fx-glow: 0.65;
+    --bs-fx-shadow: 0.6;
+    --bs-fx-depth: 0.55;
+    --bs-fx-depth-px: 3px;
+    --bs-fx-panel-alpha: 0.88;
+    --bs-fx-blur: 12px;
+    --bs-fx-anim-duration: 5.6s;
+    --bs-fx-motion-scale: 0.28;
+    --bs-fx-border-w: 1px;
+    --bs-fx-radius: 14px;
+
+    /* BLACK SMOKE — Single PS3 XMB-inspired continuous central translucent white smoke ribbon
+       (pure vector, zero SVG blur filters, seamless 1200px periodic curve centered on y=220) */
+    --bs-ps3-wave-halo: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1200 440' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='phv' x1='0%25' y1='0%25' x2='0%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0'/%3E%3Cstop offset='26%25' stop-color='%23f8fafc' stop-opacity='0.18'/%3E%3Cstop offset='50%25' stop-color='%23ffffff' stop-opacity='0.3'/%3E%3Cstop offset='76%25' stop-color='%23e2e8f0' stop-opacity='0.12'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0'/%3E%3C/linearGradient%3E%3ClinearGradient id='phh' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0.14'/%3E%3Cstop offset='25%25' stop-color='%23ffffff' stop-opacity='0.32'/%3E%3Cstop offset='50%25' stop-color='%23f1f5f9' stop-opacity='0.16'/%3E%3Cstop offset='75%25' stop-color='%23ffffff' stop-opacity='0.34'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0.14'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 220 C200 132 400 132 600 220 C800 308 1000 308 1200 220' fill='none' stroke='url(%23phh)' stroke-width='96' stroke-opacity='0.18'/%3E%3Cpath d='M0 202 C200 116 400 124 600 208 C800 292 1000 286 1200 202 L1200 242 C1000 332 800 320 600 236 C400 154 200 164 0 242 Z' fill='url(%23phv)'/%3E%3Cpath d='M0 220 C200 138 400 138 600 220 C800 302 1000 302 1200 220' fill='none' stroke='url(%23phh)' stroke-width='34' stroke-opacity='0.28'/%3E%3C/svg%3E");
+
+    --bs-ps3-wave-core: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1200 440' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='pcv' x1='0%25' y1='0%25' x2='0%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0'/%3E%3Cstop offset='34%25' stop-color='%23ffffff' stop-opacity='0.24'/%3E%3Cstop offset='54%25' stop-color='%23f8fafc' stop-opacity='0.16'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0'/%3E%3C/linearGradient%3E%3ClinearGradient id='pch' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0.16'/%3E%3Cstop offset='28%25' stop-color='%23ffffff' stop-opacity='0.78'/%3E%3Cstop offset='54%25' stop-color='%23f1f5f9' stop-opacity='0.22'/%3E%3Cstop offset='80%25' stop-color='%23ffffff' stop-opacity='0.74'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0.16'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 214 C200 136 400 144 600 216 C800 288 1000 280 1200 214 L1200 236 C1000 310 800 302 600 234 C400 166 200 172 0 236 Z' fill='url(%23pcv)'/%3E%3Cpath d='M0 215 C200 137 400 145 600 217 C800 289 1000 281 1200 215' fill='none' stroke='url(%23pch)' stroke-width='12' stroke-opacity='0.24'/%3E%3Cpath d='M0 215 C200 137 400 145 600 217 C800 289 1000 281 1200 215' fill='none' stroke='url(%23pch)' stroke-width='1.8' stroke-opacity='0.76'/%3E%3C/svg%3E");
+
+    /* BLACK SMOKE — Clean, organized translucent horizontal white smoke flow exclusively for the full-height sidebar background */
+    --bs-sidebar-smoke-far: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 600' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='ssf1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0.06'/%3E%3Cstop offset='32%25' stop-color='%23ffffff' stop-opacity='0.24'/%3E%3Cstop offset='64%25' stop-color='%23e2e8f0' stop-opacity='0.08'/%3E%3Cstop offset='88%25' stop-color='%23ffffff' stop-opacity='0.2'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0.06'/%3E%3C/linearGradient%3E%3ClinearGradient id='ssf2' x1='0%25' y1='0%25' x2='0%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0'/%3E%3Cstop offset='50%25' stop-color='%23ffffff' stop-opacity='0.18'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 148 C100 124 200 124 300 148 C400 172 500 172 600 148 L600 210 C500 232 400 232 300 210 C200 188 100 188 0 210 Z' fill='url(%23ssf2)'/%3E%3Cpath d='M0 326 C100 352 200 352 300 326 C400 300 500 300 600 326 L600 398 C500 374 400 374 300 398 C200 422 100 422 0 398 Z' fill='url(%23ssf2)'/%3E%3Cpath d='M0 178 C100 156 200 156 300 178 C400 200 500 200 600 178' fill='none' stroke='url(%23ssf1)' stroke-width='26' stroke-opacity='0.28'/%3E%3Cpath d='M0 362 C100 386 200 386 300 362 C400 338 500 338 600 362' fill='none' stroke='url(%23ssf1)' stroke-width='32' stroke-opacity='0.24'/%3E%3Cpath d='M0 516 C100 496 200 496 300 516 C400 536 500 536 600 516' fill='none' stroke='url(%23ssf1)' stroke-width='24' stroke-opacity='0.2'/%3E%3C/svg%3E");
+
+    --bs-sidebar-smoke-near: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 600' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='ssn1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0.05'/%3E%3Cstop offset='28%25' stop-color='%23ffffff' stop-opacity='0.34'/%3E%3Cstop offset='56%25' stop-color='%23f8fafc' stop-opacity='0.08'/%3E%3Cstop offset='84%25' stop-color='%23ffffff' stop-opacity='0.28'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0.05'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 184 C100 162 200 162 300 184 C400 206 500 206 600 184' fill='none' stroke='url(%23ssn1)' stroke-width='1.4' stroke-opacity='0.58'/%3E%3Cpath d='M0 356 C100 380 200 380 300 356 C400 332 500 332 600 356' fill='none' stroke='url(%23ssn1)' stroke-width='1.5' stroke-opacity='0.54'/%3E%3Cpath d='M0 512 C100 494 200 494 300 512 C400 530 500 530 600 512' fill='none' stroke='url(%23ssn1)' stroke-width='1.2' stroke-opacity='0.44'/%3E%3C/svg%3E");
+
+    --bs-breeze-item: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 72' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='bi1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%23ffffff' stop-opacity='0.04'/%3E%3Cstop offset='28%25' stop-color='%23ffffff' stop-opacity='0.28'/%3E%3Cstop offset='56%25' stop-color='%23ffffff' stop-opacity='0.06'/%3E%3Cstop offset='84%25' stop-color='%23ffffff' stop-opacity='0.26'/%3E%3Cstop offset='100%25' stop-color='%23ffffff' stop-opacity='0.04'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 24 C66 10 134 10 200 24 C266 38 334 38 400 24' fill='none' stroke='url(%23bi1)' stroke-width='12' stroke-opacity='0.36'/%3E%3Cpath d='M0 24 C66 10 134 10 200 24 C266 38 334 38 400 24' fill='none' stroke='url(%23bi1)' stroke-width='1.3' stroke-opacity='0.88'/%3E%3Cpath d='M0 50 C66 62 134 62 200 50 C266 38 334 38 400 50' fill='none' stroke='url(%23bi1)' stroke-width='9' stroke-opacity='0.3'/%3E%3Cpath d='M0 50 C66 62 134 62 200 50 C266 38 334 38 400 50' fill='none' stroke='url(%23bi1)' stroke-width='1.1' stroke-opacity='0.78'/%3E%3C/svg%3E");
+
+    /* Pure-vector periodic energy curtains for Plasma, Aurora, and the 3 Anime Themes */
+    --bs-plasma-wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 200' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='pl1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%23a855f7' stop-opacity='0.14'/%3E%3Cstop offset='30%25' stop-color='%23ec4899' stop-opacity='0.52'/%3E%3Cstop offset='62%25' stop-color='%238b5cf6' stop-opacity='0.24'/%3E%3Cstop offset='88%25' stop-color='%23f472b6' stop-opacity='0.46'/%3E%3Cstop offset='100%25' stop-color='%23a855f7' stop-opacity='0.14'/%3E%3C/linearGradient%3E%3ClinearGradient id='pl2' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%23c084fc' stop-opacity='0.35'/%3E%3Cstop offset='45%25' stop-color='%2338bdf8' stop-opacity='0.44'/%3E%3Cstop offset='78%25' stop-color='%23ec4899' stop-opacity='0.38'/%3E%3Cstop offset='100%25' stop-color='%23c084fc' stop-opacity='0.35'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 64 C100 18 200 18 300 64 C400 110 500 110 600 64' fill='none' stroke='url(%23pl1)' stroke-width='32' stroke-opacity='0.38'/%3E%3Cpath d='M0 64 C100 18 200 18 300 64 C400 110 500 110 600 64' fill='none' stroke='url(%23pl1)' stroke-width='9' stroke-opacity='0.64'/%3E%3Cpath d='M0 64 C100 18 200 18 300 64 C400 110 500 110 600 64' fill='none' stroke='%23ffffff' stroke-width='1.4' stroke-opacity='0.48'/%3E%3Cpath d='M0 140 C100 184 200 184 300 140 C400 96 500 96 600 140' fill='none' stroke='url(%23pl2)' stroke-width='26' stroke-opacity='0.34'/%3E%3Cpath d='M0 140 C100 184 200 184 300 140 C400 96 500 96 600 140' fill='none' stroke='url(%23pl2)' stroke-width='6' stroke-opacity='0.58'/%3E%3C/svg%3E");
+
+    --bs-onepiece-wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 220' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='op1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%230284c7' stop-opacity='0.14'/%3E%3Cstop offset='30%25' stop-color='%2338bdf8' stop-opacity='0.44'/%3E%3Cstop offset='60%25' stop-color='%23facc15' stop-opacity='0.34'/%3E%3Cstop offset='88%25' stop-color='%23ef4444' stop-opacity='0.28'/%3E%3Cstop offset='100%25' stop-color='%230284c7' stop-opacity='0.14'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 120 C130 68 270 68 400 120 C530 172 670 172 800 120' fill='none' stroke='url(%23op1)' stroke-width='36' stroke-opacity='0.34'/%3E%3Cpath d='M0 120 C130 68 270 68 400 120 C530 172 670 172 800 120' fill='none' stroke='%23bae6fd' stroke-width='2' stroke-opacity='0.52'/%3E%3Cpath d='M0 166 C130 126 270 126 400 166 C530 206 670 206 800 166' fill='none' stroke='%23facc15' stroke-width='1.4' stroke-opacity='0.32'/%3E%3C/svg%3E");
+
+    --bs-demonslayer-wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 220' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='ds1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%2306b6d4' stop-opacity='0.18'/%3E%3Cstop offset='34%25' stop-color='%2322d3ee' stop-opacity='0.5'/%3E%3Cstop offset='66%25' stop-color='%23c084fc' stop-opacity='0.42'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4' stop-opacity='0.18'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 116 C120 46 280 54 400 116 C520 178 680 170 800 116' fill='none' stroke='url(%23ds1)' stroke-width='38' stroke-opacity='0.36'/%3E%3Cpath d='M0 116 C120 46 280 54 400 116 C520 178 680 170 800 116' fill='none' stroke='%23e0f2fe' stroke-width='2.2' stroke-opacity='0.64'/%3E%3Cpath d='M0 156 C130 98 270 106 400 156 C530 206 670 198 800 156' fill='none' stroke='%23c084fc' stroke-width='1.5' stroke-opacity='0.42'/%3E%3C/svg%3E");
+
+    --bs-jjk-cursed-wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 220' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='jjk1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%237e22ce' stop-opacity='0.22'/%3E%3Cstop offset='30%25' stop-color='%23a855f7' stop-opacity='0.58'/%3E%3Cstop offset='58%25' stop-color='%2338bdf8' stop-opacity='0.4'/%3E%3Cstop offset='82%25' stop-color='%23ef4444' stop-opacity='0.46'/%3E%3Cstop offset='100%25' stop-color='%237e22ce' stop-opacity='0.22'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 108 C140 50 260 50 400 108 C540 166 660 166 800 108' fill='none' stroke='url(%23jjk1)' stroke-width='42' stroke-opacity='0.38'/%3E%3Cpath d='M0 108 C140 50 260 50 400 108 C540 166 660 166 800 108' fill='none' stroke='%23f0abfc' stroke-width='1.8' stroke-opacity='0.58'/%3E%3Cpath d='M0 152 C140 192 260 192 400 152 C540 112 660 112 800 152' fill='none' stroke='%23ef4444' stroke-width='1.5' stroke-opacity='0.38'/%3E%3C/svg%3E");
+
+    --bs-aurora-curtain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 220' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='au1' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%2310b981' stop-opacity='0.14'/%3E%3Cstop offset='26%25' stop-color='%2334d399' stop-opacity='0.46'/%3E%3Cstop offset='54%25' stop-color='%2338bdf8' stop-opacity='0.4'/%3E%3Cstop offset='80%25' stop-color='%238b5cf6' stop-opacity='0.44'/%3E%3Cstop offset='100%25' stop-color='%2310b981' stop-opacity='0.14'/%3E%3C/linearGradient%3E%3ClinearGradient id='au2' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%2338bdf8' stop-opacity='0.18'/%3E%3Cstop offset='38%25' stop-color='%23a78bfa' stop-opacity='0.4'/%3E%3Cstop offset='70%25' stop-color='%2310b981' stop-opacity='0.42'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8' stop-opacity='0.18'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 72 C133 22 267 22 400 72 C533 122 667 122 800 72' fill='none' stroke='url(%23au1)' stroke-width='46' stroke-opacity='0.44'/%3E%3Cpath d='M0 72 C133 22 267 22 400 72 C533 122 667 122 800 72' fill='none' stroke='url(%23au1)' stroke-width='14' stroke-opacity='0.64'/%3E%3Cpath d='M0 144 C133 188 267 188 400 144 C533 100 667 100 800 144' fill='none' stroke='url(%23au2)' stroke-width='38' stroke-opacity='0.38'/%3E%3Cpath d='M0 144 C133 188 267 188 400 144 C533 100 667 100 800 144' fill='none' stroke='url(%23au2)' stroke-width='10' stroke-opacity='0.58'/%3E%3C/svg%3E");
+  }
+
+  html,
+  body {
+    background-color: var(--bs-bg);
+    color: #f7f7f8;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-red-glow {
+  box-shadow: 0 0 28px rgba(var(--bs-accent-rgb), 0.28);
+}
+
+.bs-accent-bg {
+  background-color: var(--bs-accent);
+}
+
+.bs-accent-bg:hover {
+  background-color: var(--bs-accent-bright);
+}
+
+.bs-panel-surface {
+  background: linear-gradient(180deg, rgba(24, 11, 16, 0.94) 0%, rgba(11, 8, 10, 0.98) 100%);
+}
+
+/* Default subtle red glow on Home hero ONLY when no custom background image is configured */
+.bs-home-hero {
+  background: radial-gradient(65% 80% at 15% 0%, rgba(185, 28, 28, 0.16) 0%, rgba(6, 6, 8, 0) 70%);
+}
+
+html[data-bs-custom-bg="true"] .bs-home-hero {
+  background: none !important;
+}
+
+/* Prevent unwanted transition sweeps during initial theme hydration */
+html[data-bs-booting="1"] *,
+html[data-bs-booting="1"] *::before,
+html[data-bs-booting="1"] *::after {
+  transition-duration: 0ms !important;
+}
+
+/* Ambient 3D wavy white breeze backdrop when BLACK SMOKE is active (disabled over custom user background images) */
+html[data-bs-fx-panels="black-smoke"]:not([data-bs-custom-bg="true"]) body,
+html[data-bs-fx-sidebar="black-smoke"]:not([data-bs-custom-bg="true"]) body {
+  background-color: #040406;
+}
+
+/* Single persistent root PS3 XMB-inspired central wave stage (pure deep black #040406 + 1 unified translucent white silk wave, 2 GPU layers total) */
+.bs-black-smoke-stage {
+  contain: layout style paint;
+  width: 100%;
+  height: 100%;
+  background-color: #040406;
+  background-image: linear-gradient(180deg, #030305 0%, #050508 50%, #030305 100%);
+}
+
+.bs-black-smoke-wave {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 200%;
+  height: 100%;
+  pointer-events: none;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+/* Both layers compose ONE unified continuous central translucent white smoke wave (PS3 XMB silk depth + gentle undulation) */
+.bs-black-smoke-wave-far {
+  background-image: var(--bs-ps3-wave-halo);
+  background-size: 50% 62%;
+  background-position: 0 50%;
+  background-repeat: repeat-x;
+  opacity: 0.96;
+  transform: translate3d(-50%, 0, 0);
+  animation: bs-ps3-wave-glide calc(var(--bs-fx-anim-duration) * 5.2) linear infinite;
+}
+
+.bs-black-smoke-wave-near {
+  background-image: var(--bs-ps3-wave-core);
+  background-size: 50% 58%;
+  background-position: 0 50%;
+  background-repeat: repeat-x;
+  opacity: 0.92;
+  transform: translate3d(-50%, 0, 0);
+  animation: bs-ps3-wave-glide-alt calc(var(--bs-fx-anim-duration) * 3.9) linear infinite;
+}
+
+/* Dedicated organized white smoke stage inside Left Sidebar (continues running even when main canvas has a custom photo!) */
+.bs-smoke-sidebar-stage {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  z-index: 0;
+  contain: layout style paint;
+}
+
+.bs-smoke-sidebar-wave {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 200%;
+  height: 100%;
+  pointer-events: none;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  transform: translate3d(-50%, 0, 0);
+}
+
+.bs-smoke-sidebar-wave-far {
+  background-image: var(--bs-sidebar-smoke-far);
+  background-size: 50% 100%;
+  background-position: 0 50%;
+  background-repeat: repeat-x;
+  opacity: 0.78;
+  animation: bs-breeze-glide-right calc(var(--bs-fx-anim-duration) * 5.4) linear infinite;
+}
+
+.bs-smoke-sidebar-wave-near {
+  background-image: var(--bs-sidebar-smoke-near);
+  background-size: 50% 100%;
+  background-position: 0 50%;
+  background-repeat: repeat-x;
+  opacity: 0.54;
+  animation: bs-breeze-glide-right calc(var(--bs-fx-anim-duration) * 3.8) linear infinite;
+}
+
+/* Dedicated horizontal breeze inside each individual menu block (clipped cleanly inside button borders, below text/icons) */
+.bs-smoke-item-stage {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  border-radius: inherit;
+  z-index: 0;
+}
+
+.bs-smoke-item-wave {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 200%;
+  height: 100%;
+  pointer-events: none;
+  background-image: var(--bs-breeze-item);
+  background-size: 50% 100%;
+  background-repeat: repeat-x;
+  opacity: 0.78;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  transform: translate3d(-50%, 0, 0);
+  animation: bs-breeze-glide-right calc(var(--bs-fx-anim-duration) * var(--bs-breeze-speed, 2.4)) linear infinite;
+  animation-delay: var(--bs-breeze-delay, 0s);
+}
+
+/* Maintain sweeping PS3 XMB central ribbon proportions on wide desktop viewports */
+@media (min-width: 1024px) {
+  .bs-black-smoke-wave-far {
+    background-size: 50% 56%;
+  }
+  .bs-black-smoke-wave-near {
+    background-size: 50% 52%;
+  }
+}
+
+/* Official Brand Mascot — Flicker-Free Isolated Reactive State Machine (GPU transform/opacity only)
+   - contain: layout style + z-20 stacking context prevents compositor overlap flicker over animated backdrops.
+   - Zero clip-path clones, zero will-change on hidden layers, A/B transition replay without DOM remounts. */
+.bs-brand-mascot {
+  contain: layout style;
+}
+
+.bs-mascot-stage {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.bs-mascot-shadow {
+  transform-origin: center;
+  transition: transform 560ms cubic-bezier(0.22, 1, 0.36, 1), opacity 560ms ease;
+}
+
+.bs-mascot-layer-seated,
+.bs-mascot-layer-transition,
+.bs-mascot-layer-alert {
+  transform-origin: 58% 95%;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.bs-mascot-seated-idle,
+.bs-mascot-alert-idle {
+  transform-origin: 58% 95%;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+/* ---- STATE 1: RESTING (0 unread notifications) — Seated calm pose, soft white eyes ---- */
+.bs-brand-mascot[data-mascot-state="resting"] .bs-mascot-shadow {
+  transform: scaleX(1.12) scaleY(1.04);
+  opacity: 0.78;
+}
+
+.bs-brand-mascot[data-mascot-state="resting"] .bs-mascot-layer-seated {
+  opacity: 1;
+}
+
+.bs-brand-mascot[data-mascot-state="resting"] .bs-mascot-layer-transition,
+.bs-brand-mascot[data-mascot-state="resting"] .bs-mascot-layer-alert {
+  opacity: 0;
+  animation: none;
+}
+
+.bs-brand-mascot[data-mascot-state="resting"] .bs-mascot-seated-idle {
+  animation: bs-mascot-rest-idle 6.4s ease-in-out infinite;
+}
+
+.bs-brand-mascot[data-mascot-state="resting"] .bs-mascot-alert-idle,
+.bs-brand-mascot[data-mascot-state="resting"] .bs-mascot-alert-eye-glow {
+  animation: none;
+  opacity: 0;
+}
+
+/* Smooth sit-down choreography when all unread notifications are viewed/cleared (>0 -> 0) — A/B cycle prevents DOM remounts */
+.bs-brand-mascot[data-mascot-state="resting"][data-mascot-transition="sitting"][data-mascot-cycle="a"] .bs-mascot-layer-alert {
+  animation: bs-mascot-sit-from-alert-a 740ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+.bs-brand-mascot[data-mascot-state="resting"][data-mascot-transition="sitting"][data-mascot-cycle="b"] .bs-mascot-layer-alert {
+  animation: bs-mascot-sit-from-alert-b 740ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.bs-brand-mascot[data-mascot-state="resting"][data-mascot-transition="sitting"][data-mascot-cycle="a"] .bs-mascot-layer-transition {
+  animation: bs-mascot-sit-mid-a 740ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.bs-brand-mascot[data-mascot-state="resting"][data-mascot-transition="sitting"][data-mascot-cycle="b"] .bs-mascot-layer-transition {
+  animation: bs-mascot-sit-mid-b 740ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bs-brand-mascot[data-mascot-state="resting"][data-mascot-transition="sitting"][data-mascot-cycle="a"] .bs-mascot-layer-seated {
+  animation: bs-mascot-sit-to-seat-a 740ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.bs-brand-mascot[data-mascot-state="resting"][data-mascot-transition="sitting"][data-mascot-cycle="b"] .bs-mascot-layer-seated {
+  animation: bs-mascot-sit-to-seat-b 740ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bs-brand-mascot[data-mascot-state="resting"][data-mascot-transition="sitting"] .bs-mascot-seated-idle {
+  animation: bs-mascot-rest-idle 6.4s ease-in-out 740ms infinite;
+}
+
+/* ---- STATE 2: ALERT (>0 unread notifications) — Standing upright, looking & pointing at bell, bright white eyes ---- */
+.bs-brand-mascot[data-mascot-state="alert"] .bs-mascot-shadow {
+  transform: scaleX(0.95) scaleY(0.94);
+  opacity: 0.7;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"] .bs-mascot-layer-seated,
+.bs-brand-mascot[data-mascot-state="alert"] .bs-mascot-layer-transition {
+  opacity: 0;
+  animation: none;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"] .bs-mascot-seated-idle {
+  animation: none;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"] .bs-mascot-layer-alert {
+  opacity: 1;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"] .bs-mascot-alert-idle {
+  animation: bs-mascot-alert-idle 2.6s ease-in-out infinite;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"] .bs-mascot-alert-eye-glow {
+  opacity: 1;
+  animation: bs-mascot-alert-eye-pulse 2.6s ease-in-out infinite;
+}
+
+/* Smooth full-body stand-up choreography when a new unread notification arrives (0 -> >0) — A/B cycle prevents DOM remounts */
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"][data-mascot-cycle="a"] .bs-mascot-layer-seated {
+  animation: bs-mascot-rise-from-seat-a 720ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"][data-mascot-cycle="b"] .bs-mascot-layer-seated {
+  animation: bs-mascot-rise-from-seat-b 720ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"][data-mascot-cycle="a"] .bs-mascot-layer-transition {
+  animation: bs-mascot-rise-mid-a 720ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"][data-mascot-cycle="b"] .bs-mascot-layer-transition {
+  animation: bs-mascot-rise-mid-b 720ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"][data-mascot-cycle="a"] .bs-mascot-layer-alert {
+  animation: bs-mascot-rise-to-alert-a 720ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"][data-mascot-cycle="b"] .bs-mascot-layer-alert {
+  animation: bs-mascot-rise-to-alert-b 720ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"] .bs-mascot-alert-idle {
+  animation: bs-mascot-alert-idle 2.6s ease-in-out 700ms infinite;
+}
+
+.bs-brand-mascot[data-mascot-state="alert"][data-mascot-transition="rising"] .bs-mascot-alert-eye-glow {
+  animation: bs-mascot-alert-eye-pulse 2.6s ease-in-out 700ms infinite;
+}
+
+/* Pause decorative animations when tab is hidden or active video broadcast/playback is running so GPU/CPU go 100% to media */
+html[data-bs-page-hidden="true"] *,
+html[data-bs-page-hidden="true"] *::before,
+html[data-bs-page-hidden="true"] *::after,
+html[data-bs-video-active="true"] .bs-black-smoke-wave,
+html[data-bs-video-active="true"] .bs-smoke-sidebar-wave,
+html[data-bs-video-active="true"] .bs-smoke-item-wave,
+html[data-bs-video-active="true"] .bs-anime-main-layer-far,
+html[data-bs-video-active="true"] .bs-anime-main-layer-near,
+html[data-bs-video-active="true"] .bs-anime-sidebar-aura,
+html[data-bs-video-active="true"] .bs-anime-portrait-frame,
+html[data-bs-video-active="true"] .bs-anime-fx *,
+html[data-bs-video-active="true"] .bs-mascot-seated-idle,
+html[data-bs-video-active="true"] .bs-mascot-alert-idle,
+html[data-bs-video-active="true"] .bs-mascot-alert-eye-glow,
+html[data-bs-video-active="true"] .bs-fx-panel::before,
+html[data-bs-video-active="true"] .bs-fx-panel::after,
+html[data-bs-video-active="true"] .bs-fx-sidebar::before,
+html[data-bs-video-active="true"] .bs-fx-sidebar::after {
+  animation-play-state: paused !important;
+}
+
+/* Avoid expensive 60fps full-screen Gaussian blur recompositing when modals/popovers open over moving BLACK SMOKE waves */
+html[data-bs-fx-panels="black-smoke"] .backdrop-blur-sm,
+html[data-bs-fx-panels="black-smoke"] .backdrop-blur-md,
+html[data-bs-fx-sidebar="black-smoke"] .backdrop-blur-sm,
+html[data-bs-fx-sidebar="black-smoke"] .backdrop-blur-md {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Defer layout/paint of off-screen settings/personalization sections until scrolled near viewport without clipping outer 3D shadows */
+.bs-cv-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+  overflow-clip-margin: 32px;
+}
+
+/* Pause miniature style gallery animations at rest (eliminates multi-card 60fps repaint storm) and play on hover/focus/selected */
+.bs-gallery-card [data-bs-fx],
+.bs-gallery-card [data-bs-fx]::before,
+.bs-gallery-card [data-bs-fx]::after,
+.bs-gallery-card .bs-smoke-item-wave,
+.bs-gallery-card .bs-smoke-sidebar-wave,
+.bs-gallery-card .bs-anime-main-layer-far,
+.bs-gallery-card .bs-anime-main-layer-near,
+.bs-gallery-card .bs-anime-sidebar-aura,
+.bs-gallery-card .bs-anime-portrait-frame,
+.bs-gallery-card .bs-anime-fx * {
+  animation-play-state: paused !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.bs-gallery-card:hover [data-bs-fx],
+.bs-gallery-card:hover [data-bs-fx]::before,
+.bs-gallery-card:hover [data-bs-fx]::after,
+.bs-gallery-card:hover .bs-smoke-item-wave,
+.bs-gallery-card:hover .bs-smoke-sidebar-wave,
+.bs-gallery-card:hover .bs-anime-main-layer-far,
+.bs-gallery-card:hover .bs-anime-main-layer-near,
+.bs-gallery-card:hover .bs-anime-sidebar-aura,
+.bs-gallery-card:hover .bs-anime-portrait-frame,
+.bs-gallery-card:hover .bs-anime-fx *,
+.bs-gallery-card:focus-within [data-bs-fx],
+.bs-gallery-card:focus-within [data-bs-fx]::before,
+.bs-gallery-card:focus-within [data-bs-fx]::after,
+.bs-gallery-card:focus-within .bs-smoke-item-wave,
+.bs-gallery-card:focus-within .bs-smoke-sidebar-wave,
+.bs-gallery-card:focus-within .bs-anime-main-layer-far,
+.bs-gallery-card:focus-within .bs-anime-main-layer-near,
+.bs-gallery-card:focus-within .bs-anime-sidebar-aura,
+.bs-gallery-card:focus-within .bs-anime-portrait-frame,
+.bs-gallery-card:focus-within .bs-anime-fx *,
+.bs-gallery-card[data-selected="true"] [data-bs-fx],
+.bs-gallery-card[data-selected="true"] [data-bs-fx]::before,
+.bs-gallery-card[data-selected="true"] [data-bs-fx]::after,
+.bs-gallery-card[data-selected="true"] .bs-smoke-item-wave,
+.bs-gallery-card[data-selected="true"] .bs-smoke-sidebar-wave,
+.bs-gallery-card[data-selected="true"] .bs-anime-main-layer-far,
+.bs-gallery-card[data-selected="true"] .bs-anime-main-layer-near,
+.bs-gallery-card[data-selected="true"] .bs-anime-sidebar-aura,
+.bs-gallery-card[data-selected="true"] .bs-anime-portrait-frame,
+.bs-gallery-card[data-selected="true"] .bs-anime-fx * {
+  animation-play-state: running !important;
+}
+
+/* Keep Home hero transparent in BLACK SMOKE and the 3 Anime themes so the themed atmospheric stage shines cleanly */
+html[data-bs-fx-panels="black-smoke"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
+html[data-bs-fx-sidebar="black-smoke"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
+html[data-bs-fx-panels="one-piece"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
+html[data-bs-fx-panels="demon-slayer"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
+html[data-bs-fx-panels="jujutsu-kaisen"]:not([data-bs-custom-bg="true"]) .bs-home-hero {
+  background: none;
+}
+
+/* ============================================================================
+   ANIME THEMES — Full-Viewport Atmospheric Backdrops & Sidebar Auras
+   (One Piece, Demon Slayer, Jujutsu Kaisen — GPU transform/opacity only)
+   ============================================================================ */
+
+html[data-bs-fx-panels="one-piece"]:not([data-bs-custom-bg="true"]) body {
+  background-color: #040b18;
+}
+html[data-bs-fx-panels="demon-slayer"]:not([data-bs-custom-bg="true"]) body {
+  background-color: #060713;
+}
+html[data-bs-fx-panels="jujutsu-kaisen"]:not([data-bs-custom-bg="true"]) body {
+  background-color: #060310;
+}
+
+.bs-anime-main-stage {
+  contain: layout style paint;
+  width: 100%;
+  height: 100%;
+}
+
+.bs-anime-main-one-piece[data-backdrop-mode="widescreen-cover"],
+.bs-anime-main-chainsaw-man[data-backdrop-mode="widescreen-cover"],
+.bs-anime-main-demon-slayer[data-backdrop-mode="widescreen-cover"],
+.bs-anime-main-jujutsu-kaisen[data-backdrop-mode="widescreen-cover"],
+.bs-anime-main-black-clover[data-backdrop-mode="widescreen-cover"],
+.bs-anime-main-vinland-saga[data-backdrop-mode="widescreen-cover"],
+.bs-anime-main-cyberpunk[data-backdrop-mode="widescreen-cover"],
+.bs-anime-main-elfen-lied[data-backdrop-mode="widescreen-cover"] {
+  width: auto;
+  height: auto;
+  background-image: none;
+}
+
+.bs-anime-main-one-piece[data-backdrop-mode="widescreen-cover"] {
+  background-color: #040916;
+}
+
+.bs-anime-main-chainsaw-man[data-backdrop-mode="widescreen-cover"] {
+  background-color: #08060a;
+}
+
+.bs-anime-main-demon-slayer[data-backdrop-mode="widescreen-cover"] {
+  background-color: #070a1c;
+}
+
+.bs-anime-main-jujutsu-kaisen[data-backdrop-mode="widescreen-cover"] {
+  background-color: #060310;
+}
+
+.bs-anime-main-black-clover[data-backdrop-mode="widescreen-cover"] {
+  background-color: #0b0706;
+}
+
+.bs-anime-main-vinland-saga[data-backdrop-mode="widescreen-cover"] {
+  background-color: #090d14;
+}
+
+.bs-anime-main-cyberpunk[data-backdrop-mode="widescreen-cover"] {
+  background-color: #07070a;
+}
+
+.bs-anime-main-elfen-lied[data-backdrop-mode="widescreen-cover"] {
+  background-color: #070507;
+}
+
+.bs-anime-main-one-piece {
+  background-color: #040b18;
+  background-image:
+    radial-gradient(62% 52% at 18% 8%, rgba(56, 189, 248, 0.2) 0%, transparent 64%),
+    radial-gradient(50% 48% at 86% 14%, rgba(250, 204, 21, 0.14) 0%, transparent 60%),
+    radial-gradient(56% 52% at 72% 94%, rgba(239, 68, 68, 0.14) 0%, transparent 64%),
+    linear-gradient(175deg, #061326 0%, #040c1a 52%, #030812 100%);
+}
+
+.bs-anime-main-demon-slayer {
+  background-color: #060713;
+  background-image:
+    radial-gradient(58% 48% at 82% 10%, rgba(192, 132, 252, 0.2) 0%, transparent 62%),
+    radial-gradient(60% 50% at 16% 88%, rgba(6, 182, 212, 0.2) 0%, transparent 64%),
+    radial-gradient(44% 40% at 48% 12%, rgba(244, 63, 94, 0.1) 0%, transparent 60%),
+    linear-gradient(175deg, #0b0b1f 0%, #070816 54%, #05050e 100%);
+}
+
+.bs-anime-main-jujutsu-kaisen {
+  background-color: #060310;
+  background-image:
+    radial-gradient(60% 52% at 24% 12%, rgba(168, 85, 247, 0.24) 0%, transparent 62%),
+    radial-gradient(50% 48% at 86% 84%, rgba(239, 68, 68, 0.2) 0%, transparent 62%),
+    radial-gradient(46% 42% at 78% 14%, rgba(56, 189, 248, 0.16) 0%, transparent 60%),
+    linear-gradient(175deg, #0e0620 0%, #070312 52%, #04020a 100%);
+}
+
+.bs-anime-main-chainsaw-man {
+  background-color: #080507;
+  background-image:
+    radial-gradient(60% 48% at 22% 12%, rgba(220, 38, 38, 0.22) 0%, transparent 62%),
+    radial-gradient(54% 48% at 84% 86%, rgba(153, 27, 27, 0.2) 0%, transparent 64%),
+    linear-gradient(175deg, #120709 0%, #090507 54%, #050304 100%);
+}
+
+.bs-anime-main-black-clover {
+  background-color: #0b0706;
+  background-image:
+    radial-gradient(58% 48% at 20% 14%, rgba(222, 199, 141, 0.14) 0%, transparent 62%),
+    radial-gradient(52% 48% at 82% 84%, rgba(180, 144, 72, 0.16) 0%, transparent 64%),
+    radial-gradient(44% 40% at 78% 16%, rgba(129, 110, 79, 0.12) 0%, transparent 60%),
+    linear-gradient(175deg, #130d0b 0%, #0b0706 54%, #060405 100%);
+}
+
+.bs-anime-main-vinland-saga {
+  background-color: #090d14;
+  background-image:
+    radial-gradient(58% 48% at 20% 12%, rgba(100, 116, 139, 0.18) 0%, transparent 62%),
+    radial-gradient(52% 48% at 82% 84%, rgba(200, 155, 84, 0.14) 0%, transparent 64%),
+    radial-gradient(46% 42% at 64% 18%, rgba(74, 50, 34, 0.16) 0%, transparent 60%),
+    linear-gradient(175deg, #0d121a 0%, #0a0c10 54%, #07080b 100%);
+}
+
+.bs-anime-main-cyberpunk {
+  background-color: #07070a;
+  background-image:
+    radial-gradient(56% 46% at 18% 12%, rgba(252, 238, 10, 0.14) 0%, transparent 62%),
+    radial-gradient(52% 48% at 84% 82%, rgba(0, 240, 255, 0.14) 0%, transparent 64%),
+    radial-gradient(42% 38% at 68% 18%, rgba(255, 42, 133, 0.10) 0%, transparent 60%),
+    linear-gradient(175deg, #0a0a10 0%, #07070b 54%, #040407 100%);
+}
+
+.bs-anime-main-elfen-lied {
+  background-color: #070507;
+  background-image:
+    radial-gradient(58% 48% at 20% 12%, rgba(190, 18, 60, 0.20) 0%, transparent 64%),
+    radial-gradient(52% 48% at 84% 84%, rgba(136, 19, 55, 0.18) 0%, transparent 64%),
+    radial-gradient(44% 38% at 72% 16%, rgba(253, 164, 175, 0.08) 0%, transparent 60%),
+    linear-gradient(175deg, #10060a 0%, #080507 54%, #040305 100%);
+}
+
+.bs-anime-main-layer-far,
+.bs-anime-main-layer-near {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 200%;
+  height: 100%;
+  background-repeat: repeat-x;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  transform: translate3d(-50%, 0, 0);
+}
+
+.bs-anime-main-one-piece .bs-anime-main-layer-far {
+  background-image: var(--bs-onepiece-wave);
+  background-size: 50% 62%;
+  background-position: 0 74%;
+  opacity: 0.72;
+  animation: bs-ps3-wave-glide calc(var(--bs-fx-anim-duration) * 5.6) linear infinite;
+}
+
+.bs-anime-main-one-piece .bs-anime-main-layer-near {
+  background-image: var(--bs-onepiece-wave);
+  background-size: 50% 48%;
+  background-position: 0 86%;
+  opacity: 0.42;
+  animation: bs-ps3-wave-glide-alt calc(var(--bs-fx-anim-duration) * 4.1) linear infinite;
+}
+
+.bs-anime-main-demon-slayer .bs-anime-main-layer-far {
+  background-image: var(--bs-demonslayer-wave);
+  background-size: 50% 60%;
+  background-position: 0 64%;
+  opacity: 0.78;
+  animation: bs-ps3-wave-glide calc(var(--bs-fx-anim-duration) * 5.2) linear infinite;
+}
+
+.bs-anime-main-demon-slayer .bs-anime-main-layer-near {
+  background-image: var(--bs-demonslayer-wave);
+  background-size: 50% 46%;
+  background-position: 0 38%;
+  opacity: 0.36;
+  animation: bs-ps3-wave-glide-alt calc(var(--bs-fx-anim-duration) * 3.8) linear infinite;
+}
+
+.bs-anime-main-jujutsu-kaisen .bs-anime-main-layer-far {
+  background-image: var(--bs-jjk-cursed-wave);
+  background-size: 50% 62%;
+  background-position: 0 56%;
+  opacity: 0.84;
+  animation: bs-ps3-wave-glide calc(var(--bs-fx-anim-duration) * 4.6) linear infinite;
+}
+
+.bs-anime-main-jujutsu-kaisen .bs-anime-main-layer-near {
+  background-image: var(--bs-jjk-cursed-wave);
+  background-size: 50% 48%;
+  background-position: 0 74%;
+  opacity: 0.46;
+  animation: bs-ps3-wave-glide-alt calc(var(--bs-fx-anim-duration) * 3.5) linear infinite;
+}
+
+.bs-anime-main-black-clover .bs-anime-main-layer-far {
+  background-image: var(--bs-aurora-curtain);
+  background-size: 50% 60%;
+  background-position: 0 58%;
+  opacity: 0.42;
+  animation: bs-ps3-wave-glide calc(var(--bs-fx-anim-duration) * 5.0) linear infinite;
+}
+
+.bs-anime-main-black-clover .bs-anime-main-layer-near {
+  background-image: var(--bs-jjk-cursed-wave);
+  background-size: 50% 46%;
+  background-position: 0 76%;
+  opacity: 0.3;
+  animation: bs-ps3-wave-glide-alt calc(var(--bs-fx-anim-duration) * 3.8) linear infinite;
+}
+
+/* Subtle sidebar edge aura complementing each anime artwork */
+.bs-anime-sidebar-aura {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  will-change: opacity;
+  animation: bs-neon-breathe calc(var(--bs-fx-anim-duration) * 1.3) ease-in-out infinite;
+}
+
+.bs-anime-sidebar-aura-one-piece {
+  background: radial-gradient(85% 42% at 50% 0%, rgba(250, 204, 21, 0.2) 0%, transparent 72%);
+}
+
+.bs-anime-sidebar-aura-demon-slayer {
+  background: radial-gradient(85% 42% at 50% 0%, rgba(34, 211, 238, 0.22) 0%, transparent 72%);
+}
+
+.bs-anime-sidebar-aura-jujutsu-kaisen {
+  background: radial-gradient(85% 44% at 50% 0%, rgba(168, 85, 247, 0.28) 0%, transparent 74%);
+}
+
+.bs-anime-sidebar-aura-chainsaw-man {
+  background: radial-gradient(85% 44% at 50% 0%, rgba(220, 38, 38, 0.28) 0%, transparent 74%);
+}
+
+.bs-anime-sidebar-aura-black-clover {
+  background: radial-gradient(85% 44% at 50% 0%, rgba(212, 175, 55, 0.24) 0%, transparent 74%);
+}
+
+.bs-anime-sidebar-aura-vinland-saga {
+  background: radial-gradient(85% 44% at 50% 0%, rgba(200, 155, 84, 0.22) 0%, transparent 74%);
+}
+
+.bs-anime-sidebar-aura-elfen-lied {
+  background: radial-gradient(85% 44% at 50% 0%, rgba(190, 18, 60, 0.24) 0%, transparent 74%);
+}
+
+/* ============================================================================
+   BLACK STREAM — Keyframes & GPU-Composited Motion Engine
+   ============================================================================ */
+
+@keyframes bs-fx-shimmer {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes bs-fx-sheen-sweep {
+  0% { transform: translate3d(-140%, 0, 0) skewX(-20deg); opacity: 0; }
+  20% { opacity: 0.7; }
+  50% { transform: translate3d(220%, 0, 0) skewX(-20deg); opacity: 0.55; }
+  55%, 100% { transform: translate3d(220%, 0, 0) skewX(-20deg); opacity: 0; }
+}
+
+@keyframes bs-fx-holo-foil {
+  0% { background-position: 0% 0%; }
+  50% { background-position: 100% 100%; }
+  100% { background-position: 0% 0%; }
+}
+
+/* Pure GPU translate3d seamless periodic horizontal glide (left -> right) */
+@keyframes bs-breeze-glide-right {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Single PS3 XMB-inspired central wave: seamless horizontal flow + subtle vertical breathing undulation */
+@keyframes bs-ps3-wave-glide {
+  0% {
+    transform: translate3d(-50%, 0px, 0);
+  }
+  50% {
+    transform: translate3d(-25%, -10px, 0);
+  }
+  100% {
+    transform: translate3d(0, 0px, 0);
+  }
+}
+
+@keyframes bs-ps3-wave-glide-alt {
+  0% {
+    transform: translate3d(-50%, 0px, 0);
+  }
+  50% {
+    transform: translate3d(-25%, 9px, 0);
+  }
+  100% {
+    transform: translate3d(0, 0px, 0);
+  }
+}
+
+/* Official Brand Mascot — Minimal Calm Seated Rest, Full-Body A/B Rise & Sit, Alert Pointing + White Eye Glow */
+@keyframes bs-mascot-rest-idle {
+  0%, 100% {
+    transform: translate3d(0, 0px, 0) scaleY(1) rotate(0deg);
+  }
+  32% {
+    transform: translate3d(0, -0.5px, 0) scaleY(1.015) rotate(1.1deg);
+  }
+  68% {
+    transform: translate3d(0, -0.4px, 0) scaleY(1.012) rotate(-1.1deg);
+  }
+}
+
+/* Rising Choreography A & B (identical smooth full-body stand-up without DOM remount) */
+@keyframes bs-mascot-rise-from-seat-a {
+  0% { opacity: 1; transform: translate3d(0, 0px, 0) scale(1) rotate(0deg); }
+  22% { opacity: 1; transform: translate3d(-0.8px, 2px, 0) scaleX(1.04) scaleY(0.94) rotate(-3deg); }
+  38% { opacity: 0; transform: translate3d(-1.2px, -1.5px, 0) scaleX(0.97) scaleY(1.03) rotate(-4.5deg); }
+  100% { opacity: 0; transform: translate3d(-1.2px, -1.5px, 0) scale(0.97); }
+}
+@keyframes bs-mascot-rise-from-seat-b {
+  0% { opacity: 1; transform: translate3d(0, 0px, 0) scale(1) rotate(0deg); }
+  22% { opacity: 1; transform: translate3d(-0.8px, 2px, 0) scaleX(1.04) scaleY(0.94) rotate(-3deg); }
+  38% { opacity: 0; transform: translate3d(-1.2px, -1.5px, 0) scaleX(0.97) scaleY(1.03) rotate(-4.5deg); }
+  100% { opacity: 0; transform: translate3d(-1.2px, -1.5px, 0) scale(0.97); }
+}
+
+@keyframes bs-mascot-rise-mid-a {
+  0%, 18% { opacity: 0; transform: translate3d(0, 5px, 0) scaleX(1.03) scaleY(0.9) rotate(-2.5deg); }
+  34% { opacity: 1; transform: translate3d(-0.5px, 2px, 0) scaleX(1.01) scaleY(0.96) rotate(-4deg); }
+  56% { opacity: 1; transform: translate3d(-0.9px, -2px, 0) scaleX(0.97) scaleY(1.04) rotate(-2.5deg); }
+  72%, 100% { opacity: 0; transform: translate3d(-0.9px, -2.5px, 0) scale(1); }
+}
+@keyframes bs-mascot-rise-mid-b {
+  0%, 18% { opacity: 0; transform: translate3d(0, 5px, 0) scaleX(1.03) scaleY(0.9) rotate(-2.5deg); }
+  34% { opacity: 1; transform: translate3d(-0.5px, 2px, 0) scaleX(1.01) scaleY(0.96) rotate(-4deg); }
+  56% { opacity: 1; transform: translate3d(-0.9px, -2px, 0) scaleX(0.97) scaleY(1.04) rotate(-2.5deg); }
+  72%, 100% { opacity: 0; transform: translate3d(-0.9px, -2.5px, 0) scale(1); }
+}
+
+@keyframes bs-mascot-rise-to-alert-a {
+  0%, 50% { opacity: 0; transform: translate3d(1.6px, 2.5px, 0) scaleX(0.97) scaleY(0.95) rotate(4deg); }
+  68% { opacity: 1; transform: translate3d(-1.4px, -2px, 0) scaleX(0.98) scaleY(1.03) rotate(-3.2deg); }
+  85% { opacity: 1; transform: translate3d(-0.3px, 0.7px, 0) scaleX(1.02) scaleY(0.98) rotate(-0.8deg); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+}
+@keyframes bs-mascot-rise-to-alert-b {
+  0%, 50% { opacity: 0; transform: translate3d(1.6px, 2.5px, 0) scaleX(0.97) scaleY(0.95) rotate(4deg); }
+  68% { opacity: 1; transform: translate3d(-1.4px, -2px, 0) scaleX(0.98) scaleY(1.03) rotate(-3.2deg); }
+  85% { opacity: 1; transform: translate3d(-0.3px, 0.7px, 0) scaleX(1.02) scaleY(0.98) rotate(-0.8deg); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+}
+
+/* Sitting Choreography A & B (identical smooth full-body return to seated without DOM remount) */
+@keyframes bs-mascot-sit-from-alert-a {
+  0% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+  24% { opacity: 1; transform: translate3d(0.8px, 1.8px, 0) scaleX(1.01) scaleY(0.97) rotate(3deg); }
+  40% { opacity: 0; transform: translate3d(0.8px, 4px, 0) scaleX(1.03) scaleY(0.93) rotate(4deg); }
+  100% { opacity: 0; transform: translate3d(0.8px, 4px, 0) scale(0.95); }
+}
+@keyframes bs-mascot-sit-from-alert-b {
+  0% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+  24% { opacity: 1; transform: translate3d(0.8px, 1.8px, 0) scaleX(1.01) scaleY(0.97) rotate(3deg); }
+  40% { opacity: 0; transform: translate3d(0.8px, 4px, 0) scaleX(1.03) scaleY(0.93) rotate(4deg); }
+  100% { opacity: 0; transform: translate3d(0.8px, 4px, 0) scale(0.95); }
+}
+
+@keyframes bs-mascot-sit-mid-a {
+  0%, 18% { opacity: 0; transform: translate3d(0, -1px, 0) scale(1); }
+  36% { opacity: 1; transform: translate3d(0, 1px, 0) scaleX(1.01) scaleY(0.98) rotate(2.5deg); }
+  60% { opacity: 1; transform: translate3d(0, 4.5px, 0) scaleX(1.04) scaleY(0.92) rotate(1.5deg); }
+  76%, 100% { opacity: 0; transform: translate3d(0, 6px, 0) scaleX(1.04) scaleY(0.9); }
+}
+@keyframes bs-mascot-sit-mid-b {
+  0%, 18% { opacity: 0; transform: translate3d(0, -1px, 0) scale(1); }
+  36% { opacity: 1; transform: translate3d(0, 1px, 0) scaleX(1.01) scaleY(0.98) rotate(2.5deg); }
+  60% { opacity: 1; transform: translate3d(0, 4.5px, 0) scaleX(1.04) scaleY(0.92) rotate(1.5deg); }
+  76%, 100% { opacity: 0; transform: translate3d(0, 6px, 0) scaleX(1.04) scaleY(0.9); }
+}
+
+@keyframes bs-mascot-sit-to-seat-a {
+  0%, 54% { opacity: 0; transform: translate3d(0, -3.5px, 0) scaleX(0.97) scaleY(1.04) rotate(1.5deg); }
+  74% { opacity: 1; transform: translate3d(0, 1.2px, 0) scaleX(1.04) scaleY(0.95) rotate(-0.8deg); }
+  88% { opacity: 1; transform: translate3d(0, -0.4px, 0) scaleX(0.995) scaleY(1.01) rotate(0.3deg); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+}
+@keyframes bs-mascot-sit-to-seat-b {
+  0%, 54% { opacity: 0; transform: translate3d(0, -3.5px, 0) scaleX(0.97) scaleY(1.04) rotate(1.5deg); }
+  74% { opacity: 1; transform: translate3d(0, 1.2px, 0) scaleX(1.04) scaleY(0.95) rotate(-0.8deg); }
+  88% { opacity: 1; transform: translate3d(0, -0.4px, 0) scaleX(0.995) scaleY(1.01) rotate(0.3deg); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+}
+
+/* Expressive Full-Body Alert Loop while unread notifications remain */
+@keyframes bs-mascot-alert-idle {
+  0%, 100% {
+    transform: translate3d(0, 0px, 0) rotate(0deg);
+  }
+  24% {
+    transform: translate3d(-1.4px, -1.5px, 0) rotate(-2.8deg);
+  }
+  46% {
+    transform: translate3d(0.2px, 0.4px, 0) rotate(0.8deg);
+  }
+  70% {
+    transform: translate3d(-1.1px, -1px, 0) rotate(-2.1deg);
+  }
+}
+
+@keyframes bs-mascot-alert-eye-pulse {
+  0%, 100% {
+    opacity: 0.72;
+  }
+  30% {
+    opacity: 1;
+  }
+  68% {
+    opacity: 0.88;
+  }
+}
+
+/* ============================================================================
+   ANIME 3D POP-OUT CHARACTER SCENES — 15 Articulated Full-Body Mini-Dioramas
+   All 15 characters fixed on right edge, projecting RIGHT-TO-LEFT, each with
+   complete body movement + signature FX + ~2.0s calm pause before restarting.
+   GPU-composited transform/opacity only; auto-paused offscreen/collapsed/video.
+   ============================================================================ */
+
+/* Scope SVG transform-box & will-change strictly to vector FX nodes so HTML portrait <img>s stay razor-sharp at native resolution */
+.bs-anime-fx svg * {
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+}
+
+.bs-anime-popout-stage {
+  filter: drop-shadow(0 5px 7px rgba(0, 0, 0, 0.72));
+  will-change: transform;
+}
+
+/* Pause GPU animations automatically when offscreen, collapsed, or tab backgrounded */
+[data-stage-visible="false"] .bs-anime-fx *,
+aside[aria-hidden="true"] .bs-anime-fx *,
+html[data-bs-page-hidden="true"] .bs-anime-fx * {
+  animation-play-state: paused !important;
+}
+
+.bs-3d-body {
+  transform-origin: center bottom;
+}
+
+.bs-3d-head {
+  transform-origin: center bottom;
+}
+
+.bs-3d-arm-front {
+  transform-origin: right top;
+}
+
+.bs-3d-arm-back {
+  transform-origin: left top;
+}
+
+.bs-3d-leg-front,
+.bs-3d-leg-back {
+  transform-origin: center top;
+}
+
+/* ==================== ONE PIECE (5 Characters) ==================== */
+
+/* 1. Luffy — 4.2s cycle (0-52% = 2.18s full-body lunge & rubber punch LEFT; 52-100% = 2.02s calm pause) */
+.bs-3d-body-luffy { animation: bs-body-luffy 4.2s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-3d-arm-front-luffy { animation: bs-arm-luffy 4.2s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-3d-leg-front-luffy { animation: bs-leg-lunge 4.2s ease-out infinite; }
+.bs-3d-shadow-luffy { animation: bs-shadow-lunge 4.2s ease-out infinite; }
+.bs-anim-luffy-arm {
+  transform-origin: right center;
+  animation: bs-luffy-punch 4.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+.bs-anim-luffy-impact {
+  animation: bs-luffy-burst 4.2s ease-out infinite;
+}
+
+@keyframes bs-body-luffy {
+  0%, 54%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  10% { transform: translate3d(2.5px, 2px, 0) rotate(7deg) scaleY(0.95); }
+  24% { transform: translate3d(-4px, -2px, 0) rotate(-11deg) scale(1.04); }
+  36% { transform: translate3d(-2.5px, 0, 0) rotate(-7deg); }
+  48% { transform: translate3d(1px, 0.5px, 0) rotate(2deg); }
+}
+
+@keyframes bs-arm-luffy {
+  0%, 52%, 100% { transform: rotate(0deg); }
+  10% { transform: rotate(34deg) translate3d(2px, -1px, 0); }
+  24% { transform: rotate(-28deg) translate3d(-4px, -2px, 0) scaleX(1.22); }
+  38% { transform: rotate(-18deg) translate3d(-2px, -1px, 0); }
+}
+
+@keyframes bs-luffy-punch {
+  0%, 14% { transform: translate3d(12px, 0, 0) scaleX(0.18); opacity: 0; }
+  20% { opacity: 1; }
+  28% { transform: translate3d(-2px, 0, 0) scaleX(1.08); opacity: 1; }
+  36% { transform: translate3d(0px, 0, 0) scaleX(0.96); opacity: 1; }
+  46% { transform: translate3d(10px, 0, 0) scaleX(0.22); opacity: 0.72; }
+  52%, 100% { transform: translate3d(14px, 0, 0) scaleX(0.14); opacity: 0; }
+}
+
+@keyframes bs-luffy-burst {
+  0%, 24% { transform: scale(0.35); opacity: 0; }
+  29% { transform: scale(1.22); opacity: 1; }
+  40%, 100% { transform: scale(1.42); opacity: 0; }
+}
+
+/* 2. Zoro — 4.3s cycle (0-53% = 2.28s Santoryu stance & 3-sword slashes LEFT; 53-100% = 2.02s calm pause) */
+.bs-3d-body-zoro { animation: bs-body-zoro 4.3s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-arm-front-zoro { animation: bs-arm-zoro 4.3s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-leg-front-zoro { animation: bs-leg-lunge 4.3s ease-out infinite; }
+.bs-3d-shadow-zoro { animation: bs-shadow-lunge 4.3s ease-out infinite; }
+.bs-anim-zoro-slash-1 { animation: bs-zoro-slash 4.3s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-anim-zoro-slash-2 { animation: bs-zoro-slash 4.3s cubic-bezier(0.16, 1, 0.3, 1) 0.14s infinite; }
+.bs-anim-zoro-slash-3 { animation: bs-zoro-slash 4.3s cubic-bezier(0.16, 1, 0.3, 1) 0.28s infinite; }
+
+@keyframes bs-body-zoro {
+  0%, 54%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  10% { transform: translate3d(2px, 3px, 0) rotate(8deg) scaleY(0.94); }
+  22% { transform: translate3d(-4px, -2px, 0) rotate(-12deg) scale(1.05); }
+  34% { transform: translate3d(-2px, 1px, 0) rotate(-6deg); }
+  46% { transform: translate3d(0, 0, 0) rotate(2deg); }
+}
+
+@keyframes bs-arm-zoro {
+  0%, 52%, 100% { transform: rotate(0deg); }
+  10% { transform: rotate(42deg); }
+  21% { transform: rotate(-48deg) translate3d(-3px, -2px, 0); }
+  32% { transform: rotate(28deg); }
+  42% { transform: rotate(-36deg); }
+}
+
+@keyframes bs-zoro-slash {
+  0%, 10% { transform: translate3d(18px, 6px, 0) scale(0.5); opacity: 0; }
+  21% { transform: translate3d(-4px, 0, 0) scale(1.06); opacity: 1; }
+  35% { transform: translate3d(-10px, -2px, 0) scale(1); opacity: 0.72; }
+  46%, 100% { transform: translate3d(-14px, -4px, 0) scale(0.92); opacity: 0; }
+}
+
+/* 3. Sanji — 3.9s cycle (0-49% = 1.91s blistering 6-kick Diable Jambe flurry LEFT; 49-100% = 1.99s calm pause) */
+.bs-3d-body-sanji { animation: bs-body-sanji 3.9s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-3d-leg-front-sanji { animation: bs-leg-sanji-flurry 3.9s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-leg-back-sanji { animation: bs-leg-sanji-pivot 3.9s ease-out infinite; }
+.bs-3d-shadow-sanji { animation: bs-shadow-hop 3.9s ease-out infinite; }
+.bs-anim-sanji-fire-trail {
+  transform-origin: right center;
+  animation: bs-sanji-fire-trail 3.9s ease-out infinite;
+}
+.bs-anim-sanji-kick-high {
+  transform-origin: right center;
+  animation: bs-sanji-kick-high 3.9s cubic-bezier(0.12, 0.9, 0.25, 1) infinite;
+}
+.bs-anim-sanji-kick-mid {
+  transform-origin: right center;
+  animation: bs-sanji-kick-mid 3.9s cubic-bezier(0.12, 0.9, 0.25, 1) infinite;
+}
+.bs-anim-sanji-kick-low {
+  transform-origin: right center;
+  animation: bs-sanji-kick-low 3.9s cubic-bezier(0.12, 0.9, 0.25, 1) infinite;
+}
+.bs-anim-sanji-impact {
+  animation: bs-sanji-sparks 3.9s ease-out infinite;
+}
+
+@keyframes bs-body-sanji {
+  0%, 50%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  7% { transform: translate3d(-2px, -3px, 0) rotate(12deg) scale(1.04); }
+  14% { transform: translate3d(-3px, -1px, 0) rotate(18deg) scale(1.05); }
+  21% { transform: translate3d(-2px, -3.5px, 0) rotate(10deg) scale(1.04); }
+  28% { transform: translate3d(-3.5px, -1px, 0) rotate(20deg) scale(1.06); }
+  36% { transform: translate3d(-2.5px, -3px, 0) rotate(14deg) scale(1.05); }
+  44% { transform: translate3d(0, 0.5px, 0) rotate(-3deg); }
+}
+
+@keyframes bs-leg-sanji-flurry {
+  0%, 49%, 100% { transform: rotate(0deg); }
+  7% { transform: rotate(74deg) translate3d(-4px, -4px, 0); }
+  13% { transform: rotate(42deg) translate3d(-3px, -2px, 0); }
+  19% { transform: rotate(84deg) translate3d(-5px, -5px, 0); }
+  26% { transform: rotate(52deg) translate3d(-3px, -2px, 0); }
+  33% { transform: rotate(78deg) translate3d(-4px, -4px, 0); }
+  40% { transform: rotate(48deg) translate3d(-3px, -2px, 0); }
+}
+
+@keyframes bs-leg-sanji-pivot {
+  0%, 49%, 100% { transform: rotate(0deg); }
+  12%, 38% { transform: rotate(-16deg) translate3d(1px, 1px, 0); }
+}
+
+@keyframes bs-sanji-fire-trail {
+  0%, 2% { transform: translate3d(14px, 0, 0) scaleX(0.35); opacity: 0; }
+  8% { transform: translate3d(0, 0, 0) scaleX(1.02); opacity: 0.88; }
+  24% { transform: translate3d(-3px, 0, 0) scaleX(1.08); opacity: 1; }
+  40% { transform: translate3d(-2px, 0, 0) scaleX(1.04); opacity: 0.88; }
+  49%, 100% { transform: translate3d(-6px, 0, 0) scaleX(0.9); opacity: 0; }
+}
+
+@keyframes bs-sanji-kick-high {
+  0%, 2% { transform: translate3d(18px, 6px, 0) scaleX(0.24) rotate(14deg); opacity: 0; }
+  6% { transform: translate3d(-4px, -1px, 0) scaleX(1.08) rotate(-4deg); opacity: 1; }
+  11% { transform: translate3d(6px, 2px, 0) scaleX(0.42) rotate(6deg); opacity: 0.35; }
+  14%, 22% { transform: translate3d(18px, 6px, 0) scaleX(0.22) rotate(14deg); opacity: 0; }
+  26% { transform: translate3d(-4px, -1.5px, 0) scaleX(1.1) rotate(-4deg); opacity: 1; }
+  31% { transform: translate3d(6px, 2px, 0) scaleX(0.42) rotate(6deg); opacity: 0.35; }
+  35%, 100% { transform: translate3d(18px, 6px, 0) scaleX(0.22) rotate(14deg); opacity: 0; }
+}
+
+@keyframes bs-sanji-kick-mid {
+  0%, 8% { transform: translate3d(18px, 0, 0) scaleX(0.22); opacity: 0; }
+  12% { transform: translate3d(-5px, 0, 0) scaleX(1.1); opacity: 1; }
+  17% { transform: translate3d(6px, 0, 0) scaleX(0.42); opacity: 0.35; }
+  20%, 28% { transform: translate3d(18px, 0, 0) scaleX(0.22); opacity: 0; }
+  32% { transform: translate3d(-5px, 0, 0) scaleX(1.12); opacity: 1; }
+  37% { transform: translate3d(6px, 0, 0) scaleX(0.42); opacity: 0.35; }
+  41%, 100% { transform: translate3d(18px, 0, 0) scaleX(0.22); opacity: 0; }
+}
+
+@keyframes bs-sanji-kick-low {
+  0%, 14% { transform: translate3d(18px, -6px, 0) scaleX(0.24) rotate(-14deg); opacity: 0; }
+  18% { transform: translate3d(-4px, 1px, 0) scaleX(1.08) rotate(4deg); opacity: 1; }
+  23% { transform: translate3d(6px, -2px, 0) scaleX(0.42) rotate(-6deg); opacity: 0.35; }
+  26%, 34% { transform: translate3d(18px, -6px, 0) scaleX(0.22) rotate(-14deg); opacity: 0; }
+  39% { transform: translate3d(-5px, 1.5px, 0) scaleX(1.12) rotate(4deg); opacity: 1; }
+  45% { transform: translate3d(2px, 0, 0) scaleX(0.68) rotate(-2deg); opacity: 0.45; }
+  49%, 100% { transform: translate3d(16px, -5px, 0) scaleX(0.22) rotate(-12deg); opacity: 0; }
+}
+
+@keyframes bs-sanji-sparks {
+  0%, 4% { transform: scale(0.45); opacity: 0; }
+  8% { transform: scale(1.18); opacity: 1; }
+  14% { transform: scale(1.24); opacity: 0.95; }
+  20% { transform: scale(1.18); opacity: 1; }
+  27% { transform: scale(1.28); opacity: 1; }
+  34% { transform: scale(1.3); opacity: 1; }
+  41% { transform: scale(1.36); opacity: 0.92; }
+  49%, 100% { transform: scale(1.52); opacity: 0; }
+}
+
+/* 4. Usopp — 5.0s cycle (0-60% = 3.0s comedic ghost encounter + full-body leap & tremble; 60-100% = 2.00s calm pause) */
+.bs-3d-body-usopp { animation: bs-body-usopp 5.0s ease-in-out infinite; }
+.bs-3d-arm-front-usopp { animation: bs-arm-usopp-panic 5.0s ease-in-out infinite; }
+.bs-3d-arm-back-usopp { animation: bs-arm-usopp-panic-b 5.0s ease-in-out infinite; }
+.bs-3d-leg-front-usopp { animation: bs-leg-usopp-jump 5.0s ease-in-out infinite; }
+.bs-3d-shadow-usopp { animation: bs-shadow-usopp 5.0s ease-in-out infinite; }
+.bs-anim-usopp-dread { animation: bs-usopp-dread-tint 5.0s ease-in-out infinite; }
+.bs-anim-usopp-ghost-move { animation: bs-usopp-ghost-creep 5.0s ease-in-out infinite; }
+.bs-anim-usopp-ghost-bob { animation: bs-usopp-ghost-float 1.15s ease-in-out infinite; }
+.bs-anim-usopp-shock { animation: bs-usopp-shock-pop 5.0s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-anim-usopp-fear { animation: bs-usopp-fear-tremble 5.0s ease-in-out infinite; }
+
+@keyframes bs-usopp-ghost-creep {
+  0% { transform: translate3d(-6px, 1px, 0) scale(0.84); opacity: 0; }
+  7% { transform: translate3d(0px, 0px, 0) scale(0.96); opacity: 0.95; }
+  30% { transform: translate3d(38px, -1px, 0) scale(1.02); opacity: 1; }
+  37% { transform: translate3d(42px, -2px, 0) scale(1.08); opacity: 1; }
+  50% { transform: translate3d(40px, -1px, 0) scale(1.04); opacity: 0.96; }
+  60%, 100% { transform: translate3d(32px, -5px, 0) scale(0.86); opacity: 0; }
+}
+
+@keyframes bs-usopp-ghost-float {
+  0%, 100% { transform: translate3d(0, -2.5px, 0) rotate(-3deg); }
+  50% { transform: translate3d(0, 2.5px, 0) rotate(3.5deg); }
+}
+
+@keyframes bs-body-usopp {
+  0%, 28%, 62%, 100% { transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+  32% { transform: translate3d(2px, -8px, 0) scale(1.06) rotate(9deg); }
+  36% { transform: translate3d(3px, 1px, 0) scale(0.95) rotate(-5deg); }
+  40% { transform: translate3d(1.4px, -1px, 0) scale(0.96) rotate(5deg); }
+  44% { transform: translate3d(3.2px, 0.8px, 0) scale(0.94) rotate(-5deg); }
+  48% { transform: translate3d(1.4px, -0.8px, 0) scale(0.96) rotate(4.5deg); }
+  52% { transform: translate3d(2.8px, 0.6px, 0) scale(0.95) rotate(-3.5deg); }
+  57% { transform: translate3d(0.8px, 0, 0) scale(0.99) rotate(1deg); }
+}
+
+@keyframes bs-arm-usopp-panic {
+  0%, 28%, 60%, 100% { transform: rotate(0deg); }
+  32% { transform: rotate(88deg) translate3d(2px, -3px, 0); }
+  40% { transform: rotate(62deg); }
+  48% { transform: rotate(82deg); }
+  55% { transform: rotate(30deg); }
+}
+
+@keyframes bs-arm-usopp-panic-b {
+  0%, 28%, 60%, 100% { transform: rotate(0deg); }
+  32% { transform: rotate(-84deg) translate3d(-2px, -3px, 0); }
+  42% { transform: rotate(-56deg); }
+  50% { transform: rotate(-76deg); }
+}
+
+@keyframes bs-leg-usopp-jump {
+  0%, 28%, 60%, 100% { transform: rotate(0deg); }
+  32% { transform: rotate(28deg) translate3d(-1px, -3px, 0); }
+  44% { transform: rotate(-10deg); }
+}
+
+@keyframes bs-shadow-usopp {
+  0%, 28%, 60%, 100% { transform: scale(1); opacity: 0.9; }
+  32% { transform: scale(0.62); opacity: 0.48; }
+  44% { transform: scale(0.92); opacity: 0.82; }
+}
+
+@keyframes bs-usopp-dread-tint {
+  0%, 29% { opacity: 0; }
+  34% { opacity: 0.72; }
+  52% { opacity: 0.62; }
+  60%, 100% { opacity: 0; }
+}
+
+@keyframes bs-usopp-shock-pop {
+  0%, 28% { transform: translate3d(0, 3px, 0) scale(0.35); opacity: 0; }
+  32% { transform: translate3d(0, -1px, 0) scale(1.22); opacity: 1; }
+  40% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.92; }
+  46%, 100% { transform: translate3d(0, -2px, 0) scale(0.82); opacity: 0; }
+}
+
+@keyframes bs-usopp-fear-tremble {
+  0%, 31% { transform: translate3d(0, -2px, 0) scale(0.75); opacity: 0; }
+  36% { transform: translate3d(-1px, 0px, 0) scale(1); opacity: 1; }
+  44% { transform: translate3d(1px, 1.8px, 0) scale(1.04); opacity: 1; }
+  52% { transform: translate3d(-1px, 2.8px, 0) scale(0.98); opacity: 0.88; }
+  60%, 100% { transform: translate3d(0, 4.5px, 0) scale(0.82); opacity: 0; }
+}
+
+/* 5. Chopper — 4.2s cycle (0-52% = 2.18s joyful full-body hop-dance + notes LEFT; 52-100% = 2.02s calm pause) */
+.bs-3d-body-chopper { animation: bs-body-chopper 4.2s ease-in-out infinite; }
+.bs-3d-arm-front-chopper { animation: bs-arm-chopper 4.2s ease-in-out infinite; }
+.bs-3d-arm-back-chopper { animation: bs-arm-chopper-b 4.2s ease-in-out infinite; }
+.bs-3d-leg-front-chopper { animation: bs-leg-chopper 4.2s ease-in-out infinite; }
+.bs-3d-shadow-chopper { animation: bs-shadow-hop 4.2s ease-in-out infinite; }
+.bs-anim-chopper-note-1 { animation: bs-chopper-note 4.2s ease-in-out infinite; }
+.bs-anim-chopper-note-2 { animation: bs-chopper-note 4.2s ease-in-out 0.25s infinite; }
+.bs-anim-chopper-note-3 { animation: bs-chopper-note 4.2s ease-in-out 0.5s infinite; }
+
+@keyframes bs-body-chopper {
+  0%, 52%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  10% { transform: translate3d(-2px, -6px, 0) rotate(-9deg) scale(1.05); }
+  20% { transform: translate3d(1px, 0.5px, 0) rotate(7deg); }
+  30% { transform: translate3d(-2px, -6.5px, 0) rotate(-8deg) scale(1.06); }
+  40% { transform: translate3d(1px, 0.5px, 0) rotate(6deg); }
+  48% { transform: translate3d(0, -1px, 0) rotate(-2deg); }
+}
+
+@keyframes bs-arm-chopper {
+  0%, 52%, 100% { transform: rotate(0deg); }
+  10%, 30% { transform: rotate(62deg); }
+  20%, 40% { transform: rotate(-22deg); }
+}
+
+@keyframes bs-arm-chopper-b {
+  0%, 52%, 100% { transform: rotate(0deg); }
+  10%, 30% { transform: rotate(-62deg); }
+  20%, 40% { transform: rotate(22deg); }
+}
+
+@keyframes bs-leg-chopper {
+  0%, 52%, 100% { transform: rotate(0deg); }
+  10%, 30% { transform: rotate(22deg); }
+  20%, 40% { transform: rotate(-16deg); }
+}
+
+@keyframes bs-chopper-note {
+  0%, 4% { transform: translate3d(4px, 4px, 0) scale(0.6); opacity: 0; }
+  18% { transform: translate3d(-2px, -4px, 0) scale(1.12); opacity: 1; }
+  36% { transform: translate3d(-6px, -7px, 0) scale(1.05); opacity: 0.92; }
+  48%, 100% { transform: translate3d(-10px, -10px, 0) scale(0.75); opacity: 0; }
+}
+
+/* ==================== DEMON SLAYER (5 Characters — ALL right-aligned, LEFTWARD, ~2s pause) ==================== */
+
+/* 6. Tanjiro — 4.4s cycle (0-54% = 2.38s Water Breathing full-body katana sweep LEFT; 54-100% = 2.02s calm pause) */
+.bs-3d-body-tanjiro { animation: bs-body-tanjiro 4.4s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-3d-arm-front-tanjiro { animation: bs-arm-zoro 4.4s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-3d-leg-front-tanjiro { animation: bs-leg-lunge 4.4s ease-out infinite; }
+.bs-3d-shadow-tanjiro { animation: bs-shadow-lunge 4.4s ease-out infinite; }
+.bs-anim-tanjiro-water {
+  transform-origin: right center;
+  animation: bs-tanjiro-flow 4.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes bs-body-tanjiro {
+  0%, 54%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  12% { transform: translate3d(2.5px, 2.5px, 0) rotate(8deg) scaleY(0.95); }
+  26% { transform: translate3d(-4.5px, -2.5px, 0) rotate(-13deg) scale(1.05); }
+  40% { transform: translate3d(-2px, 0, 0) rotate(-6deg); }
+}
+
+@keyframes bs-tanjiro-flow {
+  0%, 10% { transform: translate3d(16px, 5px, 0) scale(0.5); opacity: 0; }
+  22% { transform: translate3d(-2px, -1px, 0) scale(1.06); opacity: 1; }
+  38% { transform: translate3d(-8px, 1px, 0) scale(1); opacity: 0.78; }
+  52%, 100% { transform: translate3d(-14px, -2px, 0) scale(0.9); opacity: 0; }
+}
+
+/* 7. Nezuko — 4.3s cycle (0-53% = 2.28s graceful twirl/sway + pink sakura petals LEFT; 53-100% = 2.02s calm pause) */
+.bs-3d-body-nezuko { animation: bs-body-nezuko 4.3s ease-in-out infinite; }
+.bs-3d-arm-front-nezuko { animation: bs-arm-chopper 4.3s ease-in-out infinite; }
+.bs-3d-shadow-nezuko { animation: bs-shadow-hop 4.3s ease-in-out infinite; }
+.bs-anim-nezuko-petal-1 { animation: bs-sakura-drift-left 4.3s ease-in-out infinite; }
+.bs-anim-nezuko-petal-2 { animation: bs-sakura-drift-left 4.3s ease-in-out 0.28s infinite; }
+.bs-anim-nezuko-petal-3 { animation: bs-sakura-drift-left 4.3s ease-in-out 0.56s infinite; }
+
+@keyframes bs-body-nezuko {
+  0%, 54%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  14% { transform: translate3d(-2px, -4px, 0) rotate(-7deg) scale(1.04); }
+  28% { transform: translate3d(1px, -1.5px, 0) rotate(6deg) scale(1.03); }
+  42% { transform: translate3d(-1.5px, -3px, 0) rotate(-4deg); }
+}
+
+@keyframes bs-sakura-drift-left {
+  0%, 4% { transform: translate3d(10px, -4px, 0) rotate(14deg); opacity: 0; }
+  18% { opacity: 0.96; }
+  38% { opacity: 0.85; }
+  50%, 100% { transform: translate3d(-12px, 6px, 0) rotate(-26deg); opacity: 0; }
+}
+
+/* 8. Zenitsu — 4.1s cycle (0-51% = 2.09s deep iaido crouch -> Thunderclap & Flash LEFT; 51-100% = 2.01s calm pause) */
+.bs-3d-body-zenitsu { animation: bs-body-zenitsu 4.1s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-arm-front-zenitsu { animation: bs-arm-zenitsu 4.1s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-leg-front-zenitsu { animation: bs-leg-lunge 4.1s ease-out infinite; }
+.bs-3d-shadow-zenitsu { animation: bs-shadow-lunge 4.1s ease-out infinite; }
+.bs-anim-zenitsu-bolt {
+  transform-origin: right center;
+  animation: bs-zenitsu-flash 4.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes bs-body-zenitsu {
+  0%, 52%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  14% { transform: translate3d(1px, 5px, 0) rotate(-6deg) scaleY(0.88); }
+  22% { transform: translate3d(1.5px, 5.5px, 0) rotate(-8deg) scaleY(0.86); }
+  28% { transform: translate3d(-7px, -2px, 0) rotate(-18deg) scale(1.07); }
+  38% { transform: translate3d(-4px, 0, 0) rotate(-9deg); }
+}
+
+@keyframes bs-arm-zenitsu {
+  0%, 51%, 100% { transform: rotate(0deg); }
+  14%, 22% { transform: rotate(36deg) translate3d(3px, 2px, 0); }
+  28% { transform: rotate(-54deg) translate3d(-5px, -3px, 0); }
+}
+
+@keyframes bs-zenitsu-flash {
+  0%, 22% { transform: translate3d(14px, 0, 0) scaleX(0.32); opacity: 0; }
+  27% { transform: translate3d(-4px, 0, 0) scaleX(1.08); opacity: 1; }
+  32% { transform: translate3d(-2px, -1px, 0) scaleX(1); opacity: 0.45; }
+  37% { transform: translate3d(-6px, 1px, 0) scaleX(1.06); opacity: 1; }
+  49%, 100% { transform: translate3d(-12px, 0, 0) scaleX(0.82); opacity: 0; }
+}
+
+/* 9. Inosuke — 4.2s cycle (0-52% = 2.18s wild dual-blade pounce & X-slash LEFT; 52-100% = 2.02s calm pause) */
+.bs-3d-body-inosuke { animation: bs-body-inosuke 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-arm-front-inosuke { animation: bs-arm-zoro 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-arm-back-inosuke { animation: bs-arm-usopp-panic-b 4.2s ease-out infinite; }
+.bs-3d-leg-front-inosuke { animation: bs-leg-lunge 4.2s ease-out infinite; }
+.bs-3d-shadow-inosuke { animation: bs-shadow-hop 4.2s ease-out infinite; }
+.bs-anim-inosuke-x1 { animation: bs-inosuke-cut-a 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-anim-inosuke-x2 { animation: bs-inosuke-cut-b 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-anim-inosuke-clash { animation: bs-inosuke-spark 4.2s ease-out infinite; }
+
+@keyframes bs-body-inosuke {
+  0%, 52%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  10% { transform: translate3d(2px, 3px, 0) rotate(9deg); }
+  22% { transform: translate3d(-5px, -5px, 0) rotate(-14deg) scale(1.07); }
+  36% { transform: translate3d(-2px, 1px, 0) rotate(-7deg); }
+}
+
+@keyframes bs-inosuke-cut-a {
+  0%, 14% { transform: translate3d(12px, -8px, 0) scale(0.5); opacity: 0; }
+  25% { transform: translate3d(-3px, 2px, 0) scale(1.06); opacity: 1; }
+  44%, 100% { transform: translate3d(-8px, 4px, 0) scale(0.92); opacity: 0; }
+}
+
+@keyframes bs-inosuke-cut-b {
+  0%, 20% { transform: translate3d(12px, 8px, 0) scale(0.5); opacity: 0; }
+  31% { transform: translate3d(-3px, -2px, 0) scale(1.06); opacity: 1; }
+  49%, 100% { transform: translate3d(-8px, -4px, 0) scale(0.92); opacity: 0; }
+}
+
+@keyframes bs-inosuke-spark {
+  0%, 25% { transform: scale(0.35); opacity: 0; }
+  32% { transform: scale(1.26); opacity: 1; }
+  48%, 100% { transform: scale(1.55); opacity: 0; }
+}
+
+/* 10. Muzan — 4.5s cycle (0-55% = 2.48s ominous rise & crimson blood tendrils LEFT; 55-100% = 2.02s calm pause) */
+.bs-3d-body-muzan { animation: bs-body-ominous 4.5s ease-in-out infinite; }
+.bs-3d-arm-front-muzan { animation: bs-arm-command 4.5s ease-in-out infinite; }
+.bs-3d-shadow-muzan { animation: bs-shadow-levitate 4.5s ease-in-out infinite; }
+.bs-anim-muzan-ring-1 {
+  transform-origin: right center;
+  animation: bs-muzan-tendrils 4.5s ease-out infinite;
+}
+.bs-anim-muzan-ring-2 {
+  transform-origin: right center;
+  animation: bs-crimson-wave-left 4.5s ease-out infinite;
+}
+
+@keyframes bs-muzan-tendrils {
+  0%, 12% { transform: translate3d(16px, 0, 0) scaleX(0.2); opacity: 0; }
+  28% { transform: translate3d(-2px, 0, 0) scaleX(1.06); opacity: 1; }
+  44% { transform: translate3d(-4px, 0, 0) scaleX(1); opacity: 0.78; }
+  55%, 100% { transform: translate3d(-8px, 0, 0) scaleX(0.85); opacity: 0; }
+}
+
+@keyframes bs-crimson-wave-left {
+  0%, 14% { transform: translate3d(14px, 0, 0) scale(0.55); opacity: 0; }
+  30% { transform: translate3d(-2px, 0, 0) scale(1.05); opacity: 0.92; }
+  52%, 100% { transform: translate3d(-16px, 0, 0) scale(1.18); opacity: 0; }
+}
+
+/* ==================== JUJUTSU KAISEN (5 Characters — ALL right-aligned, LEFTWARD, ~2s pause) ==================== */
+
+/* 11. Yuji Itadori — 4.2s cycle (0-52% = 2.18s martial punch lunge + Black Flash LEFT; 52-100% = 2.02s calm pause) */
+.bs-3d-body-yuji { animation: bs-body-luffy 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-arm-front-yuji { animation: bs-arm-luffy 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
+.bs-3d-leg-front-yuji { animation: bs-leg-lunge 4.2s ease-out infinite; }
+.bs-3d-shadow-yuji { animation: bs-shadow-lunge 4.2s ease-out infinite; }
+.bs-anim-yuji-strike {
+  transform-origin: right center;
+  animation: bs-yuji-punch 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+.bs-anim-yuji-blackflash {
+  animation: bs-yuji-flash 4.2s ease-out infinite;
+}
+
+@keyframes bs-yuji-punch {
+  0%, 12% { transform: translate3d(14px, 0, 0) scaleX(0.32); opacity: 0; }
+  24% { transform: translate3d(-2px, 0, 0) scaleX(1.06); opacity: 1; }
+  38% { transform: translate3d(-5px, 0, 0) scaleX(1); opacity: 0.52; }
+  50%, 100% { transform: translate3d(-8px, 0, 0) scaleX(0.8); opacity: 0; }
+}
+
+@keyframes bs-yuji-flash {
+  0%, 22% { transform: scale(0.45); opacity: 0; }
+  28% { transform: scale(1.24); opacity: 1; }
+  34% { transform: scale(0.95); opacity: 0.38; }
+  40% { transform: scale(1.2); opacity: 1; }
+  51%, 100% { transform: scale(1.34); opacity: 0; }
+}
+
+/* 12. Megumi Fushiguro — 4.5s cycle (0-55% = 2.48s Ten Shadows hand-sign + wolf summon LEFT; 55-100% = 2.02s calm pause) */
+.bs-3d-body-megumi { animation: bs-body-megumi 4.5s ease-in-out infinite; }
+.bs-3d-arm-front-megumi { animation: bs-arm-command 4.5s ease-in-out infinite; }
+.bs-3d-arm-back-megumi { animation: bs-arm-megumi-sign 4.5s ease-in-out infinite; }
+.bs-anim-megumi-pool { animation: bs-megumi-pool 4.5s ease-in-out infinite; }
+.bs-anim-megumi-wolf {
+  transform-origin: center bottom;
+  animation: bs-megumi-summon 4.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes bs-body-megumi {
+  0%, 55%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  16%, 42% { transform: translate3d(-2px, 1.5px, 0) rotate(-5deg) scaleY(0.97); }
+}
+
+@keyframes bs-arm-megumi-sign {
+  0%, 55%, 100% { transform: rotate(0deg); }
+  16%, 42% { transform: rotate(-48deg) translate3d(-5px, -2px, 0); }
+}
+
+@keyframes bs-megumi-pool {
+  0%, 55%, 100% { transform: scaleX(0.45); opacity: 0; }
+  12%, 44% { transform: scaleX(1.06); opacity: 0.96; }
+}
+
+@keyframes bs-megumi-summon {
+  0%, 10% { transform: translate3d(6px, 18px, 0) scaleY(0.35); opacity: 0; }
+  24% { transform: translate3d(-2px, -1px, 0) scaleY(1.06); opacity: 1; }
+  42% { transform: translate3d(-6px, 0px, 0) scaleY(1); opacity: 0.94; }
+  54%, 100% { transform: translate3d(-8px, 16px, 0) scaleY(0.38); opacity: 0; }
+}
+
+/* 13. Nobara Kugisaki — 4.3s cycle (0-53% = 2.28s hammer swing + cursed nails LEFT -> Resonance; 53-100% = 2.02s calm pause) */
+.bs-3d-body-nobara { animation: bs-body-zoro 4.3s ease-in-out infinite; }
+.bs-3d-arm-front-nobara { animation: bs-arm-nobara 4.3s ease-in-out infinite; }
+.bs-3d-leg-front-nobara { animation: bs-leg-lunge 4.3s ease-out infinite; }
+.bs-anim-nobara-hammer {
+  transform-origin: bottom right;
+  animation: bs-nobara-swing 4.3s ease-in-out infinite;
+}
+.bs-anim-nobara-nails { animation: bs-nobara-nails 4.3s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-anim-nobara-impact { animation: bs-nobara-resonance 4.3s ease-out infinite; }
+
+@keyframes bs-arm-nobara {
+  0%, 52%, 100% { transform: rotate(0deg); }
+  12% { transform: rotate(48deg); }
+  22% { transform: rotate(-38deg) translate3d(-3px, -1px, 0); }
+  36% { transform: rotate(-16deg); }
+}
+
+@keyframes bs-nobara-swing {
+  0%, 8%, 44%, 100% { transform: rotate(18deg); opacity: 0; }
+  14% { transform: rotate(34deg); opacity: 1; }
+  22% { transform: rotate(-24deg); opacity: 1; }
+  34% { transform: rotate(-8deg); opacity: 0.78; }
+}
+
+@keyframes bs-nobara-nails {
+  0%, 18% { transform: translate3d(6px, 0, 0); opacity: 0; }
+  23% { transform: translate3d(-2px, 0, 0); opacity: 1; }
+  39% { transform: translate3d(-38px, 0, 0); opacity: 1; }
+  45%, 100% { transform: translate3d(-44px, 0, 0); opacity: 0; }
+}
+
+@keyframes bs-nobara-resonance {
+  0%, 35% { transform: scale(0.35); opacity: 0; }
+  42% { transform: scale(1.26); opacity: 1; }
+  53%, 100% { transform: scale(1.55); opacity: 0; }
+}
+
+/* 14. Satoru Gojo — 4.6s cycle (0-56% = 2.58s levitation + Hollow Purple Vazio Roxo LEFT; 56-100% = 2.02s calm pause) */
+.bs-3d-body-gojo { animation: bs-body-gojo 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-3d-arm-front-gojo { animation: bs-arm-command 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-3d-shadow-gojo { animation: bs-shadow-levitate 4.6s ease-in-out infinite; }
+.bs-anim-gojo-blue { animation: bs-gojo-merge-blue 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-anim-gojo-red { animation: bs-gojo-merge-red 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.bs-anim-gojo-beam {
+  transform-origin: right center;
+  animation: bs-gojo-trail 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+.bs-anim-gojo-purple { animation: bs-gojo-hollow-purple 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+
+@keyframes bs-body-gojo {
+  0%, 56%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  16% { transform: translate3d(-1px, -5.5px, 0) rotate(-3deg) scale(1.04); }
+  36% { transform: translate3d(1.5px, -6.5px, 0) rotate(4deg) scale(1.06); }
+  48% { transform: translate3d(0, -2px, 0) rotate(0deg); }
+}
+
+@keyframes bs-gojo-merge-blue {
+  0%, 4% { transform: translate3d(4px, -7px, 0) scale(0.6); opacity: 0; }
+  12% { transform: translate3d(0px, -2px, 0) scale(1.1); opacity: 1; }
+  20%, 100% { transform: translate3d(-2px, 6px, 0) scale(0.4); opacity: 0; }
+}
+
+@keyframes bs-gojo-merge-red {
+  0%, 4% { transform: translate3d(4px, 7px, 0) scale(0.6); opacity: 0; }
+  12% { transform: translate3d(0px, 2px, 0) scale(1.1); opacity: 1; }
+  20%, 100% { transform: translate3d(-2px, -6px, 0) scale(0.4); opacity: 0; }
+}
+
+@keyframes bs-gojo-trail {
+  0%, 19% { transform: scaleX(0.08); opacity: 0; }
+  36% { transform: scaleX(1); opacity: 0.92; }
+  48% { transform: scaleX(1); opacity: 0.28; }
+  56%, 100% { transform: scaleX(0.1); opacity: 0; }
+}
+
+@keyframes bs-gojo-hollow-purple {
+  0%, 15% { transform: translate3d(0px, 0, 0) scale(0.22); opacity: 0; }
+  22% { transform: translate3d(-2px, 0, 0) scale(0.95); opacity: 1; }
+  28% { transform: translate3d(-6px, 0, 0) scale(1.12); opacity: 1; }
+  46% { transform: translate3d(-50px, 0, 0) scale(1.18); opacity: 1; }
+  55%, 100% { transform: translate3d(-56px, 0, 0) scale(0.7); opacity: 0; }
+}
+
+/* 15. Sukuna — 4.4s cycle (0-54% = 2.38s sinister stance + crimson Dismantle slashes LEFT; 54-100% = 2.02s calm pause) */
+.bs-3d-body-sukuna { animation: bs-body-ominous 4.4s ease-in-out infinite; }
+.bs-3d-head-sukuna { animation: bs-head-sukuna 4.4s ease-in-out infinite; }
+.bs-3d-arm-front-sukuna { animation: bs-arm-command 4.4s ease-in-out infinite; }
+.bs-3d-shadow-sukuna { animation: bs-shadow-levitate 4.4s ease-in-out infinite; }
+.bs-anim-sukuna-aura {
+  transform-origin: right center;
+  animation: bs-crimson-wave-left 4.4s ease-out infinite;
+}
+.bs-anim-sukuna-slashes { animation: bs-sukuna-glint 4.4s ease-out infinite; }
+
+@keyframes bs-head-sukuna {
+  0%, 54%, 100% { transform: rotate(0deg); }
+  16% { transform: rotate(-9deg); }
+  30% { transform: rotate(7deg); }
+  42% { transform: rotate(-4deg); }
+}
+
+@keyframes bs-sukuna-glint {
+  0%, 16% { transform: translate3d(10px, 0, 0) scale(0.65); opacity: 0; }
+  26% { transform: translate3d(-2px, 0, 0) scale(1.12); opacity: 1; }
+  44%, 100% { transform: translate3d(-8px, 0, 0) scale(1.22); opacity: 0; }
+}
+
+/* Shared full-body articulated helper keyframes (all end by ~52% leaving ~2s calm rest!) */
+@keyframes bs-body-ominous {
+  0%, 55%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  18% { transform: translate3d(-1.5px, -4px, 0) scale(1.05); }
+  38% { transform: translate3d(-2px, -3px, 0) scale(1.04); }
+}
+
+@keyframes bs-arm-command {
+  0%, 54%, 100% { transform: rotate(0deg); }
+  16%, 40% { transform: rotate(-36deg) translate3d(-3px, -2px, 0); }
+}
+
+@keyframes bs-leg-lunge {
+  0%, 52%, 100% { transform: rotate(0deg); }
+  12% { transform: rotate(-14deg); }
+  24% { transform: rotate(28deg) translate3d(-2px, -1px, 0); }
+  38% { transform: rotate(12deg); }
+}
+
+@keyframes bs-shadow-lunge {
+  0%, 52%, 100% { transform: translate3d(0, 0, 0) scaleX(1); opacity: 0.9; }
+  24% { transform: translate3d(-4px, 0, 0) scaleX(1.18); opacity: 0.72; }
+}
+
+@keyframes bs-shadow-hop {
+  0%, 52%, 100% { transform: scale(1); opacity: 0.9; }
+  10%, 30% { transform: scale(0.68); opacity: 0.5; }
+  20%, 40% { transform: scale(1.05); opacity: 0.92; }
+}
+
+@keyframes bs-shadow-levitate {
+  0%, 55%, 100% { transform: scale(1); opacity: 0.9; }
+  18%, 38% { transform: scale(0.72); opacity: 0.54; }
+}
+
+/* Shared GPU-composited breathing glow (used by anime sidebar edge auras) */
+@keyframes bs-neon-breathe {
+  0%, 100% { opacity: 0.24; }
+  50% { opacity: 0.96; }
+}
+
+/* Shared Cyberpunk horizontal energy runner */
+@keyframes bs-edge-runner {
+  0% { transform: translate3d(-120%, 0, 0); opacity: 0; }
+  15% { opacity: 0.95; }
+  85% { opacity: 0.9; }
+  100% { transform: translate3d(240%, 0, 0); opacity: 0; }
+}
+
+/* ============================================================================
+   SIDEBAR 3D TACTILE BOXES (Início=Red, Transmissões=Blue, Personalização=Purple,
+   Perfil/Criar conta=Green, Configurações=Graphite)
+   ============================================================================ */
+
+.bs-sidebar-item {
+  --bs-item-rgb: 220, 38, 38;
+  --bs-item-glow: 0.65;
+  position: relative;
+  overflow: hidden;
+  transform-style: preserve-3d;
+  background:
+    linear-gradient(155deg, rgba(var(--bs-item-rgb), 0.2) 0%, rgba(16, 15, 21, 0.92) 56%, rgba(var(--bs-item-rgb), 0.1) 100%);
+  border-color: rgba(var(--bs-item-rgb), 0.36);
+  box-shadow:
+    0 3px 0 rgba(var(--bs-item-rgb), 0.28),
+    0 8px 18px rgba(0, 0, 0, 0.56),
+    0 0 calc(14px * var(--bs-item-glow)) rgba(var(--bs-item-rgb), calc(0.16 * var(--bs-item-glow))),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.6);
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.bs-sidebar-item::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  background: linear-gradient(
+    110deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.14) 45%,
+    rgba(var(--bs-item-rgb), 0.24) 55%,
+    transparent 100%
+  );
+  transform: translate3d(-140%, 0, 0) skewX(-20deg);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.bs-sidebar-item[data-active="true"] {
+  background:
+    linear-gradient(145deg, rgba(var(--bs-item-rgb), 0.38) 0%, rgba(18, 16, 24, 0.9) 62%, rgba(var(--bs-item-rgb), 0.22) 100%);
+  border-color: rgba(var(--bs-item-rgb), 0.85);
+  box-shadow:
+    0 4px 0 rgba(var(--bs-item-rgb), 0.5),
+    0 12px 24px rgba(0, 0, 0, 0.68),
+    0 0 calc(24px * max(0.35, var(--bs-item-glow))) rgba(var(--bs-item-rgb), calc(0.38 * max(0.4, var(--bs-item-glow)))),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    inset 0 0 12px rgba(var(--bs-item-rgb), 0.22);
+}
+
+.bs-sidebar-item[data-active="true"]::before {
+  animation: bs-fx-sheen-sweep var(--bs-fx-anim-duration) ease-in-out infinite;
+}
+
+.bs-sidebar-item:hover {
+  transform: translateY(-2px);
+  background:
+    linear-gradient(145deg, rgba(var(--bs-item-rgb), 0.32) 0%, rgba(20, 18, 28, 0.92) 60%, rgba(var(--bs-item-rgb), 0.18) 100%);
+  border-color: rgba(var(--bs-item-rgb), 0.72);
+  box-shadow:
+    0 5px 0 rgba(var(--bs-item-rgb), 0.44),
+    0 14px 26px rgba(0, 0, 0, 0.7),
+    0 0 calc(20px * max(0.3, var(--bs-item-glow))) rgba(var(--bs-item-rgb), calc(0.3 * max(0.35, var(--bs-item-glow)))),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.bs-sidebar-item:hover::before {
+  animation: bs-fx-sheen-sweep 1.8s ease-in-out;
+}
+
+.bs-sidebar-item:active {
+  transform: translateY(2px);
+  box-shadow:
+    0 1px 0 rgba(var(--bs-item-rgb), 0.38),
+    0 4px 10px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* Sidebar boxes inherit each curated visual style while keeping --bs-item-rgb color identity */
+
+/* 2. Holográfico (Preserved) */
+html[data-bs-fx-sidebar="holographic"] .bs-sidebar-item,
+[data-bs-fx="holographic"] .bs-sidebar-item {
+  background:
+    linear-gradient(125deg,
+      rgba(var(--bs-item-rgb), 0.34) 0%,
+      rgba(56, 189, 248, 0.26) 35%,
+      rgba(236, 72, 153, 0.26) 70%,
+      rgba(var(--bs-item-rgb), 0.34) 100%),
+    rgba(12, 11, 18, 0.88);
+  background-size: 240% 240%;
+  animation: bs-fx-holo-foil var(--bs-fx-anim-duration) ease infinite;
+  border-color: rgba(var(--bs-item-rgb), 0.68);
+}
+
+/* 3. Cyberpunk — High-contrast asphalt black + cyber yellow #FCEE0A & cyan accent */
+html[data-bs-fx-sidebar="cyberpunk"] .bs-sidebar-item,
+[data-bs-fx="cyberpunk"] .bs-sidebar-item {
+  background:
+    repeating-linear-gradient(135deg, rgba(252, 238, 10, 0.04) 0px, rgba(252, 238, 10, 0.04) 1px, transparent 1px, transparent 9px),
+    linear-gradient(135deg, rgba(252, 238, 10, 0.14) 0%, rgba(8, 8, 12, 0.96) 54%, rgba(0, 240, 255, 0.1) 100%);
+  border-color: rgba(252, 238, 10, 0.74);
+  box-shadow:
+    -2px 0 0 rgba(252, 238, 10, 0.88),
+    2px 0 0 rgba(0, 240, 255, 0.52),
+    0 6px 18px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(252, 238, 10, 0.3);
+}
+
+html[data-bs-fx-sidebar="cyberpunk"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="cyberpunk"] .bs-sidebar-item[data-active="true"] {
+  background:
+    linear-gradient(135deg, rgba(252, 238, 10, 0.24) 0%, rgba(12, 11, 14, 0.96) 58%, rgba(0, 240, 255, 0.16) 100%);
+  border-color: rgba(252, 238, 10, 0.95);
+  box-shadow:
+    -3px 0 0 #fcee0a,
+    2px 0 0 rgba(0, 240, 255, 0.75),
+    0 0 calc(18px * var(--bs-fx-glow)) rgba(252, 238, 10, 0.34),
+    0 10px 22px rgba(0, 0, 0, 0.86);
+}
+
+/* Shared Anime Sidebar Layout — Full unobstructed menu labels (zero truncation) */
+html[data-bs-fx-sidebar="one-piece"] aside.bs-fx-sidebar nav,
+html[data-bs-fx-sidebar="chainsaw-man"] aside.bs-fx-sidebar nav,
+html[data-bs-fx-sidebar="demon-slayer"] aside.bs-fx-sidebar nav,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] aside.bs-fx-sidebar nav,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar nav,
+html[data-bs-fx-sidebar="vinland-saga"] aside.bs-fx-sidebar nav,
+html[data-bs-fx-sidebar="cyberpunk"] aside.bs-fx-sidebar nav,
+html[data-bs-fx-sidebar="elfen-lied"] aside.bs-fx-sidebar nav {
+  padding-left: 0.625rem;
+  padding-right: 0.625rem;
+  padding-top: 1.25rem;
+}
+
+html[data-bs-fx-sidebar="one-piece"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item,
+html[data-bs-fx-sidebar="chainsaw-man"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item,
+html[data-bs-fx-sidebar="demon-slayer"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item,
+html[data-bs-fx-sidebar="vinland-saga"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item,
+html[data-bs-fx-sidebar="cyberpunk"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item,
+html[data-bs-fx-sidebar="elfen-lied"] aside.bs-fx-sidebar nav > .bs-sidebar-item + .bs-sidebar-item {
+  margin-top: 0.625rem;
+}
+
+html[data-bs-fx-sidebar="one-piece"] aside.bs-fx-sidebar .bs-sidebar-item,
+html[data-bs-fx-sidebar="chainsaw-man"] aside.bs-fx-sidebar .bs-sidebar-item,
+html[data-bs-fx-sidebar="demon-slayer"] aside.bs-fx-sidebar .bs-sidebar-item,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] aside.bs-fx-sidebar .bs-sidebar-item,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar .bs-sidebar-item,
+html[data-bs-fx-sidebar="vinland-saga"] aside.bs-fx-sidebar .bs-sidebar-item,
+html[data-bs-fx-sidebar="cyberpunk"] aside.bs-fx-sidebar .bs-sidebar-item,
+html[data-bs-fx-sidebar="elfen-lied"] aside.bs-fx-sidebar .bs-sidebar-item {
+  overflow: hidden;
+  transform-style: flat;
+  min-height: 54px;
+  padding-left: 0.7rem;
+  padding-right: 0.5rem;
+  font-size: 0.84rem;
+  justify-content: flex-start;
+  gap: 0.45rem;
+}
+
+/* Keep anime sidebar items flat across both live sidebar and preview cards so overflow:hidden never forces 3D offscreen flattening */
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item,
+[data-bs-fx="one-piece"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-sidebar-item,
+[data-bs-fx="chainsaw-man"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="demon-slayer"] .bs-sidebar-item,
+[data-bs-fx="demon-slayer"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-sidebar-item,
+[data-bs-fx="jujutsu-kaisen"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item,
+[data-bs-fx="black-clover"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="vinland-saga"] .bs-sidebar-item,
+[data-bs-fx="vinland-saga"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="cyberpunk"] .bs-sidebar-item,
+[data-bs-fx="cyberpunk"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="elfen-lied"] .bs-sidebar-item,
+[data-bs-fx="elfen-lied"] .bs-sidebar-item {
+  transform-style: flat;
+}
+
+html[data-bs-fx-sidebar="one-piece"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center,
+html[data-bs-fx-sidebar="chainsaw-man"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center,
+html[data-bs-fx-sidebar="demon-slayer"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center,
+html[data-bs-fx-sidebar="vinland-saga"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center,
+html[data-bs-fx-sidebar="cyberpunk"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center,
+html[data-bs-fx-sidebar="elfen-lied"] aside.bs-fx-sidebar .bs-sidebar-item > span.flex.items-center {
+  gap: 0.5rem;
+  max-width: none;
+  overflow: visible;
+}
+
+/* Pixel-locked razor-sharp portrait rendering across all anime themes:
+   Portrait <img> bitmaps remain at exact 1:1 native pixel alignment (zero scale/rotateY/rotateX/perspective/filter blur),
+   while 3D volumetric depth, specular rim lighting, bottom aura glow, and character-matched SVG perimeter FX animate cleanly on decoupled layers. */
+.bs-op-ref-stage {
+  contain: layout paint;
+}
+
+.bs-op-ref-char-img {
+  image-rendering: auto;
+  transform: none;
+}
+
+.bs-op-ref-rim-pulse {
+  contain: layout paint;
+  will-change: opacity;
+  animation: bs-op-ref-breathe 4.4s ease-in-out infinite;
+}
+
+@keyframes bs-op-ref-breathe {
+  0%, 54%, 100% { opacity: 0.42; }
+  26% { opacity: 0.92; }
+  42% { opacity: 0.68; }
+}
+
+/* Kimetsu no Yaiba (Demon Slayer) & Black Clover — Crisp unwarped portrait stage with decoupled 3D volumetric depth & edge FX */
+.bs-ds-3d-stage {
+  contain: layout paint;
+}
+
+.bs-ds-3d-char-card {
+  transform: none;
+}
+
+.bs-bc-asta-3d-card {
+  transform: none;
+  padding: 1px 2px 1px 0;
+}
+
+.bs-ds-3d-depth-pulse {
+  animation: bs-ds-3d-parallax 4.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.bs-bc-3d-depth-pulse {
+  animation: bs-bc-asta-3d-parallax 4.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes bs-bc-asta-3d-parallax {
+  0%, 58%, 100% { opacity: 0.38; }
+  26% { opacity: 0.94; }
+  44% { opacity: 0.64; }
+}
+
+/* Vinland Saga & Chainsaw Man — Pixel-locked HD portrait stage (zero transform/scale/filter blur during 3D animations) */
+.bs-vs-hd-3d-stage {
+  contain: layout paint;
+}
+
+.bs-vs-hd-3d-card {
+  transform: none;
+}
+
+.bs-vs-hd-portrait-img {
+  image-rendering: auto;
+  transform: none;
+}
+
+.bs-vs-hd-3d-depth-pulse {
+  animation: bs-vs-hd-3d-parallax 4.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes bs-vs-hd-3d-parallax {
+  0%, 56%, 100% { opacity: 0.4; }
+  26% { opacity: 0.92; }
+  42% { opacity: 0.66; }
+}
+
+.bs-ds-3d-gloss {
+  background: linear-gradient(
+    115deg,
+    transparent 26%,
+    rgba(255, 255, 255, 0.16) 49%,
+    rgba(255, 255, 255, 0.04) 58%,
+    transparent 74%
+  );
+  transform: translate3d(-120%, 0, 0);
+  animation: bs-ds-3d-sheen 4.6s ease-in-out infinite;
+}
+
+.bs-ds-fx-water-wave {
+  transform-origin: right bottom;
+  animation: bs-ds-fx-wave-flow 4.2s ease-in-out infinite;
+}
+
+.bs-ds-fx-thunder-spark {
+  transform-origin: center center;
+  animation: bs-ds-fx-thunder-pulse 4.0s ease-in-out infinite;
+}
+
+.bs-ds-fx-butterfly-1 {
+  transform-origin: center center;
+  animation: bs-ds-fx-bf-float-1 4.4s ease-in-out infinite;
+}
+
+.bs-ds-fx-butterfly-2 {
+  transform-origin: center center;
+  animation: bs-ds-fx-bf-float-2 4.4s ease-in-out infinite;
+}
+
+.bs-ds-fx-nezuko-petal {
+  transform-origin: center bottom;
+  animation: bs-ds-fx-petal-rise 4.3s ease-in-out infinite;
+}
+
+.bs-ds-fx-inosuke-glint {
+  transform-origin: center center;
+  animation: bs-ds-fx-blade-glint 4.1s ease-in-out infinite;
+}
+
+@keyframes bs-ds-3d-parallax {
+  0%, 58%, 100% { opacity: 0.4; }
+  26% { opacity: 0.96; }
+  44% { opacity: 0.66; }
+}
+
+@keyframes bs-ds-3d-sheen {
+  0%, 16%, 56%, 100% { transform: translate3d(-125%, 0, 0); opacity: 0; }
+  28% { opacity: 0.5; }
+  46% { transform: translate3d(135%, 0, 0); opacity: 0; }
+}
+
+@keyframes bs-ds-fx-wave-flow {
+  0%, 56%, 100% { transform: translate3d(6px, 2px, 0) scale(0.95); opacity: 0.35; }
+  26% { transform: translate3d(-3px, -1px, 0) scale(1.05); opacity: 0.96; }
+  44% { transform: translate3d(-1px, 0, 0) scale(1.01); opacity: 0.72; }
+}
+
+@keyframes bs-ds-fx-thunder-pulse {
+  0%, 14%, 52%, 100% { opacity: 0.18; transform: scale(0.96); }
+  22% { opacity: 1; transform: scale(1.05) translate3d(-1px, -1px, 0); }
+  30% { opacity: 0.38; transform: scale(0.98); }
+  38% { opacity: 0.95; transform: scale(1.04) translate3d(-2px, 0, 0); }
+}
+
+@keyframes bs-ds-fx-bf-float-1 {
+  0%, 60%, 100% { transform: translate3d(3px, 2px, 0) rotate(-6deg) scale(0.94); opacity: 0.48; }
+  28% { transform: translate3d(-3px, -3px, 0) rotate(8deg) scale(1.08); opacity: 1; }
+  46% { transform: translate3d(-1px, -1px, 0) rotate(2deg) scale(1); opacity: 0.8; }
+}
+
+@keyframes bs-ds-fx-bf-float-2 {
+  0%, 56%, 100% { transform: translate3d(2px, -2px, 0) rotate(6deg) scale(0.9); opacity: 0.36; }
+  32% { transform: translate3d(-4px, 2px, 0) rotate(-10deg) scale(1.06); opacity: 0.95; }
+  48% { transform: translate3d(-2px, 0, 0) rotate(-3deg) scale(0.98); opacity: 0.68; }
+}
+
+@keyframes bs-ds-fx-petal-rise {
+  0%, 58%, 100% { transform: translate3d(2px, 4px, 0) rotate(0deg); opacity: 0.32; }
+  28% { transform: translate3d(-3px, -3px, 0) rotate(-12deg); opacity: 0.98; }
+  46% { transform: translate3d(-1px, -1px, 0) rotate(-5deg); opacity: 0.72; }
+}
+
+@keyframes bs-ds-fx-blade-glint {
+  0%, 16%, 54%, 100% { transform: translate3d(5px, 0, 0) scale(0.9); opacity: 0.2; }
+  28% { transform: translate3d(-2px, -1px, 0) scale(1.06); opacity: 0.96; }
+  42% { transform: translate3d(-1px, 1px, 0) scale(1.01); opacity: 0.64; }
+}
+
+/* Black Clover — 3D Magical Perimeter FX (Anti-Magic, Wind, Water, Dark Slash, Floral Light) */
+.bs-bc-fx-antimagic {
+  transform-origin: right bottom;
+  animation: bs-bc-antimagic-surge 4.0s ease-in-out infinite;
+}
+
+.bs-bc-fx-wind {
+  transform-origin: right center;
+  animation: bs-bc-wind-spiral 4.3s ease-in-out infinite;
+}
+
+.bs-bc-fx-water {
+  transform-origin: right bottom;
+  animation: bs-ds-fx-wave-flow 4.2s ease-in-out infinite;
+}
+
+.bs-bc-fx-darkslash {
+  transform-origin: center center;
+  animation: bs-bc-dark-rift 4.4s ease-in-out infinite;
+}
+
+.bs-bc-fx-flora {
+  transform-origin: center bottom;
+  animation: bs-ds-fx-petal-rise 4.5s ease-in-out infinite;
+}
+
+@keyframes bs-bc-antimagic-surge {
+  0%, 16%, 56%, 100% { transform: translate3d(4px, 1px, 0) scale(0.94); opacity: 0.28; }
+  26% { transform: translate3d(-3px, -1px, 0) scale(1.06); opacity: 1; }
+  36% { transform: translate3d(-1px, 0, 0) scale(0.99); opacity: 0.54; }
+  45% { transform: translate3d(-2px, -1px, 0) scale(1.04); opacity: 0.94; }
+}
+
+@keyframes bs-bc-wind-spiral {
+  0%, 58%, 100% { transform: translate3d(6px, 0, 0) rotate(-3deg) scale(0.94); opacity: 0.34; }
+  28% { transform: translate3d(-4px, -2px, 0) rotate(4deg) scale(1.06); opacity: 0.96; }
+  46% { transform: translate3d(-1px, 0, 0) rotate(1deg) scale(1.01); opacity: 0.72; }
+}
+
+@keyframes bs-bc-dark-rift {
+  0%, 14%, 56%, 100% { transform: translate3d(3px, 1px, 0) scale(0.92); opacity: 0.24; }
+  28% { transform: translate3d(-3px, -1px, 0) scale(1.07); opacity: 0.98; }
+  44% { transform: translate3d(-1px, 0, 0) scale(1.01); opacity: 0.68; }
+}
+
+/* Chainsaw Man — Bespoke 3D character-matched perimeter FX strictly around the right-aligned portraits */
+.bs-csm-fx-chainsaw {
+  animation: bs-bc-antimagic-surge 4.2s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+.bs-csm-fx-blood {
+  animation: bs-bc-dark-rift 4.1s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+.bs-csm-fx-curse {
+  animation: bs-ds-fx-wave-flow 4.4s ease-in-out infinite;
+  transform-origin: 78% 52%;
+}
+
+.bs-csm-fx-control {
+  animation: bs-csm-control-pulse 4.6s ease-in-out infinite;
+  transform-origin: 76% 50%;
+}
+
+.bs-csm-fx-hunter {
+  animation: bs-ds-fx-blade-glint 4.3s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+@keyframes bs-csm-control-pulse {
+  0%, 100% { transform: translate3d(2px, 0, 0) scale(0.95); opacity: 0.36; }
+  42% { transform: translate3d(-2px, -1px, 0) scale(1.05); opacity: 0.96; }
+  66% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.68; }
+}
+
+/* Vinland Saga — Bespoke 3D Nordic/historical character-matched perimeter FX strictly around the right-aligned portraits */
+.bs-vs-fx-daggers {
+  animation: bs-ds-fx-blade-glint 4.1s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+.bs-vs-fx-ashen {
+  animation: bs-vs-nordic-drift 4.3s ease-in-out infinite;
+  transform-origin: 76% 50%;
+}
+
+.bs-vs-fx-frost {
+  animation: bs-ds-fx-wave-flow 4.5s ease-in-out infinite;
+  transform-origin: 78% 52%;
+}
+
+.bs-vs-fx-wind {
+  animation: bs-vs-nordic-drift 4.6s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+.bs-vs-fx-axe {
+  animation: bs-bc-antimagic-surge 4.2s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+@keyframes bs-vs-nordic-drift {
+  0%, 100% { transform: translate3d(3px, 0, 0) scale(0.95); opacity: 0.38; }
+  40% { transform: translate3d(-2.5px, -1px, 0) scale(1.04); opacity: 0.94; }
+  68% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.66; }
+}
+
+/* Cyberpunk: Edgerunners — Bespoke 3D Night City perimeter FX strictly along outer/lower rim */
+.bs-cp-fx-sandevistan {
+  animation: bs-ds-fx-blade-glint 4.0s ease-in-out infinite;
+  transform-origin: 74% 52%;
+}
+
+.bs-cp-fx-netrun {
+  animation: bs-vs-nordic-drift 4.3s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+.bs-cp-fx-sparks {
+  animation: bs-bc-antimagic-surge 3.9s ease-in-out infinite;
+  transform-origin: 76% 50%;
+}
+
+.bs-cp-fx-chrome {
+  animation: bs-vs-nordic-drift 4.4s ease-in-out infinite;
+  transform-origin: 76% 52%;
+}
+
+.bs-cp-fx-grid {
+  animation: bs-ds-fx-wave-flow 4.5s ease-in-out infinite;
+  transform-origin: 78% 52%;
+}
+
+/* 4. One Piece — 3D Grand Line Nautical Squares with Golden-Ocean Bevels over Sidebar Artwork
+   Eliminate Chromium backdrop-filter, fixed translateX(0), and hover/active subpixel translateY GPU raster blur
+   so all 5 character portraits stay pixel-sharp both statically and throughout 3D tactile transitions. */
+html[data-bs-fx-sidebar="one-piece"] .bs-fx-sidebar,
+[data-bs-fx="one-piece"].bs-fx-sidebar {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-bs-fx-sidebar="one-piece"] aside.bs-fx-sidebar[aria-hidden="false"] {
+  transform: none;
+}
+
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item,
+[data-bs-fx="one-piece"] .bs-sidebar-item {
+  background: linear-gradient(155deg, rgba(12, 34, 68, 0.84) 0%, rgba(5, 14, 30, 0.92) 60%, rgba(16, 42, 78, 0.84) 100%);
+  border-color: rgba(250, 204, 21, 0.56);
+  color: #f8fafc;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  transition:
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow:
+    0 3px 0 rgba(180, 128, 12, 0.55),
+    0 9px 18px rgba(0, 0, 0, 0.78),
+    0 0 calc(16px * var(--bs-fx-glow)) rgba(56, 189, 248, calc(0.32 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(254, 240, 138, 0.42),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.72);
+}
+
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item:hover,
+[data-bs-fx="one-piece"] .bs-sidebar-item:hover {
+  transform: none;
+  border-color: rgba(253, 224, 71, 0.96);
+  box-shadow:
+    0 5px 0 rgba(202, 138, 4, 0.82),
+    0 14px 26px rgba(0, 0, 0, 0.88),
+    0 0 calc(24px * var(--bs-fx-glow)) rgba(250, 204, 21, 0.44),
+    inset 0 1px 0 rgba(254, 249, 195, 0.7);
+}
+
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item:active,
+[data-bs-fx="one-piece"] .bs-sidebar-item:active {
+  transform: none;
+  box-shadow:
+    0 1px 0 rgba(180, 128, 12, 0.65),
+    0 5px 12px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(254, 240, 138, 0.38);
+}
+
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="one-piece"] .bs-sidebar-item[data-active="true"] {
+  border-color: rgba(250, 204, 21, 0.96);
+  box-shadow:
+    0 4px 0 rgba(217, 119, 6, 0.75),
+    0 12px 24px rgba(0, 0, 0, 0.86),
+    0 0 calc(22px * var(--bs-fx-glow)) rgba(250, 204, 21, 0.42),
+    inset 0 1px 0 rgba(254, 249, 195, 0.65);
+}
+
+/* 5. Chainsaw Man — Obsidian Black, Blood Crimson & Dark Steel 3D Character Rectangles */
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-sidebar-item,
+[data-bs-fx="chainsaw-man"] .bs-sidebar-item {
+  background: linear-gradient(155deg, rgba(20, 7, 10, 0.92) 0%, rgba(7, 5, 7, 0.96) 56%, rgba(36, 9, 14, 0.9) 100%);
+  border: 1.5px solid rgba(220, 38, 38, 0.72);
+  color: #f8fafc;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.98);
+  box-shadow:
+    0 3px 0 rgba(127, 29, 29, 0.78),
+    0 10px 20px rgba(0, 0, 0, 0.88),
+    0 0 calc(15px * var(--bs-fx-glow)) rgba(220, 38, 38, calc(0.32 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(254, 202, 202, 0.28),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.86);
+}
+
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="chainsaw-man"] .bs-sidebar-item[data-active="true"] {
+  background: linear-gradient(155deg, rgba(36, 8, 12, 0.95) 0%, rgba(10, 5, 8, 0.98) 54%, rgba(56, 10, 16, 0.92) 100%);
+  border: 1.5px solid #ef4444;
+  box-shadow:
+    0 4px 0 rgba(153, 27, 27, 0.9),
+    0 12px 24px rgba(0, 0, 0, 0.92),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(239, 68, 68, calc(0.42 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(254, 202, 202, 0.44),
+    inset 0 -1px 0 rgba(127, 29, 29, 0.72);
+}
+
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-sidebar-item:hover,
+[data-bs-fx="chainsaw-man"] .bs-sidebar-item:hover {
+  border-color: #f87171;
+  box-shadow:
+    0 4px 0 rgba(153, 27, 27, 0.84),
+    0 12px 24px rgba(0, 0, 0, 0.92),
+    0 0 calc(18px * var(--bs-fx-glow)) rgba(220, 38, 38, calc(0.38 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(254, 202, 202, 0.36);
+}
+
+/* 6. Demon Slayer — Moonlit Wisteria & Water-Breathing 3D Squares */
+html[data-bs-fx-sidebar="demon-slayer"] .bs-sidebar-item,
+[data-bs-fx="demon-slayer"] .bs-sidebar-item {
+  background: linear-gradient(155deg, rgba(14, 24, 46, 0.84) 0%, rgba(7, 9, 22, 0.93) 58%, rgba(28, 16, 46, 0.84) 100%);
+  border-color: rgba(34, 211, 238, 0.6);
+  color: #f8fafc;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 3px 0 rgba(8, 145, 178, 0.56),
+    0 9px 18px rgba(0, 0, 0, 0.8),
+    0 0 calc(16px * var(--bs-fx-glow)) rgba(34, 211, 238, calc(0.34 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(165, 243, 252, 0.44),
+    inset 0 -1px 0 rgba(192, 132, 252, 0.3);
+}
+
+html[data-bs-fx-sidebar="demon-slayer"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="demon-slayer"] .bs-sidebar-item[data-active="true"] {
+  border-color: rgba(192, 132, 252, 0.94);
+  box-shadow:
+    0 4px 0 rgba(34, 211, 238, 0.72),
+    0 12px 24px rgba(0, 0, 0, 0.86),
+    0 0 calc(22px * var(--bs-fx-glow)) rgba(192, 132, 252, 0.46),
+    inset 0 1px 0 rgba(224, 242, 254, 0.66);
+}
+
+/* 7. Jujutsu Kaisen — Dark Cursed Energy & Hollow Purple 3D Squares */
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-sidebar-item,
+[data-bs-fx="jujutsu-kaisen"] .bs-sidebar-item {
+  background: linear-gradient(155deg, rgba(28, 10, 48, 0.84) 0%, rgba(8, 5, 18, 0.94) 56%, rgba(42, 10, 24, 0.82) 100%);
+  border-color: rgba(168, 85, 247, 0.68);
+  color: #faf5ff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 3px 0 rgba(126, 34, 206, 0.65),
+    0 10px 20px rgba(0, 0, 0, 0.84),
+    0 0 calc(18px * var(--bs-fx-glow)) rgba(168, 85, 247, calc(0.42 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(240, 171, 252, 0.46),
+    inset 0 -1px 0 rgba(239, 68, 68, 0.32);
+}
+
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="jujutsu-kaisen"] .bs-sidebar-item[data-active="true"] {
+  border-color: rgba(216, 180, 254, 0.96);
+  box-shadow:
+    0 4px 0 rgba(168, 85, 247, 0.82),
+    0 12px 24px rgba(0, 0, 0, 0.9),
+    0 0 calc(26px * var(--bs-fx-glow)) rgba(168, 85, 247, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.62);
+}
+
+/* Keep all 7 anime sidebar squares free of generic diagonal sheen so character portraits stay razor-sharp */
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item::before,
+[data-bs-fx="one-piece"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item:hover::before,
+[data-bs-fx="one-piece"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="one-piece"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="one-piece"] .bs-sidebar-item[data-active="true"]::before,
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-sidebar-item::before,
+[data-bs-fx="chainsaw-man"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-sidebar-item:hover::before,
+[data-bs-fx="chainsaw-man"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="chainsaw-man"] .bs-sidebar-item[data-active="true"]::before,
+html[data-bs-fx-sidebar="demon-slayer"] .bs-sidebar-item::before,
+[data-bs-fx="demon-slayer"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="demon-slayer"] .bs-sidebar-item:hover::before,
+[data-bs-fx="demon-slayer"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="demon-slayer"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="demon-slayer"] .bs-sidebar-item[data-active="true"]::before,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-sidebar-item::before,
+[data-bs-fx="jujutsu-kaisen"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-sidebar-item:hover::before,
+[data-bs-fx="jujutsu-kaisen"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="jujutsu-kaisen"] .bs-sidebar-item[data-active="true"]::before,
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item::before,
+[data-bs-fx="black-clover"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item:hover::before,
+[data-bs-fx="black-clover"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="black-clover"] .bs-sidebar-item[data-active="true"]::before,
+html[data-bs-fx-sidebar="vinland-saga"] .bs-sidebar-item::before,
+[data-bs-fx="vinland-saga"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="vinland-saga"] .bs-sidebar-item:hover::before,
+[data-bs-fx="vinland-saga"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="vinland-saga"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="vinland-saga"] .bs-sidebar-item[data-active="true"]::before,
+html[data-bs-fx-sidebar="cyberpunk"] .bs-sidebar-item::before,
+[data-bs-fx="cyberpunk"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="cyberpunk"] .bs-sidebar-item:hover::before,
+[data-bs-fx="cyberpunk"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="cyberpunk"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="cyberpunk"] .bs-sidebar-item[data-active="true"]::before,
+html[data-bs-fx-sidebar="elfen-lied"] .bs-sidebar-item::before,
+[data-bs-fx="elfen-lied"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="elfen-lied"] .bs-sidebar-item:hover::before,
+[data-bs-fx="elfen-lied"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="elfen-lied"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="elfen-lied"] .bs-sidebar-item[data-active="true"]::before {
+  content: none !important;
+  animation: none !important;
+}
+
+/* 8. Luxo Dourado — Obsidian velvet + brushed 24k gold bevel */
+html[data-bs-fx-sidebar="luxury-gold"] .bs-sidebar-item,
+[data-bs-fx="luxury-gold"] .bs-sidebar-item {
+  background:
+    repeating-linear-gradient(135deg, rgba(243, 217, 139, 0.03) 0px, rgba(243, 217, 139, 0.03) 1px, transparent 1px, transparent 6px),
+    linear-gradient(155deg, rgba(212, 175, 55, 0.2) 0%, rgba(10, 8, 5, 0.96) 55%, rgba(243, 217, 139, 0.15) 100%);
+  border-color: rgba(212, 175, 55, 0.74);
+  box-shadow:
+    0 3px 0 rgba(140, 106, 26, 0.65),
+    0 10px 22px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(254, 243, 199, 0.46),
+    inset 0 0 0 1px rgba(212, 175, 55, 0.16);
+}
+
+/* 9. BLACK CLOVER — Standardized Black Bulls Metallic Gold Borders across all 5 menu items */
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item,
+[data-bs-fx="black-clover"] .bs-sidebar-item,
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="black-clover"] .bs-sidebar-item[data-active="true"] {
+  background: linear-gradient(
+    155deg,
+    rgba(29, 15, 13, 0.92) 0%,
+    rgba(13, 8, 8, 0.96) 58%,
+    rgba(31, 23, 15, 0.9) 100%
+  );
+  border: 1.5px solid #d4b97c;
+  color: #f8f4e8;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 2px 0 rgba(129, 110, 79, 0.72),
+    0 8px 18px rgba(0, 0, 0, 0.84),
+    inset 0 1px 0 rgba(245, 229, 184, 0.56),
+    inset 0 -1px 0 rgba(129, 110, 79, 0.46),
+    inset 0 0 0 1px rgba(222, 199, 141, 0.16);
+}
+
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item:hover,
+[data-bs-fx="black-clover"] .bs-sidebar-item:hover {
+  background: linear-gradient(
+    155deg,
+    rgba(38, 21, 16, 0.94) 0%,
+    rgba(16, 10, 9, 0.96) 58%,
+    rgba(42, 32, 20, 0.92) 100%
+  );
+  border: 1.5px solid #dec78d;
+  box-shadow:
+    0 3px 0 rgba(145, 123, 84, 0.78),
+    0 10px 22px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(248, 236, 198, 0.64),
+    inset 0 -1px 0 rgba(145, 123, 84, 0.5),
+    inset 0 0 0 1px rgba(222, 199, 141, 0.24);
+}
+
+html[data-bs-fx-sidebar="black-clover"] .bs-sidebar-item:active,
+[data-bs-fx="black-clover"] .bs-sidebar-item:active {
+  border: 1.5px solid #d4b97c;
+  box-shadow:
+    0 1px 0 rgba(129, 110, 79, 0.72),
+    0 4px 10px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(245, 229, 184, 0.48),
+    inset 0 -1px 0 rgba(129, 110, 79, 0.42);
+}
+
+/* 11. BLACK SMOKE — Pure crisp white hairline borders + internal horizontal breeze layer + obsidian 3D bevel */
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item,
+[data-bs-fx="black-smoke"] .bs-sidebar-item {
+  transform-style: flat;
+  background-color: #060608;
+  background-image:
+    linear-gradient(122deg, rgba(255, 255, 255, 0.06) 0%, transparent 44%, rgba(255, 255, 255, 0.04) 76%, transparent 100%),
+    linear-gradient(160deg, rgba(16, 16, 20, 0.92) 0%, rgba(5, 5, 7, 0.96) 58%, rgba(12, 12, 16, 0.94) 100%);
+  border-color: rgba(255, 255, 255, 0.42);
+  color: #f4f6f9;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94);
+  box-shadow:
+    0 2px 0 rgba(255, 255, 255, 0.16),
+    0 5px 0 rgba(8, 8, 12, 0.92),
+    0 12px 22px rgba(0, 0, 0, 0.84),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.8);
+  transition:
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Disable generic sheen pseudo-element on BLACK SMOKE sidebar items so the dedicated horizontal breeze stage stays clean */
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item::before,
+[data-bs-fx="black-smoke"] .bs-sidebar-item::before,
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item:hover::before,
+[data-bs-fx="black-smoke"] .bs-sidebar-item:hover::before,
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item[data-active="true"]::before,
+[data-bs-fx="black-smoke"] .bs-sidebar-item[data-active="true"]::before {
+  content: none !important;
+  animation: none !important;
+}
+
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item:hover,
+[data-bs-fx="black-smoke"] .bs-sidebar-item:hover {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.72);
+  color: #ffffff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 3px 0 rgba(255, 255, 255, 0.24),
+    0 6px 0 rgba(8, 8, 12, 0.94),
+    0 15px 26px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(255, 255, 255, 0.5),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.82);
+}
+
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item:hover .bs-smoke-item-wave,
+[data-bs-fx="black-smoke"] .bs-sidebar-item:hover .bs-smoke-item-wave,
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item[data-active="true"] .bs-smoke-item-wave,
+[data-bs-fx="black-smoke"] .bs-sidebar-item[data-active="true"] .bs-smoke-item-wave {
+  opacity: 0.96;
+}
+
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="black-smoke"] .bs-sidebar-item[data-active="true"] {
+  background-color: #09090c;
+  background-image:
+    linear-gradient(125deg, rgba(255, 255, 255, 0.11) 0%, transparent 50%, rgba(255, 255, 255, 0.06) 100%),
+    linear-gradient(155deg, rgba(22, 22, 28, 0.95) 0%, rgba(7, 7, 10, 0.98) 54%, rgba(16, 16, 22, 0.95) 100%);
+  border-color: rgba(255, 255, 255, 0.82);
+  color: #f5ebd8;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 3px 0 rgba(255, 255, 255, 0.26),
+    0 6px 0 rgba(8, 8, 12, 0.96),
+    0 14px 26px rgba(0, 0, 0, 0.9),
+    inset 0 1px 0 rgba(255, 255, 255, 0.58),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.78);
+}
+
+html[data-bs-fx-sidebar="black-smoke"] .bs-sidebar-item[data-active="true"] svg,
+[data-bs-fx="black-smoke"] .bs-sidebar-item[data-active="true"] svg {
+  color: #e6d3b3 !important;
+}
+
+/* 12. Vinland Saga — Charcoal Black, Forged Steel, Aged Wood & Antique Bronze 3D Character Rectangles */
+html[data-bs-fx-sidebar="vinland-saga"] .bs-sidebar-item,
+[data-bs-fx="vinland-saga"] .bs-sidebar-item {
+  background: linear-gradient(
+    155deg,
+    rgba(28, 22, 17, 0.92) 0%,
+    rgba(12, 13, 16, 0.96) 56%,
+    rgba(35, 26, 19, 0.9) 100%
+  );
+  border: 1.5px solid rgba(200, 155, 84, 0.64);
+  color: #f3ede0;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 3px 0 rgba(74, 53, 32, 0.8),
+    0 10px 20px rgba(0, 0, 0, 0.88),
+    0 0 calc(14px * var(--bs-fx-glow)) rgba(200, 155, 84, calc(0.24 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(226, 232, 240, 0.24),
+    inset 0 -1px 0 rgba(10, 11, 14, 0.86);
+}
+
+html[data-bs-fx-sidebar="vinland-saga"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="vinland-saga"] .bs-sidebar-item[data-active="true"] {
+  background: linear-gradient(
+    155deg,
+    rgba(42, 31, 22, 0.95) 0%,
+    rgba(15, 17, 21, 0.98) 54%,
+    rgba(50, 36, 24, 0.92) 100%
+  );
+  border: 1.5px solid #c89b54;
+  color: #faf4e6;
+  box-shadow:
+    0 4px 0 rgba(120, 81, 52, 0.88),
+    0 12px 24px rgba(0, 0, 0, 0.92),
+    0 0 calc(18px * var(--bs-fx-glow)) rgba(200, 155, 84, calc(0.34 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(245, 229, 184, 0.44),
+    inset 0 -1px 0 rgba(74, 53, 32, 0.72);
+}
+
+html[data-bs-fx-sidebar="vinland-saga"] .bs-sidebar-item:hover,
+[data-bs-fx="vinland-saga"] .bs-sidebar-item:hover {
+  border-color: #dec084;
+  box-shadow:
+    0 4px 0 rgba(100, 71, 44, 0.84),
+    0 12px 24px rgba(0, 0, 0, 0.92),
+    0 0 calc(16px * var(--bs-fx-glow)) rgba(200, 155, 84, calc(0.30 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(245, 229, 184, 0.36);
+}
+
+/* 13. Elfen Lied — Obsidian Black, Deep Carmine, Porcelain White & Soft Rose 3D Character Rectangles */
+html[data-bs-fx-sidebar="elfen-lied"] .bs-sidebar-item,
+[data-bs-fx="elfen-lied"] .bs-sidebar-item {
+  background: linear-gradient(
+    155deg,
+    rgba(24, 9, 14, 0.94) 0%,
+    rgba(9, 6, 8, 0.97) 56%,
+    rgba(32, 10, 18, 0.92) 100%
+  );
+  border: 1.5px solid rgba(190, 18, 60, 0.62);
+  color: #f8f4f5;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 3px 0 rgba(76, 5, 25, 0.86),
+    0 10px 20px rgba(0, 0, 0, 0.9),
+    0 0 calc(14px * var(--bs-fx-glow)) rgba(190, 18, 60, calc(0.26 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(255, 228, 230, 0.24),
+    inset 0 -1px 0 rgba(7, 4, 6, 0.88);
+}
+
+html[data-bs-fx-sidebar="elfen-lied"] .bs-sidebar-item[data-active="true"],
+[data-bs-fx="elfen-lied"] .bs-sidebar-item[data-active="true"] {
+  background: linear-gradient(
+    155deg,
+    rgba(42, 11, 21, 0.96) 0%,
+    rgba(12, 7, 10, 0.98) 54%,
+    rgba(52, 13, 25, 0.94) 100%
+  );
+  border: 1.5px solid #e11d48;
+  color: #ffffff;
+  box-shadow:
+    0 4px 0 rgba(136, 19, 55, 0.9),
+    0 12px 24px rgba(0, 0, 0, 0.94),
+    0 0 calc(18px * var(--bs-fx-glow)) rgba(190, 18, 60, calc(0.38 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(255, 228, 230, 0.44),
+    inset 0 -1px 0 rgba(76, 5, 25, 0.78);
+}
+
+html[data-bs-fx-sidebar="elfen-lied"] .bs-sidebar-item:hover,
+[data-bs-fx="elfen-lied"] .bs-sidebar-item:hover {
+  border-color: #fda4af;
+  box-shadow:
+    0 4px 0 rgba(114, 15, 45, 0.86),
+    0 12px 24px rgba(0, 0, 0, 0.94),
+    0 0 calc(16px * var(--bs-fx-glow)) rgba(225, 29, 72, calc(0.32 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(255, 241, 242, 0.36);
+}
+
+/* ============================================================================
+   BLACK STREAM — Curated 12 Visual Effect Styles Engine
+   ============================================================================ */
+
+/* Shared geometry tokens when a non-default style is active */
+html:not([data-bs-fx-panels="default"]) .bs-fx-panel,
+html:not([data-bs-fx-floating="default"]) .bs-fx-floating,
+html:not([data-bs-fx-mini="default"]) .bs-fx-mini,
+html:not([data-bs-fx-dialogs="default"]) .bs-fx-dialog,
+html:not([data-bs-fx-player="default"]) .bs-fx-player,
+html:not([data-bs-fx-chat="default"]) .bs-fx-chat,
+html:not([data-bs-fx-buttons="default"]) .bs-fx-btn {
+  border-width: var(--bs-fx-border-w);
+  border-radius: var(--bs-fx-radius);
+}
+
+html:not([data-bs-fx-borders="default"]) .bs-fx-border {
+  border-width: var(--bs-fx-border-w);
+  border-radius: var(--bs-fx-radius);
+}
+
+/* Layered default positioning/clipping so Tailwind utilities (overflow-y-auto on modals, overflow-visible on dropdown cards) ALWAYS win */
+@layer components {
+  [data-bs-fx]:not([data-bs-fx="default"]),
+  html:not([data-bs-fx-panels="default"]) .bs-fx-panel,
+  html:not([data-bs-fx-dialogs="default"]) .bs-fx-dialog,
+  html:not([data-bs-fx-player="default"]) .bs-fx-player,
+  html:not([data-bs-fx-chat="default"]) .bs-fx-chat,
+  html:not([data-bs-fx-buttons="default"]) .bs-fx-btn {
+    position: relative;
+    overflow: hidden;
+    transition:
+      transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  html:not([data-bs-fx-floating="default"]) .bs-fx-floating,
+  html:not([data-bs-fx-mini="default"]) .bs-fx-mini {
+    overflow: hidden;
+    transition:
+      box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+
+/* ----------------------------------------------------------------------------
+   2. Holográfico (Preserved intact)
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="holographic"],
+html[data-bs-fx-panels="holographic"] .bs-fx-panel,
+html[data-bs-fx-floating="holographic"] .bs-fx-floating,
+html[data-bs-fx-mini="holographic"] .bs-fx-mini,
+html[data-bs-fx-dialogs="holographic"] .bs-fx-dialog,
+html[data-bs-fx-player="holographic"] .bs-fx-player,
+html[data-bs-fx-chat="holographic"] .bs-fx-chat,
+html[data-bs-fx-sidebar="holographic"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="holographic"] .bs-fx-btn {
+  background:
+    linear-gradient(125deg,
+      rgba(34, 211, 238, 0.28) 0%,
+      rgba(168, 85, 247, 0.3) 26%,
+      rgba(236, 72, 153, 0.28) 52%,
+      rgba(250, 204, 21, 0.2) 76%,
+      rgba(56, 189, 248, 0.28) 100%),
+    rgba(10, 10, 18, var(--bs-fx-panel-alpha));
+  background-size: 300% 300%;
+  animation: bs-fx-holo-foil var(--bs-fx-anim-duration) ease infinite;
+  border-color: rgba(192, 132, 252, 0.68);
+  box-shadow:
+    0 2px 0 rgba(168, 85, 247, 0.32),
+    0 calc(14px * var(--bs-fx-shadow)) calc(32px * var(--bs-fx-shadow)) rgba(0, 0, 0, 0.76),
+    0 0 calc(22px * var(--bs-fx-glow)) rgba(56, 189, 248, calc(0.38 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(255, 255, 255, 0.4),
+    inset 0 -1px 0 rgba(236, 72, 153, 0.26);
+}
+
+[data-bs-fx="holographic"]::before,
+html[data-bs-fx-panels="holographic"] .bs-fx-panel::before,
+html[data-bs-fx-buttons="holographic"] .bs-fx-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 50%;
+  background: linear-gradient(115deg, transparent 0%, rgba(255, 255, 255, 0.22) 45%, rgba(56, 189, 248, 0.26) 55%, transparent 100%);
+  animation: bs-fx-sheen-sweep var(--bs-fx-anim-duration) ease-in-out infinite;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* ----------------------------------------------------------------------------
+   3. Cyberpunk — Night-City High-Contrast Black & Cyber Yellow (#FCEE0A) + Tech Cyan
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="cyberpunk"],
+html[data-bs-fx-panels="cyberpunk"] .bs-fx-panel,
+html[data-bs-fx-floating="cyberpunk"] .bs-fx-floating,
+html[data-bs-fx-mini="cyberpunk"] .bs-fx-mini,
+html[data-bs-fx-dialogs="cyberpunk"] .bs-fx-dialog,
+html[data-bs-fx-player="cyberpunk"] .bs-fx-player,
+html[data-bs-fx-chat="cyberpunk"] .bs-fx-chat,
+html[data-bs-fx-sidebar="cyberpunk"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="cyberpunk"] .bs-fx-btn {
+  background-color: #07070a;
+  background-image:
+    linear-gradient(135deg, rgba(252, 238, 10, 0.24) 0%, rgba(252, 238, 10, 0.24) 6px, transparent 6px),
+    linear-gradient(315deg, rgba(0, 240, 255, 0.22) 0%, rgba(0, 240, 255, 0.22) 6px, transparent 6px),
+    repeating-linear-gradient(0deg, rgba(252, 238, 10, 0.028) 0px, rgba(252, 238, 10, 0.028) 1px, transparent 1px, transparent 4px),
+    repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.02) 0px, rgba(255, 255, 255, 0.02) 1px, transparent 1px, transparent 14px),
+    linear-gradient(150deg, rgba(252, 238, 10, 0.1) 0%, rgba(7, 7, 10, 0.96) 44%, rgba(12, 11, 16, 0.97) 78%, rgba(0, 240, 255, 0.09) 100%);
+  border-color: rgba(252, 238, 10, 0.84);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.5) 0 rgba(252, 238, 10, 0.62),
+    -2px 0 0 rgba(252, 238, 10, 0.45),
+    2px 0 0 rgba(0, 240, 255, 0.48),
+    0 calc(14px * var(--bs-fx-shadow) + 4px) calc(28px * var(--bs-fx-shadow) + 4px) rgba(0, 0, 0, 0.9),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(252, 238, 10, calc(0.3 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(252, 238, 10, 0.52),
+    inset 0 -1px 0 rgba(0, 240, 255, 0.34);
+}
+
+[data-bs-fx="cyberpunk"]::before,
+html[data-bs-fx-panels="cyberpunk"] .bs-fx-panel::before,
+html[data-bs-fx-buttons="cyberpunk"] .bs-fx-btn::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 36%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 0%, #fcee0a 52%, #00f0ff 88%, transparent 100%);
+  animation: bs-edge-runner calc(var(--bs-fx-anim-duration) * 0.82) linear infinite;
+  pointer-events: none;
+  z-index: 1;
+}
+
+html[data-bs-fx-buttons="cyberpunk"] .bs-fx-btn,
+[data-bs-fx="cyberpunk"].bs-fx-btn {
+  background-image:
+    linear-gradient(135deg, rgba(252, 238, 10, 0.26) 0%, rgba(12, 11, 8, 0.96) 52%, rgba(0, 240, 255, 0.14) 100%);
+  color: #fef9c3;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.94);
+}
+
+html[data-bs-fx-buttons="cyberpunk"] .bs-fx-btn:hover,
+[data-bs-fx="cyberpunk"].bs-fx-btn:hover {
+  transform: translateY(-2px);
+  border-color: #fcee0a;
+  color: #ffffff;
+  box-shadow:
+    0 calc(4px + var(--bs-fx-depth-px) * 0.5) 0 rgba(252, 238, 10, 0.85),
+    2px 0 0 rgba(0, 240, 255, 0.78),
+    0 16px 30px rgba(0, 0, 0, 0.92),
+    0 0 calc(26px * var(--bs-fx-glow)) rgba(252, 238, 10, 0.45);
+}
+
+html[data-bs-fx-panels="cyberpunk"] .bs-fx-panel h1,
+html[data-bs-fx-panels="cyberpunk"] .bs-fx-panel h2,
+html[data-bs-fx-panels="cyberpunk"] .bs-fx-panel h3,
+html[data-bs-fx-dialogs="cyberpunk"] .bs-fx-dialog h1,
+html[data-bs-fx-dialogs="cyberpunk"] .bs-fx-dialog h2,
+[data-bs-fx="cyberpunk"] h1,
+[data-bs-fx="cyberpunk"] h2,
+[data-bs-fx="cyberpunk"] h3 {
+  color: #fef08a;
+  text-shadow:
+    1px 0 0 rgba(0, 240, 255, 0.42),
+    -1px 0 0 rgba(252, 238, 10, 0.35),
+    0 3px 10px rgba(0, 0, 0, 0.92);
+}
+
+/* ----------------------------------------------------------------------------
+   4. One Piece — Grand Line Midnight Ocean, Treasure Gold & Crimson Adventure
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="one-piece"],
+html[data-bs-fx-panels="one-piece"] .bs-fx-panel,
+html[data-bs-fx-floating="one-piece"] .bs-fx-floating,
+html[data-bs-fx-mini="one-piece"] .bs-fx-mini,
+html[data-bs-fx-dialogs="one-piece"] .bs-fx-dialog,
+html[data-bs-fx-player="one-piece"] .bs-fx-player,
+html[data-bs-fx-chat="one-piece"] .bs-fx-chat,
+html[data-bs-fx-sidebar="one-piece"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="one-piece"] .bs-fx-btn {
+  background-color: #050f22;
+  background-image:
+    radial-gradient(66% 52% at 14% 0%, rgba(56, 189, 248, 0.22) 0%, transparent 64%),
+    radial-gradient(56% 48% at 88% 100%, rgba(250, 204, 21, 0.16) 0%, transparent 64%),
+    linear-gradient(160deg, rgba(10, 25, 50, 0.88) 0%, rgba(5, 13, 28, 0.94) 56%, rgba(12, 24, 46, 0.9) 100%);
+  border-color: rgba(250, 204, 21, 0.62);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.5) 0 rgba(180, 128, 12, 0.52),
+    0 calc(14px * var(--bs-fx-shadow) + 4px) calc(30px * var(--bs-fx-shadow) + 6px) rgba(0, 0, 0, 0.86),
+    0 0 calc(22px * var(--bs-fx-glow)) rgba(56, 189, 248, calc(0.28 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(254, 240, 138, 0.44),
+    inset 0 -1px 0 rgba(56, 189, 248, 0.24);
+}
+
+html[data-bs-fx-dialogs="one-piece"] .bs-fx-dialog {
+  background-image:
+    radial-gradient(62% 50% at 14% 0%, rgba(56, 189, 248, 0.18) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(10, 24, 46, 0.96) 0%, rgba(5, 12, 26, 0.98) 100%);
+}
+
+html[data-bs-fx-sidebar="one-piece"] .bs-fx-sidebar {
+  border-color: rgba(250, 204, 21, 0.48);
+  box-shadow:
+    1px 0 0 rgba(250, 204, 21, 0.34),
+    12px 0 30px rgba(0, 0, 0, 0.86);
+}
+
+html[data-bs-fx-buttons="one-piece"] .bs-fx-btn,
+[data-bs-fx="one-piece"].bs-fx-btn {
+  background-image:
+    linear-gradient(155deg, rgba(220, 38, 38, 0.88) 0%, rgba(153, 27, 27, 0.94) 55%, rgba(120, 20, 24, 0.96) 100%);
+  border-color: rgba(250, 204, 21, 0.82);
+  color: #fefce8;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.45) 0 rgba(161, 98, 7, 0.72),
+    0 12px 22px rgba(0, 0, 0, 0.84),
+    inset 0 1px 0 rgba(254, 240, 138, 0.56);
+}
+
+html[data-bs-fx-buttons="one-piece"] .bs-fx-btn:hover,
+[data-bs-fx="one-piece"].bs-fx-btn:hover {
+  transform: translateY(-2px);
+  border-color: #fde047;
+  color: #ffffff;
+  box-shadow:
+    0 calc(4px + var(--bs-fx-depth-px) * 0.5) 0 rgba(202, 138, 4, 0.85),
+    0 16px 28px rgba(0, 0, 0, 0.88),
+    0 0 calc(24px * var(--bs-fx-glow)) rgba(250, 204, 21, 0.42);
+}
+
+html[data-bs-fx-panels="one-piece"] .bs-fx-panel h1,
+html[data-bs-fx-panels="one-piece"] .bs-fx-panel h2,
+html[data-bs-fx-panels="one-piece"] .bs-fx-panel h3,
+html[data-bs-fx-dialogs="one-piece"] .bs-fx-dialog h1,
+html[data-bs-fx-dialogs="one-piece"] .bs-fx-dialog h2,
+[data-bs-fx="one-piece"] h1,
+[data-bs-fx="one-piece"] h2,
+[data-bs-fx="one-piece"] h3 {
+  color: #fef08a;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.92);
+}
+
+html[data-bs-fx-sidebar="one-piece"] .bs-brand-black,
+html[data-bs-fx-panels="one-piece"] .bs-brand-black,
+[data-bs-fx="one-piece"] .bs-brand-black {
+  color: #facc15 !important;
+  text-shadow: 0 2px 0 rgba(113, 63, 18, 0.95), 0 4px 10px rgba(0, 0, 0, 0.92);
+}
+
+html[data-bs-fx-sidebar="one-piece"] .bs-brand-stream,
+html[data-bs-fx-panels="one-piece"] .bs-brand-stream,
+[data-bs-fx="one-piece"] .bs-brand-stream {
+  color: #38bdf8 !important;
+  text-shadow: 0 2px 0 rgba(12, 74, 110, 0.95), 0 4px 10px rgba(0, 0, 0, 0.92);
+}
+
+/* Central thematic icon enhancement across all 5 tabs for One Piece */
+html[data-bs-fx-panels="one-piece"] main .bs-fx-panel svg,
+html[data-bs-fx-panels="one-piece"] main .bs-fx-btn svg {
+  filter: drop-shadow(0 0 6px rgba(250, 204, 21, 0.34));
+}
+
+html[data-bs-fx-panels="one-piece"] main .bs-fx-panel h1 svg,
+html[data-bs-fx-panels="one-piece"] main .bs-fx-panel h2 svg,
+html[data-bs-fx-panels="one-piece"] main .bs-fx-panel h3 svg {
+  color: #facc15;
+}
+
+/* ----------------------------------------------------------------------------
+   5. Chainsaw Man — Obsidian Charcoal, Visceral Blood Crimson & Cold Steel
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="chainsaw-man"],
+html[data-bs-fx-panels="chainsaw-man"] .bs-fx-panel,
+html[data-bs-fx-floating="chainsaw-man"] .bs-fx-floating,
+html[data-bs-fx-mini="chainsaw-man"] .bs-fx-mini,
+html[data-bs-fx-dialogs="chainsaw-man"] .bs-fx-dialog,
+html[data-bs-fx-player="chainsaw-man"] .bs-fx-player,
+html[data-bs-fx-chat="chainsaw-man"] .bs-fx-chat,
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="chainsaw-man"] .bs-fx-btn {
+  background-color: #090607;
+  background-image:
+    radial-gradient(64% 52% at 14% 0%, rgba(220, 38, 38, 0.18) 0%, transparent 62%),
+    radial-gradient(58% 50% at 88% 100%, rgba(127, 29, 29, 0.2) 0%, transparent 64%),
+    linear-gradient(160deg, rgba(20, 9, 11, 0.92) 0%, rgba(9, 6, 7, 0.97) 54%, rgba(24, 10, 12, 0.92) 100%);
+  border-color: rgba(220, 38, 38, 0.56);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.45) 0 rgba(127, 29, 29, 0.62),
+    0 calc(14px * var(--bs-fx-shadow) + 4px) calc(32px * var(--bs-fx-shadow) + 6px) rgba(0, 0, 0, 0.9),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(220, 38, 38, calc(0.24 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(254, 202, 202, 0.24),
+    inset 0 -1px 0 rgba(127, 29, 29, 0.42);
+}
+
+html[data-bs-fx-dialogs="chainsaw-man"] .bs-fx-dialog {
+  background-image:
+    radial-gradient(62% 50% at 14% 0%, rgba(220, 38, 38, 0.16) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(16, 8, 9, 0.97) 0%, rgba(8, 5, 6, 0.99) 100%);
+}
+
+html[data-bs-fx-sidebar="chainsaw-man"] .bs-fx-sidebar {
+  border-color: rgba(220, 38, 38, 0.48);
+  box-shadow:
+    1px 0 0 rgba(220, 38, 38, 0.3),
+    12px 0 30px rgba(0, 0, 0, 0.9);
+}
+
+html[data-bs-fx-buttons="chainsaw-man"] .bs-fx-btn,
+[data-bs-fx="chainsaw-man"].bs-fx-btn,
+html[data-bs-fx-sidebar="chainsaw-man"] aside.bs-fx-sidebar .bs-fx-btn,
+html[data-bs-fx-sidebar="chainsaw-man"] header.bs-fx-sidebar .bs-fx-btn {
+  background-color: #120708 !important;
+  background-image:
+    linear-gradient(155deg, rgba(153, 27, 27, 0.92) 0%, rgba(28, 9, 11, 0.98) 54%, rgba(127, 29, 29, 0.92) 100%) !important;
+  border: 1.5px solid #dc2626 !important;
+  color: #fafafa !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+  box-shadow:
+    0 calc(2px + var(--bs-fx-depth-px) * 0.4) 0 rgba(127, 29, 29, 0.82),
+    0 10px 22px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(254, 202, 202, 0.36),
+    inset 0 -1px 0 rgba(69, 10, 10, 0.56) !important;
+}
+
+html[data-bs-fx-buttons="chainsaw-man"] .bs-fx-btn:hover,
+[data-bs-fx="chainsaw-man"].bs-fx-btn:hover,
+html[data-bs-fx-sidebar="chainsaw-man"] aside.bs-fx-sidebar .bs-fx-btn:hover,
+html[data-bs-fx-sidebar="chainsaw-man"] header.bs-fx-sidebar .bs-fx-btn:hover {
+  transform: translateY(-1.5px);
+  background-image:
+    linear-gradient(155deg, rgba(185, 28, 28, 0.96) 0%, rgba(44, 12, 14, 0.98) 54%, rgba(153, 27, 27, 0.95) 100%) !important;
+  border-color: #ef4444 !important;
+  color: #ffffff !important;
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.45) 0 rgba(153, 27, 27, 0.9),
+    0 14px 26px rgba(0, 0, 0, 0.92),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(239, 68, 68, 0.38),
+    inset 0 1px 0 rgba(254, 226, 226, 0.52) !important;
+}
+
+html[data-bs-fx-buttons="chainsaw-man"] .bs-fx-btn:active,
+[data-bs-fx="chainsaw-man"].bs-fx-btn:active,
+html[data-bs-fx-sidebar="chainsaw-man"] aside.bs-fx-sidebar .bs-fx-btn:active,
+html[data-bs-fx-sidebar="chainsaw-man"] header.bs-fx-sidebar .bs-fx-btn:active {
+  transform: translateY(1px);
+  border-color: #dc2626 !important;
+  box-shadow:
+    0 1px 0 rgba(127, 29, 29, 0.78),
+    0 5px 12px rgba(0, 0, 0, 0.86) !important;
+}
+
+html[data-bs-fx-panels="chainsaw-man"] .bs-fx-panel h1,
+html[data-bs-fx-panels="chainsaw-man"] .bs-fx-panel h2,
+html[data-bs-fx-panels="chainsaw-man"] .bs-fx-panel h3 {
+  color: #f4f4f5;
+  text-shadow: 0 2px 10px rgba(220, 38, 38, 0.28);
+}
+
+html[data-bs-fx-panels="chainsaw-man"] main .bs-fx-panel svg,
+html[data-bs-fx-panels="chainsaw-man"] main .bs-fx-btn svg {
+  color: #ef4444;
+  filter: drop-shadow(0 0 6px rgba(220, 38, 38, 0.34));
+}
+
+html[data-bs-fx-panels="chainsaw-man"] main .bs-fx-panel h1 svg,
+html[data-bs-fx-panels="chainsaw-man"] main .bs-fx-panel h2 svg,
+html[data-bs-fx-panels="chainsaw-man"] main .bs-fx-panel h3 svg {
+  color: #f87171;
+}
+
+/* ----------------------------------------------------------------------------
+   6. Demon Slayer — Moonlit Wisteria, Water Breathing Aqua & Katana Steel
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="demon-slayer"],
+html[data-bs-fx-panels="demon-slayer"] .bs-fx-panel,
+html[data-bs-fx-floating="demon-slayer"] .bs-fx-floating,
+html[data-bs-fx-mini="demon-slayer"] .bs-fx-mini,
+html[data-bs-fx-dialogs="demon-slayer"] .bs-fx-dialog,
+html[data-bs-fx-player="demon-slayer"] .bs-fx-player,
+html[data-bs-fx-chat="demon-slayer"] .bs-fx-chat,
+html[data-bs-fx-sidebar="demon-slayer"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="demon-slayer"] .bs-fx-btn {
+  background-color: #070918;
+  background-image:
+    radial-gradient(64% 50% at 16% 0%, rgba(34, 211, 238, 0.22) 0%, transparent 62%),
+    radial-gradient(58% 50% at 86% 100%, rgba(192, 132, 252, 0.22) 0%, transparent 64%),
+    linear-gradient(160deg, rgba(12, 18, 36, 0.88) 0%, rgba(7, 9, 22, 0.95) 56%, rgba(18, 12, 34, 0.9) 100%);
+  border-color: rgba(34, 211, 238, 0.66);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.5) 0 rgba(8, 145, 178, 0.54),
+    0 calc(14px * var(--bs-fx-shadow) + 4px) calc(30px * var(--bs-fx-shadow) + 6px) rgba(0, 0, 0, 0.88),
+    0 0 calc(24px * var(--bs-fx-glow)) rgba(34, 211, 238, calc(0.32 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(165, 243, 252, 0.46),
+    inset 0 -1px 0 rgba(192, 132, 252, 0.34);
+}
+
+html[data-bs-fx-dialogs="demon-slayer"] .bs-fx-dialog {
+  background-image:
+    radial-gradient(62% 50% at 14% 0%, rgba(34, 211, 238, 0.18) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(12, 16, 34, 0.96) 0%, rgba(7, 8, 20, 0.98) 100%);
+}
+
+html[data-bs-fx-sidebar="demon-slayer"] .bs-fx-sidebar {
+  border-color: rgba(34, 211, 238, 0.5);
+  box-shadow:
+    1px 0 0 rgba(192, 132, 252, 0.36),
+    12px 0 30px rgba(0, 0, 0, 0.86);
+}
+
+html[data-bs-fx-buttons="demon-slayer"] .bs-fx-btn,
+[data-bs-fx="demon-slayer"].bs-fx-btn {
+  background-image:
+    linear-gradient(155deg, rgba(14, 116, 144, 0.88) 0%, rgba(21, 94, 117, 0.92) 52%, rgba(88, 28, 135, 0.9) 100%);
+  border-color: rgba(103, 232, 249, 0.8);
+  color: #ecfeff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.45) 0 rgba(8, 145, 178, 0.72),
+    0 12px 22px rgba(0, 0, 0, 0.86),
+    inset 0 1px 0 rgba(207, 250, 254, 0.56);
+}
+
+html[data-bs-fx-buttons="demon-slayer"] .bs-fx-btn:hover,
+[data-bs-fx="demon-slayer"].bs-fx-btn:hover {
+  transform: translateY(-2px);
+  border-color: #c084fc;
+  color: #ffffff;
+  box-shadow:
+    0 calc(4px + var(--bs-fx-depth-px) * 0.5) 0 rgba(147, 51, 234, 0.78),
+    0 16px 28px rgba(0, 0, 0, 0.9),
+    0 0 calc(26px * var(--bs-fx-glow)) rgba(34, 211, 238, 0.46);
+}
+
+html[data-bs-fx-panels="demon-slayer"] .bs-fx-panel h1,
+html[data-bs-fx-panels="demon-slayer"] .bs-fx-panel h2,
+html[data-bs-fx-panels="demon-slayer"] .bs-fx-panel h3,
+html[data-bs-fx-dialogs="demon-slayer"] .bs-fx-dialog h1,
+html[data-bs-fx-dialogs="demon-slayer"] .bs-fx-dialog h2,
+[data-bs-fx="demon-slayer"] h1,
+[data-bs-fx="demon-slayer"] h2,
+[data-bs-fx="demon-slayer"] h3 {
+  color: #cffafe;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.92);
+}
+
+html[data-bs-fx-sidebar="demon-slayer"] .bs-brand-black,
+html[data-bs-fx-panels="demon-slayer"] .bs-brand-black,
+[data-bs-fx="demon-slayer"] .bs-brand-black {
+  color: #e0f2fe !important;
+  text-shadow: 0 2px 0 rgba(14, 116, 144, 0.95), 0 4px 10px rgba(0, 0, 0, 0.94);
+}
+
+html[data-bs-fx-sidebar="demon-slayer"] .bs-brand-stream,
+html[data-bs-fx-panels="demon-slayer"] .bs-brand-stream,
+[data-bs-fx="demon-slayer"] .bs-brand-stream {
+  color: #c084fc !important;
+  text-shadow: 0 2px 0 rgba(88, 28, 135, 0.95), 0 4px 10px rgba(0, 0, 0, 0.94);
+}
+
+/* Central thematic icon enhancement across all 5 tabs for Demon Slayer */
+html[data-bs-fx-panels="demon-slayer"] main .bs-fx-panel svg,
+html[data-bs-fx-panels="demon-slayer"] main .bs-fx-btn svg {
+  filter: drop-shadow(0 0 6px rgba(34, 211, 238, 0.38));
+}
+
+html[data-bs-fx-panels="demon-slayer"] main .bs-fx-panel h1 svg,
+html[data-bs-fx-panels="demon-slayer"] main .bs-fx-panel h2 svg,
+html[data-bs-fx-panels="demon-slayer"] main .bs-fx-panel h3 svg {
+  color: #22d3ee;
+}
+
+/* ----------------------------------------------------------------------------
+   7. Jujutsu Kaisen — Cursed Domain Violet, Hollow Purple & Sukuna Crimson
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="jujutsu-kaisen"],
+html[data-bs-fx-panels="jujutsu-kaisen"] .bs-fx-panel,
+html[data-bs-fx-floating="jujutsu-kaisen"] .bs-fx-floating,
+html[data-bs-fx-mini="jujutsu-kaisen"] .bs-fx-mini,
+html[data-bs-fx-dialogs="jujutsu-kaisen"] .bs-fx-dialog,
+html[data-bs-fx-player="jujutsu-kaisen"] .bs-fx-player,
+html[data-bs-fx-chat="jujutsu-kaisen"] .bs-fx-chat,
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="jujutsu-kaisen"] .bs-fx-btn {
+  background-color: #080414;
+  background-image:
+    radial-gradient(66% 52% at 18% 0%, rgba(168, 85, 247, 0.28) 0%, transparent 62%),
+    radial-gradient(58% 50% at 86% 100%, rgba(239, 68, 68, 0.22) 0%, transparent 64%),
+    linear-gradient(160deg, rgba(18, 9, 36, 0.89) 0%, rgba(7, 4, 16, 0.96) 54%, rgba(24, 8, 22, 0.91) 100%);
+  border-color: rgba(168, 85, 247, 0.76);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.55) 0 rgba(126, 34, 206, 0.68),
+    0 calc(14px * var(--bs-fx-shadow) + 4px) calc(32px * var(--bs-fx-shadow) + 6px) rgba(0, 0, 0, 0.9),
+    0 0 calc(26px * var(--bs-fx-glow)) rgba(168, 85, 247, calc(0.44 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(240, 171, 252, 0.5),
+    inset 0 -1px 0 rgba(239, 68, 68, 0.34);
+}
+
+html[data-bs-fx-dialogs="jujutsu-kaisen"] .bs-fx-dialog {
+  background-image:
+    radial-gradient(62% 50% at 16% 0%, rgba(168, 85, 247, 0.22) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(16, 8, 32, 0.96) 0%, rgba(7, 4, 15, 0.98) 100%);
+}
+
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-fx-sidebar {
+  border-color: rgba(168, 85, 247, 0.58);
+  box-shadow:
+    1px 0 0 rgba(168, 85, 247, 0.42),
+    12px 0 32px rgba(0, 0, 0, 0.9);
+}
+
+html[data-bs-fx-buttons="jujutsu-kaisen"] .bs-fx-btn,
+[data-bs-fx="jujutsu-kaisen"].bs-fx-btn {
+  background-image:
+    linear-gradient(155deg, rgba(126, 34, 206, 0.92) 0%, rgba(88, 28, 135, 0.95) 54%, rgba(153, 27, 27, 0.88) 100%);
+  border-color: rgba(216, 180, 254, 0.82);
+  color: #faf5ff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.5) 0 rgba(107, 33, 168, 0.82),
+    0 12px 24px rgba(0, 0, 0, 0.88),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(168, 85, 247, 0.36),
+    inset 0 1px 0 rgba(245, 208, 254, 0.6);
+}
+
+html[data-bs-fx-buttons="jujutsu-kaisen"] .bs-fx-btn:hover,
+[data-bs-fx="jujutsu-kaisen"].bs-fx-btn:hover {
+  transform: translateY(-2px);
+  border-color: #f0abfc;
+  color: #ffffff;
+  box-shadow:
+    0 calc(4px + var(--bs-fx-depth-px) * 0.55) 0 rgba(168, 85, 247, 0.86),
+    0 16px 30px rgba(0, 0, 0, 0.92),
+    0 0 calc(32px * var(--bs-fx-glow)) rgba(168, 85, 247, 0.62);
+}
+
+html[data-bs-fx-panels="jujutsu-kaisen"] .bs-fx-panel h1,
+html[data-bs-fx-panels="jujutsu-kaisen"] .bs-fx-panel h2,
+html[data-bs-fx-panels="jujutsu-kaisen"] .bs-fx-panel h3,
+html[data-bs-fx-dialogs="jujutsu-kaisen"] .bs-fx-dialog h1,
+html[data-bs-fx-dialogs="jujutsu-kaisen"] .bs-fx-dialog h2,
+[data-bs-fx="jujutsu-kaisen"] h1,
+[data-bs-fx="jujutsu-kaisen"] h2,
+[data-bs-fx="jujutsu-kaisen"] h3 {
+  color: #f3e8ff;
+  text-shadow:
+    0 0 12px rgba(168, 85, 247, 0.42),
+    0 2px 10px rgba(0, 0, 0, 0.94);
+}
+
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-brand-black,
+html[data-bs-fx-panels="jujutsu-kaisen"] .bs-brand-black,
+[data-bs-fx="jujutsu-kaisen"] .bs-brand-black {
+  color: #e9d5ff !important;
+  text-shadow: 0 2px 0 rgba(88, 28, 135, 0.96), 0 0 14px rgba(168, 85, 247, 0.55);
+}
+
+html[data-bs-fx-sidebar="jujutsu-kaisen"] .bs-brand-stream,
+html[data-bs-fx-panels="jujutsu-kaisen"] .bs-brand-stream,
+[data-bs-fx="jujutsu-kaisen"] .bs-brand-stream {
+  color: #f87171 !important;
+  text-shadow: 0 2px 0 rgba(127, 29, 29, 0.96), 0 0 14px rgba(239, 68, 68, 0.5);
+}
+
+/* Central thematic icon enhancement across all 5 tabs for Jujutsu Kaisen */
+html[data-bs-fx-panels="jujutsu-kaisen"] main .bs-fx-panel svg,
+html[data-bs-fx-panels="jujutsu-kaisen"] main .bs-fx-btn svg {
+  filter: drop-shadow(0 0 7px rgba(168, 85, 247, 0.48));
+}
+
+html[data-bs-fx-panels="jujutsu-kaisen"] main .bs-fx-panel h1 svg,
+html[data-bs-fx-panels="jujutsu-kaisen"] main .bs-fx-panel h2 svg,
+html[data-bs-fx-panels="jujutsu-kaisen"] main .bs-fx-panel h3 svg {
+  color: #c084fc;
+}
+
+/* ----------------------------------------------------------------------------
+   8. Luxo Dourado — Haute-Horlogerie 24k Brushed Gold, Obsidian Velvet & Sculpted Luxury
+   (Distinct identity from BLACK SMOKE: warm gold jewelry bevels & guilloché velvet, zero white smoke)
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="luxury-gold"],
+html[data-bs-fx-panels="luxury-gold"] .bs-fx-panel,
+html[data-bs-fx-floating="luxury-gold"] .bs-fx-floating,
+html[data-bs-fx-mini="luxury-gold"] .bs-fx-mini,
+html[data-bs-fx-dialogs="luxury-gold"] .bs-fx-dialog,
+html[data-bs-fx-player="luxury-gold"] .bs-fx-player,
+html[data-bs-fx-chat="luxury-gold"] .bs-fx-chat,
+html[data-bs-fx-sidebar="luxury-gold"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="luxury-gold"] .bs-fx-btn {
+  background-color: #090704;
+  background-image:
+    repeating-linear-gradient(135deg, rgba(243, 217, 139, 0.032) 0px, rgba(243, 217, 139, 0.032) 1px, transparent 1px, transparent 7px),
+    radial-gradient(66% 52% at 16% 0%, rgba(243, 217, 139, 0.22) 0%, transparent 62%),
+    radial-gradient(54% 48% at 88% 100%, rgba(180, 136, 36, 0.16) 0%, transparent 64%),
+    linear-gradient(160deg, rgba(24, 18, 9, 0.96) 0%, rgba(9, 7, 4, 0.98) 54%, rgba(20, 15, 7, 0.96) 100%);
+  border-color: rgba(212, 175, 55, 0.8);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.55) 0 rgba(138, 104, 24, 0.72),
+    0 calc(6px + var(--bs-fx-depth-px) * 0.7) 0 rgba(22, 16, 6, 0.95),
+    0 calc(16px * var(--bs-fx-shadow) + 6px) calc(34px * var(--bs-fx-shadow) + 6px) rgba(0, 0, 0, 0.9),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(212, 175, 55, calc(0.28 * var(--bs-fx-glow))),
+    inset 0 1.5px 0 rgba(254, 243, 199, 0.56),
+    inset 0 0 0 1px rgba(212, 175, 55, 0.22),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.78);
+}
+
+[data-bs-fx="luxury-gold"]::before,
+html[data-bs-fx-panels="luxury-gold"] .bs-fx-panel::before,
+html[data-bs-fx-buttons="luxury-gold"] .bs-fx-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 44%;
+  background: linear-gradient(115deg, transparent 0%, rgba(254, 243, 199, 0.18) 48%, rgba(212, 175, 55, 0.14) 56%, transparent 100%);
+  will-change: transform, opacity;
+  animation: bs-fx-sheen-sweep calc(var(--bs-fx-anim-duration) * 1.25) ease-in-out infinite;
+  pointer-events: none;
+  z-index: 1;
+}
+
+html[data-bs-fx-buttons="luxury-gold"] .bs-fx-btn,
+[data-bs-fx="luxury-gold"].bs-fx-btn {
+  color: #fef3c7;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
+}
+
+html[data-bs-fx-buttons="luxury-gold"] .bs-fx-btn:hover,
+[data-bs-fx="luxury-gold"].bs-fx-btn:hover {
+  transform: translateY(-2px);
+  border-color: rgba(243, 217, 139, 0.96);
+  color: #fffbeb;
+  box-shadow:
+    0 calc(4px + var(--bs-fx-depth-px) * 0.55) 0 rgba(180, 136, 36, 0.84),
+    0 18px 34px rgba(0, 0, 0, 0.92),
+    0 0 calc(26px * var(--bs-fx-glow)) rgba(212, 175, 55, 0.42),
+    inset 0 1.5px 0 rgba(254, 243, 199, 0.7);
+}
+
+html[data-bs-fx-panels="luxury-gold"] .bs-fx-panel h1,
+html[data-bs-fx-panels="luxury-gold"] .bs-fx-panel h2,
+html[data-bs-fx-panels="luxury-gold"] .bs-fx-panel h3,
+html[data-bs-fx-dialogs="luxury-gold"] .bs-fx-dialog h1,
+html[data-bs-fx-dialogs="luxury-gold"] .bs-fx-dialog h2,
+[data-bs-fx="luxury-gold"] h1,
+[data-bs-fx="luxury-gold"] h2,
+[data-bs-fx="luxury-gold"] h3 {
+  color: #f6df98;
+  text-shadow:
+    0 1px 0 rgba(128, 94, 20, 0.88),
+    0 3px 10px rgba(0, 0, 0, 0.92);
+}
+
+/* ----------------------------------------------------------------------------
+   9. BLACK CLOVER — Black Bulls (Touros Negros) Obsidian Black & Metallic Gold
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="black-clover"],
+html[data-bs-fx-panels="black-clover"] .bs-fx-panel,
+html[data-bs-fx-floating="black-clover"] .bs-fx-floating,
+html[data-bs-fx-mini="black-clover"] .bs-fx-mini,
+html[data-bs-fx-dialogs="black-clover"] .bs-fx-dialog,
+html[data-bs-fx-player="black-clover"] .bs-fx-player,
+html[data-bs-fx-chat="black-clover"] .bs-fx-chat,
+html[data-bs-fx-sidebar="black-clover"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="black-clover"] .bs-fx-btn {
+  background-color: #0b0706;
+  background-image:
+    radial-gradient(64% 50% at 16% 0%, rgba(222, 199, 141, 0.14) 0%, transparent 62%),
+    radial-gradient(58% 50% at 86% 100%, rgba(174, 153, 109, 0.15) 0%, transparent 64%),
+    linear-gradient(160deg, rgba(22, 14, 11, 0.92) 0%, rgba(10, 7, 7, 0.97) 54%, rgba(28, 20, 14, 0.92) 100%);
+  border-color: rgba(212, 185, 124, 0.64);
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.45) 0 rgba(129, 110, 79, 0.56),
+    0 calc(14px * var(--bs-fx-shadow) + 4px) calc(32px * var(--bs-fx-shadow) + 6px) rgba(0, 0, 0, 0.9),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(222, 199, 141, calc(0.2 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(245, 229, 184, 0.44),
+    inset 0 -1px 0 rgba(129, 110, 79, 0.36);
+}
+
+html[data-bs-fx-dialogs="black-clover"] .bs-fx-dialog {
+  background-image:
+    radial-gradient(62% 50% at 14% 0%, rgba(222, 199, 141, 0.15) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(18, 12, 10, 0.97) 0%, rgba(9, 6, 6, 0.99) 100%);
+}
+
+html[data-bs-fx-sidebar="black-clover"] .bs-fx-sidebar {
+  border-color: rgba(212, 185, 124, 0.52);
+  box-shadow:
+    1px 0 0 rgba(212, 185, 124, 0.32),
+    12px 0 30px rgba(0, 0, 0, 0.88);
+}
+
+/* All .bs-fx-btn controls (Sidebar TRANSMITIR / Live + all main tab action buttons) — Obsidian Black & Metallic Gold */
+html[data-bs-fx-buttons="black-clover"] .bs-fx-btn,
+[data-bs-fx="black-clover"].bs-fx-btn,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar .bs-fx-btn,
+html[data-bs-fx-sidebar="black-clover"] header.bs-fx-sidebar .bs-fx-btn {
+  background-color: #110a08 !important;
+  background-image:
+    linear-gradient(155deg, rgba(35, 23, 15, 0.96) 0%, rgba(12, 8, 8, 0.98) 55%, rgba(44, 33, 20, 0.94) 100%) !important;
+  border: 1.5px solid #d4b97c !important;
+  color: #f9f2df !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+  box-shadow:
+    0 calc(2px + var(--bs-fx-depth-px) * 0.38) 0 rgba(129, 110, 79, 0.76),
+    0 10px 22px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(248, 236, 198, 0.52),
+    inset 0 -1px 0 rgba(129, 110, 79, 0.44) !important;
+}
+
+html[data-bs-fx-buttons="black-clover"] .bs-fx-btn:hover,
+[data-bs-fx="black-clover"].bs-fx-btn:hover,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar .bs-fx-btn:hover,
+html[data-bs-fx-sidebar="black-clover"] header.bs-fx-sidebar .bs-fx-btn:hover {
+  transform: translateY(-1.5px);
+  background-image:
+    linear-gradient(155deg, rgba(50, 35, 21, 0.98) 0%, rgba(17, 11, 10, 0.98) 55%, rgba(62, 47, 26, 0.96) 100%) !important;
+  border-color: #dec78d !important;
+  color: #fffbeb !important;
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.42) 0 rgba(154, 128, 82, 0.84),
+    0 14px 26px rgba(0, 0, 0, 0.92),
+    0 0 calc(18px * var(--bs-fx-glow)) rgba(222, 199, 141, 0.32),
+    inset 0 1px 0 rgba(252, 243, 214, 0.68) !important;
+}
+
+html[data-bs-fx-buttons="black-clover"] .bs-fx-btn:active,
+[data-bs-fx="black-clover"].bs-fx-btn:active,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar .bs-fx-btn:active,
+html[data-bs-fx-sidebar="black-clover"] header.bs-fx-sidebar .bs-fx-btn:active {
+  transform: translateY(1px);
+  border-color: #d4b97c !important;
+  box-shadow:
+    0 1px 0 rgba(129, 110, 79, 0.72),
+    0 5px 12px rgba(0, 0, 0, 0.86),
+    inset 0 1px 0 rgba(245, 229, 184, 0.44) !important;
+}
+
+/* Override any remaining emerald/green button utilities across sidebar & every main tab exclusively in BLACK CLOVER */
+html[data-bs-fx-buttons="black-clover"] button[class*="bg-emerald-"],
+html[data-bs-fx-buttons="black-clover"] button[class*="border-emerald-"],
+html[data-bs-fx-buttons="black-clover"] button[class*="bg-green-"],
+html[data-bs-fx-buttons="black-clover"] button[class*="border-green-"],
+html[data-bs-fx-panels="black-clover"] main button[class*="bg-emerald-"],
+html[data-bs-fx-panels="black-clover"] main button[class*="border-emerald-"],
+html[data-bs-fx-panels="black-clover"] main button[class*="bg-green-"],
+html[data-bs-fx-panels="black-clover"] main button[class*="border-green-"],
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar button[class*="bg-emerald-"],
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar button[class*="border-emerald-"],
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar button[class*="bg-green-"],
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar button[class*="border-green-"] {
+  background-color: #140c0a !important;
+  background-image: linear-gradient(
+    155deg,
+    rgba(42, 28, 17, 0.96) 0%,
+    rgba(14, 9, 9, 0.98) 56%,
+    rgba(52, 38, 22, 0.94) 100%
+  ) !important;
+  border-color: #d4b97c !important;
+  color: #faf0cf !important;
+  box-shadow:
+    0 2px 0 rgba(129, 110, 79, 0.68),
+    0 6px 14px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(248, 236, 198, 0.48) !important;
+}
+
+html[data-bs-fx-buttons="black-clover"] button[class*="bg-emerald-"]:hover,
+html[data-bs-fx-buttons="black-clover"] button[class*="border-emerald-"]:hover,
+html[data-bs-fx-buttons="black-clover"] button[class*="bg-green-"]:hover,
+html[data-bs-fx-buttons="black-clover"] button[class*="border-green-"]:hover,
+html[data-bs-fx-panels="black-clover"] main button[class*="bg-emerald-"]:hover,
+html[data-bs-fx-panels="black-clover"] main button[class*="border-emerald-"]:hover,
+html[data-bs-fx-panels="black-clover"] main button[class*="bg-green-"]:hover,
+html[data-bs-fx-panels="black-clover"] main button[class*="border-green-"]:hover,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar button[class*="bg-emerald-"]:hover,
+html[data-bs-fx-sidebar="black-clover"] aside.bs-fx-sidebar button[class*="border-emerald-"]:hover {
+  border-color: #dec78d !important;
+  color: #fffbeb !important;
+  box-shadow:
+    0 3px 0 rgba(154, 128, 82, 0.8),
+    0 10px 18px rgba(0, 0, 0, 0.88),
+    0 0 14px rgba(222, 199, 141, 0.26),
+    inset 0 1px 0 rgba(252, 243, 214, 0.62) !important;
+}
+
+/* Active toggle switch track in BLACK CLOVER uses brushed metallic gold instead of emerald green */
+html[data-bs-fx-buttons="black-clover"] button[role="switch"][class*="bg-emerald-"],
+html[data-bs-fx-panels="black-clover"] main button[role="switch"][class*="bg-emerald-"] {
+  background-color: #b89852 !important;
+  background-image: linear-gradient(135deg, #dec78d 0%, #b5924a 55%, #8a6d36 100%) !important;
+  border-color: #f4e4b8 !important;
+  box-shadow: inset 0 1px 0 rgba(255, 248, 224, 0.65), 0 0 10px rgba(222, 199, 141, 0.28) !important;
+}
+
+/* Text-style buttons & icons inside buttons swap emerald/green text tints to champagne gold in BLACK CLOVER */
+html[data-bs-fx-buttons="black-clover"] button[class*="text-emerald-"],
+html[data-bs-fx-buttons="black-clover"] button [class*="text-emerald-"],
+html[data-bs-fx-buttons="black-clover"] button[class*="text-green-"],
+html[data-bs-fx-buttons="black-clover"] button [class*="text-green-"],
+html[data-bs-fx-panels="black-clover"] main button[class*="text-emerald-"],
+html[data-bs-fx-panels="black-clover"] main button [class*="text-emerald-"],
+html[data-bs-fx-panels="black-clover"] main button[class*="text-green-"],
+html[data-bs-fx-panels="black-clover"] main button [class*="text-green-"] {
+  color: #dec78d !important;
+}
+
+html[data-bs-fx-panels="black-clover"] .bs-fx-panel h1,
+html[data-bs-fx-panels="black-clover"] .bs-fx-panel h2,
+html[data-bs-fx-panels="black-clover"] .bs-fx-panel h3,
+html[data-bs-fx-dialogs="black-clover"] .bs-fx-dialog h1,
+html[data-bs-fx-dialogs="black-clover"] .bs-fx-dialog h2,
+[data-bs-fx="black-clover"] h1,
+[data-bs-fx="black-clover"] h2,
+[data-bs-fx="black-clover"] h3 {
+  color: #f5e6bf;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.94);
+}
+
+html[data-bs-fx-sidebar="black-clover"] .bs-brand-black,
+html[data-bs-fx-panels="black-clover"] .bs-brand-black,
+[data-bs-fx="black-clover"] .bs-brand-black {
+  color: #f8f4e8 !important;
+  text-shadow: 0 2px 0 rgba(129, 110, 79, 0.95), 0 4px 10px rgba(0, 0, 0, 0.94);
+}
+
+html[data-bs-fx-sidebar="black-clover"] .bs-brand-stream,
+html[data-bs-fx-panels="black-clover"] .bs-brand-stream,
+[data-bs-fx="black-clover"] .bs-brand-stream {
+  color: #dec78d !important;
+  text-shadow: 0 2px 0 rgba(78, 60, 32, 0.95), 0 4px 10px rgba(0, 0, 0, 0.94);
+}
+
+/* Central thematic icon enhancement across all 5 tabs for BLACK CLOVER */
+html[data-bs-fx-panels="black-clover"] main .bs-fx-panel svg,
+html[data-bs-fx-panels="black-clover"] main .bs-fx-btn svg {
+  filter: drop-shadow(0 0 6px rgba(222, 199, 141, 0.36));
+}
+
+html[data-bs-fx-panels="black-clover"] main .bs-fx-panel h1 svg,
+html[data-bs-fx-panels="black-clover"] main .bs-fx-panel h2 svg,
+html[data-bs-fx-panels="black-clover"] main .bs-fx-panel h3 svg {
+  color: #dec78d;
+  filter: drop-shadow(0 0 8px rgba(222, 199, 141, 0.5));
+}
+
+/* ----------------------------------------------------------------------------
+   11. BLACK SMOKE — Deep Obsidian, Horizontal 3D White Breeze, Pure White Hairline Borders
+       & Refined Champagne-Gold / Brushed-White 3D Metallic Typography
+   ---------------------------------------------------------------------------- */
+[data-bs-fx="black-smoke"],
+html[data-bs-fx-panels="black-smoke"] .bs-fx-panel,
+html[data-bs-fx-floating="black-smoke"] .bs-fx-floating,
+html[data-bs-fx-mini="black-smoke"] .bs-fx-mini,
+html[data-bs-fx-dialogs="black-smoke"] .bs-fx-dialog,
+html[data-bs-fx-player="black-smoke"] .bs-fx-player,
+html[data-bs-fx-chat="black-smoke"] .bs-fx-chat,
+html[data-bs-fx-sidebar="black-smoke"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="black-smoke"] .bs-fx-btn {
+  background-color: transparent;
+  background-image:
+    linear-gradient(122deg, rgba(255, 255, 255, 0.055) 0%, transparent 40%, rgba(255, 255, 255, 0.032) 72%, transparent 100%),
+    radial-gradient(66% 50% at 14% 0%, rgba(255, 255, 255, 0.075) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(14, 14, 19, 0.78) 0%, rgba(5, 5, 7, 0.85) 56%, rgba(11, 11, 15, 0.82) 100%);
+  border-color: rgba(255, 255, 255, 0.42);
+  box-shadow:
+    0 calc(2px + var(--bs-fx-depth-px) * 0.45) 0 rgba(255, 255, 255, 0.16),
+    0 calc(5px + var(--bs-fx-depth-px) * 0.7) 0 rgba(8, 8, 12, 0.94),
+    0 18px 34px rgba(0, 0, 0, 0.86),
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.82);
+}
+
+/* Preserve full 3D card contrast & obsidian depth even when user adds a custom background photograph */
+html[data-bs-custom-bg="true"][data-bs-fx-panels="black-smoke"] .bs-fx-panel,
+html[data-bs-custom-bg="true"][data-bs-fx-floating="black-smoke"] .bs-fx-floating,
+html[data-bs-custom-bg="true"][data-bs-fx-mini="black-smoke"] .bs-fx-mini,
+html[data-bs-custom-bg="true"][data-bs-fx-player="black-smoke"] .bs-fx-player,
+html[data-bs-custom-bg="true"][data-bs-fx-chat="black-smoke"] .bs-fx-chat {
+  background-image:
+    linear-gradient(122deg, rgba(255, 255, 255, 0.06) 0%, transparent 40%, rgba(255, 255, 255, 0.035) 72%, transparent 100%),
+    radial-gradient(66% 50% at 14% 0%, rgba(255, 255, 255, 0.085) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(14, 14, 19, 0.88) 0%, rgba(5, 5, 7, 0.93) 56%, rgba(11, 11, 15, 0.9) 100%);
+  border-color: rgba(255, 255, 255, 0.46);
+}
+
+/* Keep Personalization preview cards showing the signature horizontal white breeze even when BLACK SMOKE isn't globally active yet */
+[data-bs-fx="black-smoke"] {
+  background-color: #050507;
+  background-image:
+    radial-gradient(64% 50% at 14% 0%, rgba(255, 255, 255, 0.08) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(13, 13, 17, 0.88) 0%, rgba(5, 5, 7, 0.94) 56%, rgba(11, 11, 15, 0.9) 100%);
+}
+
+/* Keep static panels calm and unclipped for inner dropdowns/selects under BLACK SMOKE */
+html[data-bs-fx-panels="black-smoke"] .bs-fx-panel {
+  transition: border-color 150ms ease;
+}
+
+/* Keep dialogs rich, legible, and fully scrollable over modal overlays */
+html[data-bs-fx-dialogs="black-smoke"] .bs-fx-dialog {
+  background-color: #060608;
+  background-image:
+    radial-gradient(64% 50% at 14% 0%, rgba(255, 255, 255, 0.08) 0%, transparent 62%),
+    linear-gradient(160deg, rgba(15, 15, 20, 0.95) 0%, rgba(5, 5, 7, 0.98) 56%, rgba(12, 12, 16, 0.96) 100%);
+  border-color: rgba(255, 255, 255, 0.44);
+  transition: border-color 150ms ease;
+}
+
+/* Left Sidebar under BLACK SMOKE: deep obsidian base + pure white hairline border + dedicated internal horizontal breeze stage */
+html[data-bs-fx-sidebar="black-smoke"] .bs-fx-sidebar {
+  background-color: #050507;
+  background-image:
+    radial-gradient(88% 42% at 18% 0%, rgba(255, 255, 255, 0.07) 0%, transparent 65%),
+    linear-gradient(180deg, rgba(10, 10, 14, 0.95) 0%, rgba(4, 4, 6, 0.97) 56%, rgba(9, 9, 13, 0.96) 100%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow:
+    1px 0 0 rgba(255, 255, 255, 0.16),
+    12px 0 30px rgba(0, 0, 0, 0.84),
+    inset -1px 0 0 rgba(255, 255, 255, 0.14);
+}
+
+/* Guarantee zero pseudo-element overlays on BLACK SMOKE containers & controls */
+[data-bs-fx="black-smoke"]::before,
+[data-bs-fx="black-smoke"]::after,
+html[data-bs-fx-panels="black-smoke"] .bs-fx-panel::before,
+html[data-bs-fx-panels="black-smoke"] .bs-fx-panel::after,
+html[data-bs-fx-floating="black-smoke"] .bs-fx-floating::before,
+html[data-bs-fx-floating="black-smoke"] .bs-fx-floating::after,
+html[data-bs-fx-mini="black-smoke"] .bs-fx-mini::before,
+html[data-bs-fx-mini="black-smoke"] .bs-fx-mini::after,
+html[data-bs-fx-dialogs="black-smoke"] .bs-fx-dialog::before,
+html[data-bs-fx-dialogs="black-smoke"] .bs-fx-dialog::after,
+html[data-bs-fx-player="black-smoke"] .bs-fx-player::before,
+html[data-bs-fx-player="black-smoke"] .bs-fx-player::after,
+html[data-bs-fx-chat="black-smoke"] .bs-fx-chat::before,
+html[data-bs-fx-chat="black-smoke"] .bs-fx-chat::after,
+html[data-bs-fx-sidebar="black-smoke"] .bs-fx-sidebar::before,
+html[data-bs-fx-sidebar="black-smoke"] .bs-fx-sidebar::after,
+html[data-bs-fx-buttons="black-smoke"] .bs-fx-btn::before,
+html[data-bs-fx-buttons="black-smoke"] .bs-fx-btn::after {
+  content: none;
+  animation: none;
+}
+
+/* BLACK SMOKE Buttons — Deep obsidian, pure white hairline border, sculpted silver-obsidian 3D bevel */
+html[data-bs-fx-buttons="black-smoke"] .bs-fx-btn,
+[data-bs-fx="black-smoke"].bs-fx-btn {
+  background-color: #08080b;
+  background-image:
+    radial-gradient(88% 125% at 18% 0%, rgba(255, 255, 255, 0.12) 0%, transparent 64%),
+    linear-gradient(170deg, rgba(22, 22, 27, 0.96) 0%, rgba(7, 7, 10, 0.98) 54%, rgba(15, 15, 20, 0.96) 100%);
+  border-color: rgba(255, 255, 255, 0.54);
+  color: #f8fafc;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94);
+  box-shadow:
+    0 calc(2px + var(--bs-fx-depth-px) * 0.45) 0 rgba(255, 255, 255, 0.24),
+    0 calc(5px + var(--bs-fx-depth-px) * 0.55) 0 rgba(7, 7, 11, 0.95),
+    0 12px 22px rgba(0, 0, 0, 0.86),
+    inset 0 1px 0 rgba(255, 255, 255, 0.48),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.78);
+}
+
+html[data-bs-fx-buttons="black-smoke"] .bs-fx-btn:hover,
+[data-bs-fx="black-smoke"].bs-fx-btn:hover {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.84);
+  color: #ffffff;
+  box-shadow:
+    0 calc(3px + var(--bs-fx-depth-px) * 0.5) 0 rgba(255, 255, 255, 0.34),
+    0 calc(6px + var(--bs-fx-depth-px) * 0.6) 0 rgba(7, 7, 11, 0.96),
+    0 16px 28px rgba(0, 0, 0, 0.9),
+    inset 0 1px 0 rgba(255, 255, 255, 0.66),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.8);
+}
+
+html[data-bs-fx-buttons="black-smoke"] .bs-fx-btn:active,
+[data-bs-fx="black-smoke"].bs-fx-btn:active {
+  transform: translateY(2px);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.26),
+    0 4px 10px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+}
+
+/* BLACK SMOKE 3D Brand Wordmark — Obsidian Black (crisp silver-white contour) BLACK & Luminous White-Smoke STREAM */
+html[data-bs-fx-sidebar="black-smoke"] .bs-fx-sidebar .bs-brand-wordmark,
+html[data-bs-fx-panels="black-smoke"] .bs-brand-wordmark,
+[data-bs-fx="black-smoke"] .bs-brand-wordmark {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.24em;
+  letter-spacing: 0.03em;
+}
+
+html[data-bs-fx-sidebar="black-smoke"] .bs-fx-sidebar .bs-brand-black,
+html[data-bs-fx-panels="black-smoke"] .bs-brand-black,
+[data-bs-fx="black-smoke"] .bs-brand-black {
+  display: inline-block;
+  background-image: linear-gradient(
+    180deg,
+    #3e434f 0%,
+    #1b1e25 20%,
+    #06070a 48%,
+    #101218 76%,
+    #2a2e38 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent !important;
+  -webkit-text-fill-color: transparent;
+  -webkit-text-stroke: max(0.85px, 0.028em) rgba(236, 240, 248, 0.88);
+  paint-order: stroke fill;
+  filter:
+    drop-shadow(0 max(1.2px, 0.03em) 0 rgba(92, 99, 114, 0.92))
+    drop-shadow(0 max(2.4px, 0.058em) 0 rgba(16, 18, 24, 0.98))
+    drop-shadow(0 0 max(6px, 0.22em) rgba(255, 255, 255, 0.3))
+    drop-shadow(0 max(4.2px, 0.1em) max(8px, 0.24em) rgba(0, 0, 0, 0.96));
+}
+
+html[data-bs-fx-sidebar="black-smoke"] .bs-fx-sidebar .bs-brand-stream,
+html[data-bs-fx-panels="black-smoke"] .bs-brand-stream,
+[data-bs-fx="black-smoke"] .bs-brand-stream {
+  display: inline-block;
+  background-image: linear-gradient(
+    180deg,
+    #ffffff 0%,
+    #f3f5f9 32%,
+    #cbd2dc 58%,
+    #9aa3b2 78%,
+    #ffffff 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent !important;
+  -webkit-text-fill-color: transparent;
+  -webkit-text-stroke: max(0.55px, 0.016em) rgba(255, 255, 255, 0.86);
+  paint-order: stroke fill;
+  filter:
+    drop-shadow(0 max(1.2px, 0.032em) 0 rgba(122, 130, 145, 0.94))
+    drop-shadow(0 max(2.4px, 0.06em) 0 rgba(40, 44, 54, 0.96))
+    drop-shadow(0 0 max(8px, 0.26em) rgba(255, 255, 255, 0.44))
+    drop-shadow(0 max(4.2px, 0.1em) max(9px, 0.26em) rgba(0, 0, 0, 0.95));
+}
+
+/* BLACK SMOKE 3D Metallic Headings — Satin Champagne-Ivory with Sculpted Extruded Depth */
+html[data-bs-fx-panels="black-smoke"] .bs-fx-panel h1,
+html[data-bs-fx-panels="black-smoke"] .bs-fx-panel h2,
+html[data-bs-fx-panels="black-smoke"] .bs-fx-panel h3,
+html[data-bs-fx-dialogs="black-smoke"] .bs-fx-dialog h1,
+html[data-bs-fx-dialogs="black-smoke"] .bs-fx-dialog h2,
+html[data-bs-fx-dialogs="black-smoke"] .bs-fx-dialog h3,
+html[data-bs-fx-floating="black-smoke"] .bs-fx-floating h2,
+html[data-bs-fx-floating="black-smoke"] .bs-fx-floating h3,
+html[data-bs-fx-player="black-smoke"] .bs-fx-player h2,
+html[data-bs-fx-player="black-smoke"] .bs-fx-player h3,
+[data-bs-fx="black-smoke"] h1,
+[data-bs-fx="black-smoke"] h2,
+[data-bs-fx="black-smoke"] h3 {
+  color: #f5ebd8;
+  text-shadow:
+    0 1px 0 rgba(114, 92, 58, 0.84),
+    0 2px 0 rgba(40, 32, 20, 0.84),
+    0 4px 10px rgba(0, 0, 0, 0.94);
+}
+
+/* ============================================================================
+   12. Vinland Saga — Charcoal Black, Forged Steel, Aged Wood & Antique Bronze
+   ============================================================================ */
+[data-bs-fx="vinland-saga"],
+html[data-bs-fx-panels="vinland-saga"] .bs-fx-panel,
+html[data-bs-fx-floating="vinland-saga"] .bs-fx-floating,
+html[data-bs-fx-mini="vinland-saga"] .bs-fx-mini,
+html[data-bs-fx-dialogs="vinland-saga"] .bs-fx-dialog,
+html[data-bs-fx-player="vinland-saga"] .bs-fx-player,
+html[data-bs-fx-chat="vinland-saga"] .bs-fx-chat,
+html[data-bs-fx-sidebar="vinland-saga"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="vinland-saga"] .bs-fx-btn {
+  background-color: rgba(13, 14, 17, 0.93) !important;
+  background-image:
+    linear-gradient(155deg, rgba(44, 32, 22, 0.38) 0%, rgba(12, 14, 18, 0.94) 56%, rgba(51, 65, 85, 0.22) 100%) !important;
+  border-color: rgba(200, 155, 84, 0.56) !important;
+  box-shadow:
+    0 calc(var(--bs-fx-depth-px) * 0.95) 0 rgba(62, 44, 27, 0.72),
+    0 calc(16px * var(--bs-fx-shadow)) calc(34px * var(--bs-fx-shadow)) rgba(0, 0, 0, 0.88),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(200, 155, 84, calc(0.2 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(226, 232, 240, 0.2),
+    inset 0 -1px 0 rgba(10, 11, 14, 0.84) !important;
+}
+
+html[data-bs-fx-dialogs="vinland-saga"] .bs-fx-dialog {
+  background-color: #0e1014 !important;
+  border-color: rgba(200, 155, 84, 0.72) !important;
+  backdrop-filter: none !important;
+}
+
+html[data-bs-fx-sidebar="vinland-saga"] .bs-fx-sidebar {
+  background-color: #0a0c0f !important;
+  background-image: none !important;
+  border-right-color: rgba(200, 155, 84, 0.44) !important;
+  box-shadow: 6px 0 28px rgba(0, 0, 0, 0.88), inset -1px 0 0 rgba(148, 163, 184, 0.14) !important;
+}
+
+html[data-bs-fx-buttons="vinland-saga"] .bs-fx-btn,
+[data-bs-fx="vinland-saga"].bs-fx-btn,
+html[data-bs-fx-sidebar="vinland-saga"] aside.bs-fx-sidebar .bs-fx-btn,
+html[data-bs-fx-sidebar="vinland-saga"] header.bs-fx-sidebar .bs-fx-btn {
+  background-color: #131211 !important;
+  background-image: linear-gradient(155deg, rgba(46, 33, 22, 0.94) 0%, rgba(16, 18, 22, 0.97) 56%, rgba(56, 40, 26, 0.92) 100%) !important;
+  border: 1.5px solid rgba(200, 155, 84, 0.78) !important;
+  color: #f5efe2 !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 2px 0 rgba(74, 53, 32, 0.84),
+    0 8px 18px rgba(0, 0, 0, 0.86),
+    inset 0 1px 0 rgba(245, 229, 184, 0.34),
+    inset 0 -1px 0 rgba(10, 11, 14, 0.82) !important;
+}
+
+html[data-bs-fx-buttons="vinland-saga"] .bs-fx-btn:hover,
+[data-bs-fx="vinland-saga"].bs-fx-btn:hover,
+html[data-bs-fx-sidebar="vinland-saga"] aside.bs-fx-sidebar .bs-fx-btn:hover,
+html[data-bs-fx-sidebar="vinland-saga"] header.bs-fx-sidebar .bs-fx-btn:hover {
+  background-image: linear-gradient(155deg, rgba(64, 46, 30, 0.96) 0%, rgba(22, 25, 31, 0.98) 54%, rgba(74, 52, 34, 0.94) 100%) !important;
+  border-color: #e3c184 !important;
+  color: #fffbeb !important;
+  box-shadow:
+    0 3px 0 rgba(120, 81, 52, 0.88),
+    0 12px 24px rgba(0, 0, 0, 0.92),
+    0 0 calc(16px * var(--bs-fx-glow)) rgba(200, 155, 84, 0.32),
+    inset 0 1px 0 rgba(254, 243, 199, 0.46) !important;
+}
+
+html[data-bs-fx-buttons="vinland-saga"] .bs-fx-btn:active,
+[data-bs-fx="vinland-saga"].bs-fx-btn:active,
+html[data-bs-fx-sidebar="vinland-saga"] aside.bs-fx-sidebar .bs-fx-btn:active,
+html[data-bs-fx-sidebar="vinland-saga"] header.bs-fx-sidebar .bs-fx-btn:active {
+  border-color: #c89b54 !important;
+  box-shadow:
+    0 1px 0 rgba(74, 53, 32, 0.82),
+    0 4px 10px rgba(0, 0, 0, 0.86),
+    inset 0 1px 0 rgba(245, 229, 184, 0.3) !important;
+}
+
+html[data-bs-fx-panels="vinland-saga"] .bs-fx-panel h1,
+html[data-bs-fx-panels="vinland-saga"] .bs-fx-panel h2,
+html[data-bs-fx-panels="vinland-saga"] .bs-fx-panel h3 {
+  color: #f3ece0;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.92), 0 0 12px rgba(200, 155, 84, 0.24);
+}
+
+html[data-bs-fx-panels="vinland-saga"] main .bs-fx-panel svg,
+html[data-bs-fx-panels="vinland-saga"] main .bs-fx-btn svg {
+  color: #d4b073;
+  filter: drop-shadow(0 0 6px rgba(200, 155, 84, 0.34));
+}
+
+html[data-bs-fx-panels="vinland-saga"] main .bs-fx-panel h1 svg,
+html[data-bs-fx-panels="vinland-saga"] main .bs-fx-panel h2 svg,
+html[data-bs-fx-panels="vinland-saga"] main .bs-fx-panel h3 svg {
+  color: #e3c184;
+  filter: drop-shadow(0 0 7px rgba(200, 155, 84, 0.44));
+}
+
+/* ============================================================================
+   13. Elfen Lied — Obsidian Black, Deep Carmine, Porcelain White & Soft Rose
+   ============================================================================ */
+[data-bs-fx="elfen-lied"],
+html[data-bs-fx-panels="elfen-lied"] .bs-fx-panel,
+html[data-bs-fx-floating="elfen-lied"] .bs-fx-floating,
+html[data-bs-fx-mini="elfen-lied"] .bs-fx-mini,
+html[data-bs-fx-dialogs="elfen-lied"] .bs-fx-dialog,
+html[data-bs-fx-player="elfen-lied"] .bs-fx-player,
+html[data-bs-fx-chat="elfen-lied"] .bs-fx-chat,
+html[data-bs-fx-sidebar="elfen-lied"] .bs-fx-sidebar,
+html[data-bs-fx-buttons="elfen-lied"] .bs-fx-btn {
+  background-color: rgba(10, 7, 9, 0.93) !important;
+  background-image:
+    linear-gradient(155deg, rgba(56, 12, 24, 0.34) 0%, rgba(9, 6, 8, 0.95) 54%, rgba(36, 12, 22, 0.26) 100%) !important;
+  border-color: rgba(190, 18, 60, 0.56) !important;
+  box-shadow:
+    0 calc(var(--bs-fx-depth-px) * 0.95) 0 rgba(64, 8, 24, 0.76),
+    0 calc(16px * var(--bs-fx-shadow)) calc(34px * var(--bs-fx-shadow)) rgba(0, 0, 0, 0.9),
+    0 0 calc(20px * var(--bs-fx-glow)) rgba(190, 18, 60, calc(0.24 * var(--bs-fx-glow))),
+    inset 0 1px 0 rgba(255, 228, 230, 0.18),
+    inset 0 -1px 0 rgba(7, 4, 6, 0.86) !important;
+}
+
+html[data-bs-fx-dialogs="elfen-lied"] .bs-fx-dialog {
+  background-color: #0b0709 !important;
+  border-color: rgba(190, 18, 60, 0.72) !important;
+  backdrop-filter: none !important;
+}
+
+html[data-bs-fx-sidebar="elfen-lied"] .bs-fx-sidebar {
+  background-color: #070507 !important;
+  background-image: none !important;
+  border-right-color: rgba(190, 18, 60, 0.48) !important;
+  box-shadow: 6px 0 28px rgba(0, 0, 0, 0.9), inset -1px 0 0 rgba(253, 164, 175, 0.14) !important;
+}
+
+html[data-bs-fx-buttons="elfen-lied"] .bs-fx-btn,
+[data-bs-fx="elfen-lied"].bs-fx-btn,
+html[data-bs-fx-sidebar="elfen-lied"] aside.bs-fx-sidebar .bs-fx-btn,
+html[data-bs-fx-sidebar="elfen-lied"] header.bs-fx-sidebar .bs-fx-btn {
+  background-color: #12080c !important;
+  background-image: linear-gradient(155deg, rgba(64, 13, 28, 0.92) 0%, rgba(13, 8, 11, 0.97) 56%, rgba(44, 11, 22, 0.9) 100%) !important;
+  border: 1.5px solid rgba(190, 18, 60, 0.78) !important;
+  color: #faf4f6 !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.96);
+  box-shadow:
+    0 2px 0 rgba(76, 5, 25, 0.86),
+    0 8px 18px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(255, 228, 230, 0.30),
+    inset 0 -1px 0 rgba(7, 4, 6, 0.84) !important;
+}
+
+html[data-bs-fx-buttons="elfen-lied"] .bs-fx-btn:hover,
+[data-bs-fx="elfen-lied"].bs-fx-btn:hover,
+html[data-bs-fx-sidebar="elfen-lied"] aside.bs-fx-sidebar .bs-fx-btn:hover,
+html[data-bs-fx-sidebar="elfen-lied"] header.bs-fx-sidebar .bs-fx-btn:hover {
+  background-image: linear-gradient(155deg, rgba(96, 16, 40, 0.95) 0%, rgba(18, 10, 14, 0.98) 54%, rgba(68, 14, 30, 0.94) 100%) !important;
+  border-color: #fda4af !important;
+  color: #ffffff !important;
+  box-shadow:
+    0 3px 0 rgba(136, 19, 55, 0.9),
+    0 12px 24px rgba(0, 0, 0, 0.92),
+    0 0 calc(18px * var(--bs-fx-glow)) rgba(225, 29, 72, 0.36),
+    inset 0 1px 0 rgba(255, 241, 242, 0.44) !important;
+}
+
+html[data-bs-fx-buttons="elfen-lied"] .bs-fx-btn:active,
+[data-bs-fx="elfen-lied"].bs-fx-btn:active,
+html[data-bs-fx-sidebar="elfen-lied"] aside.bs-fx-sidebar .bs-fx-btn:active,
+html[data-bs-fx-sidebar="elfen-lied"] header.bs-fx-sidebar .bs-fx-btn:active {
+  border-color: #be123c !important;
+  box-shadow:
+    0 1px 0 rgba(76, 5, 25, 0.84),
+    0 4px 10px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(255, 228, 230, 0.28) !important;
+}
+
+html[data-bs-fx-panels="elfen-lied"] .bs-fx-panel h1,
+html[data-bs-fx-panels="elfen-lied"] .bs-fx-panel h2,
+html[data-bs-fx-panels="elfen-lied"] .bs-fx-panel h3 {
+  color: #faf4f6;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.94), 0 0 14px rgba(190, 18, 60, 0.30);
+}
+
+html[data-bs-fx-panels="elfen-lied"] main .bs-fx-panel svg,
+html[data-bs-fx-panels="elfen-lied"] main .bs-fx-btn svg {
+  color: #fda4af;
+  filter: drop-shadow(0 0 6px rgba(190, 18, 60, 0.36));
+}
+
+html[data-bs-fx-panels="elfen-lied"] main .bs-fx-panel h1 svg,
+html[data-bs-fx-panels="elfen-lied"] main .bs-fx-panel h2 svg,
+html[data-bs-fx-panels="elfen-lied"] main .bs-fx-panel h3 svg {
+  color: #fb7185;
+  filter: drop-shadow(0 0 7px rgba(225, 29, 72, 0.46));
+}
+
+/* Border override target */
+html[data-bs-fx-borders="holographic"] .bs-fx-border {
+  border-color: rgba(192, 132, 252, 0.68) !important;
+}
+html[data-bs-fx-borders="cyberpunk"] .bs-fx-border {
+  border-color: rgba(252, 238, 10, 0.82) !important;
+}
+html[data-bs-fx-borders="one-piece"] .bs-fx-border {
+  border-color: rgba(250, 204, 21, 0.66) !important;
+}
+html[data-bs-fx-borders="chainsaw-man"] .bs-fx-border {
+  border-color: rgba(220, 38, 38, 0.76) !important;
+}
+html[data-bs-fx-borders="demon-slayer"] .bs-fx-border {
+  border-color: rgba(34, 211, 238, 0.68) !important;
+}
+html[data-bs-fx-borders="jujutsu-kaisen"] .bs-fx-border {
+  border-color: rgba(168, 85, 247, 0.78) !important;
+}
+html[data-bs-fx-borders="luxury-gold"] .bs-fx-border {
+  border-color: rgba(212, 175, 55, 0.78) !important;
+}
+html[data-bs-fx-borders="black-clover"] .bs-fx-border {
+  border-color: rgba(212, 185, 124, 0.72) !important;
+}
+html[data-bs-fx-borders="black-smoke"] .bs-fx-border {
+  border-color: rgba(255, 255, 255, 0.46) !important;
+}
+html[data-bs-fx-borders="vinland-saga"] .bs-fx-border {
+  border-color: rgba(200, 155, 84, 0.72) !important;
+}
+html[data-bs-fx-borders="elfen-lied"] .bs-fx-border {
+  border-color: rgba(190, 18, 60, 0.74) !important;
+}
+
+/* Disable all CSS animations (including root, sidebar, menu item breeze, anime characters, and mascot wave) when user sets motionLevel='off' or animationsEnabled=false */
+html[data-bs-animations="off"] *,
+html[data-bs-animations="off"] *::before,
+html[data-bs-animations="off"] *::after,
+html[data-bs-animations="off"] .bs-black-smoke-wave,
+html[data-bs-animations="off"] .bs-smoke-sidebar-wave,
+html[data-bs-animations="off"] .bs-smoke-item-wave,
+html[data-bs-animations="off"] .bs-anime-main-layer-far,
+html[data-bs-animations="off"] .bs-anime-main-layer-near,
+html[data-bs-animations="off"] .bs-anime-sidebar-aura,
+html[data-bs-animations="off"] .bs-anime-portrait-frame,
+html[data-bs-animations="off"] .bs-anime-fx *,
+html[data-bs-animations="off"] .bs-mascot-layer-seated,
+html[data-bs-animations="off"] .bs-mascot-layer-transition,
+html[data-bs-animations="off"] .bs-mascot-layer-alert,
+html[data-bs-animations="off"] .bs-mascot-seated-idle,
+html[data-bs-animations="off"] .bs-mascot-alert-idle,
+html[data-bs-animations="off"] .bs-mascot-alert-eye-glow,
+html[data-bs-motion="off"] *,
+html[data-bs-motion="off"] *::before,
+html[data-bs-motion="off"] *::after,
+html[data-bs-motion="off"] .bs-black-smoke-wave,
+html[data-bs-motion="off"] .bs-smoke-sidebar-wave,
+html[data-bs-motion="off"] .bs-smoke-item-wave,
+html[data-bs-motion="off"] .bs-anime-main-layer-far,
+html[data-bs-motion="off"] .bs-anime-main-layer-near,
+html[data-bs-motion="off"] .bs-anime-sidebar-aura,
+html[data-bs-motion="off"] .bs-anime-portrait-frame,
+html[data-bs-motion="off"] .bs-anime-fx *,
+html[data-bs-motion="off"] .bs-mascot-layer-seated,
+html[data-bs-motion="off"] .bs-mascot-layer-transition,
+html[data-bs-motion="off"] .bs-mascot-layer-alert,
+html[data-bs-motion="off"] .bs-mascot-seated-idle,
+html[data-bs-motion="off"] .bs-mascot-alert-idle,
+html[data-bs-motion="off"] .bs-mascot-alert-eye-glow,
+[data-bs-preview-animations="off"] *,
+[data-bs-preview-animations="off"] *::before,
+[data-bs-preview-animations="off"] *::after {
+  animation: none !important;
+  transition-duration: 0.01ms !important;
+}
+
+/* Subtle crisp dark outline for readability over light or colorful custom backgrounds */
+.bs-tagline-outline {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 0.45px rgba(0, 0, 0, 0.85);
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.92),
+    0 0 1px rgba(0, 0, 0, 0.95),
+    1px 0 1px rgba(0, 0, 0, 0.8),
+    -1px 0 1px rgba(0, 0, 0, 0.8),
+    0 -1px 1px rgba(0, 0, 0, 0.78);
+}
+
+/* Stabilize video playback layers on Chrome for Android and iOS Safari */
+.stable-video-element {
+  transform: translateZ(0);
+  -webkit-transform: translateZ(0);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+/* Respect OS reduced-motion only when user has NOT explicitly enabled in-app animations,
+   preventing Windows "Adjust for best performance" / reduced-motion from silently freezing BLACK SMOKE on desktop */
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-bs-animations="on"]) *,
+  html:not([data-bs-animations="on"]) *::before,
+  html:not([data-bs-animations="on"]) *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

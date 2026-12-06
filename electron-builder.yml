@@ -1,0 +1,73 @@
+appId: com.blackstream.desktop
+productName: BLACK STREAM
+copyright: Copyright © 2026 BLACK STREAM
+asar: true
+compression: normal
+npmRebuild: false
+nodeGypRebuild: false
+buildDependenciesFromSource: false
+
+directories:
+  output: release
+  buildResources: electron/assets
+
+protocols:
+  - name: BLACK STREAM
+    schemes:
+      - blackstream
+
+# Strict whitelist: package ONLY the production frontend build (dist/) and
+# Electron desktop shell (electron/). Never include .env, server credentials,
+# backend Express code (server.ts), source files, Supabase SQL migrations, or tests.
+files:
+  - from: dist
+    to: dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+  - from: electron
+    to: electron
+    filter:
+      - "**/*.cjs"
+      - "assets/icon.ico"
+      - "assets/icon.png"
+      - "!**/*.test.*"
+  - package.json
+  - "!node_modules/**/*"
+  - "!**/.env*"
+  - "!server.ts"
+  - "!src/**/*"
+  - "!tests/**/*"
+  - "!supabase/**/*"
+  - "!scripts/**/*"
+  - "!release/**/*"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: electron/assets/icon.ico
+  executableName: BLACK STREAM
+  artifactName: BLACK-STREAM-Setup-${version}-${arch}.${ext}
+  requestedExecutionLevel: asInvoker
+  signAndEditExecutable: true
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: BLACK STREAM
+  uninstallDisplayName: BLACK STREAM
+  installerIcon: electron/assets/icon.ico
+  uninstallerIcon: electron/assets/icon.ico
+  installerHeaderIcon: electron/assets/icon.ico
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true
+  language: "1046"
+  installerLanguages:
+    - pt_BR
+    - en_US
