@@ -186,6 +186,11 @@ const SettingsModal = lazy(() =>
     default: m.SettingsModal,
   })),
 );
+const DesktopUpdateBanner = lazy(() =>
+  retryDynamicImport(() => import('./components/DesktopUpdateBanner')).then((m) => ({
+    default: m.DesktopUpdateBanner,
+  })),
+);
 
 const prefetchedRouteChunks = new Set<string>();
 
@@ -2535,6 +2540,13 @@ function MainBlackStreamApp() {
           />
         </Suspense>
       )}
+
+      {typeof window !== 'undefined' &&
+        Boolean(window.blackStreamDesktop?.isDesktopUpdaterSupported) && (
+          <Suspense fallback={null}>
+            <DesktopUpdateBanner />
+          </Suspense>
+        )}
 
       {toastBanner}
     </div>

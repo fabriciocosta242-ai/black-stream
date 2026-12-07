@@ -23,6 +23,9 @@ import {
 process.env.BLACK_STREAM_SKIP_LISTEN = '1';
 const { createAppServer } = await import('../server.ts');
 
+import { build as viteBuild } from 'vite';
+import { resolvePublicBuildEnv } from '../scripts/publicBuildEnv';
+
 const require = createRequire(import.meta.url);
 const runtimeConfig = require('../electron/runtimeConfig.cjs') as {
   buildProxyResponseHeaders: (headers: Headers) => Headers;
@@ -30,6 +33,20 @@ const runtimeConfig = require('../electron/runtimeConfig.cjs') as {
   parseDesktopOAuthCallbackUrl: (
     rawUrl: string,
   ) => { code: string; error: string; errorDescription: string } | null;
+  readBundledDesktopApiBaseUrl: (distDir: string) => string | null;
+  resolveDesktopRuntimeConfig: (options?: {
+    isPackaged?: boolean;
+    env?: Record<string, string | undefined>;
+    distDir?: string;
+    baseDir?: string;
+  }) => {
+    mode: string;
+    appUrl: string;
+    origin: string;
+    distDir: string;
+    useLocalProtocol: boolean;
+    apiBaseUrl: string | null;
+  };
 };
 
 describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', () => {
@@ -348,5 +365,130 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
     );
     assert.match(builderYml, /protocols:/);
     assert.match(builderYml, /-\s*blackstream/);
+  });
+
+  it('carrega VITE_BLACK_STREAM_API_URL de .env.production.local mesmo com UTF-8 BOM, UTF-16LE ou placeholder vazio no ambiente', () => {
+    const tmpEnvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-public-env-'));
+    try {
+      // 1. UTF-8 BOM (Windows Notepad) + empty .env placeholder + empty process.env placeholder
+      fs.writeFileSync(
+        path.join(tmpEnvDir, '.env'),
+        'VITE_BLACK_STREAM_API_URL=""\nSUPABASE_SERVICE_ROLE_KEY=never_expose_me\n',
+      );
+      fs.writeFileSync(
+        path.join(tmpEnvDir, '.env.production.local'),
+        '\uFEFFVITE_BLACK_STREAM_API_URL=https://black-stream.onrender.com/\r\nVITE_SUPABASE_URL=https://demo.supabase.co\r\nSUPABASE_SERVICE_ROLE_KEY=secret_2\r\n',
+        'utf8',
+      );
+      const fromBom = resolvePublicBuildEnv('production', tmpEnvDir, {
+        VITE_BLACK_STREAM_API_URL: '',
+      });
+      assert.equal(fromBom.apiBaseUrl, 'https://black-stream.onrender.com');
+      assert.equal(fromBom.supabaseUrl, 'https://demo.supabase.co');
+      assert.equal(
+        'SUPABASE_SERVICE_ROLE_KEY' in (fromBom as unknown as Record<string, unknown>),
+        false,
+      );
+
+      // 2. UTF-16LE with BOM (Windows PowerShell Out-File / >)
+      const utf16Content = Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(
+          'VITE_BLACK_STREAM_API_URL=https://black-stream.onrender.com\r\n',
+          'utf16le',
+        ),
+      ]);
+      fs.writeFileSync(path.join(tmpEnvDir, '.env.production.local'), utf16Content);
+      const fromUtf16 = resolvePublicBuildEnv('production', tmpEnvDir, {});
+      assert.equal(fromUtf16.apiBaseUrl, 'https://black-stream.onrender.com');
+    } finally {
+      fs.rmSync(tmpEnvDir, { recursive: true, force: true });
+    }
+  });
+
+  it('build de produção Vite embute VITE_BLACK_STREAM_API_URL no bundle e em dist/desktop-runtime.json para o Electron empacotado', async () => {
+    const tmpEnvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-vite-env-'));
+    const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-vite-out-'));
+    const secretSentinel = 'SERVICE_ROLE_SECRET_MUST_NEVER_LEAK_9911';
+
+    try {
+      // Simulate Windows .env.production.local saved with UTF-8 BOM + CRLF
+      fs.writeFileSync(
+        path.join(tmpEnvDir, '.env.production.local'),
+        [
+          '\uFEFFVITE_BLACK_STREAM_API_URL=https://black-stream.onrender.com',
+          'VITE_SUPABASE_URL=https://demo.supabase.co',
+          'VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_demo_only',
+          `SUPABASE_SERVICE_ROLE_KEY=${secretSentinel}`,
+        ].join('\r\n'),
+        'utf8',
+      );
+
+      await viteBuild({
+        configFile: path.resolve(import.meta.dirname, '..', 'vite.config.ts'),
+        envDir: tmpEnvDir,
+        logLevel: 'silent',
+        build: { outDir: tmpOutDir },
+      });
+
+      // 1. Verify dist/desktop-runtime.json contains ONLY public apiBaseUrl (zero secrets)
+      const manifestPath = path.join(tmpOutDir, 'desktop-runtime.json');
+      assert.equal(fs.existsSync(manifestPath), true, 'dist/desktop-runtime.json deve ser gerado');
+      const manifestRaw = fs.readFileSync(manifestPath, 'utf8');
+      assert.equal(manifestRaw.includes(secretSentinel), false);
+      assert.equal(manifestRaw.includes('sb_publishable_demo_only'), false);
+      const manifest = JSON.parse(manifestRaw) as { apiBaseUrl?: unknown };
+      assert.deepEqual(manifest, { apiBaseUrl: 'https://black-stream.onrender.com' });
+
+      // 2. Verify compiled JS bundle embeds the production backend URL and zero secrets
+      const assetsDir = path.join(tmpOutDir, 'assets');
+      const jsFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js'));
+      let foundBackendUrl = false;
+      for (const file of jsFiles) {
+        const content = fs.readFileSync(path.join(assetsDir, file), 'utf8');
+        assert.equal(
+          content.includes(secretSentinel),
+          false,
+          `Bundle ${file} não pode conter segredos do servidor`,
+        );
+        if (content.includes('https://black-stream.onrender.com')) {
+          foundBackendUrl = true;
+        }
+      }
+      assert.equal(
+        foundBackendUrl,
+        true,
+        'Bundle de produção deve conter VITE_BLACK_STREAM_API_URL embutida',
+      );
+
+      // 3. Verify packaged Electron app resolves apiBaseUrl from dist/desktop-runtime.json even with empty process.env
+      const packagedCfg = runtimeConfig.resolveDesktopRuntimeConfig({
+        isPackaged: true,
+        env: {},
+        distDir: tmpOutDir,
+      });
+      assert.equal(packagedCfg.mode, 'local-dist');
+      assert.equal(packagedCfg.apiBaseUrl, 'https://black-stream.onrender.com');
+
+      // 4. Verify runtime env override still takes precedence over bundled manifest
+      const overrideCfg = runtimeConfig.resolveDesktopRuntimeConfig({
+        isPackaged: true,
+        env: { BLACK_STREAM_API_URL: 'https://override.blackstream.app/' },
+        distDir: tmpOutDir,
+      });
+      assert.equal(overrideCfg.apiBaseUrl, 'https://override.blackstream.app');
+
+      // 5. Verify dev-server mode does NOT inherit stale dist/desktop-runtime.json
+      const devCfg = runtimeConfig.resolveDesktopRuntimeConfig({
+        isPackaged: false,
+        env: {},
+        distDir: tmpOutDir,
+      });
+      assert.equal(devCfg.mode, 'dev-server');
+      assert.equal(devCfg.apiBaseUrl, null);
+    } finally {
+      fs.rmSync(tmpEnvDir, { recursive: true, force: true });
+      fs.rmSync(tmpOutDir, { recursive: true, force: true });
+    }
   });
 });

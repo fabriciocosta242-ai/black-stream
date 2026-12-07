@@ -39,6 +39,7 @@ const {
   resolveLocalDistFile,
   resolveWindowIconPath,
 } = require('./runtimeConfig.cjs');
+const { createDesktopUpdaterController } = require('./updater.cjs');
 
 const DEFAULT_ACCELERATOR = 'F10';
 const FAST_ENUM_TIMEOUT_MS = 2500;
@@ -116,6 +117,46 @@ let latestOverlayState = null;
 let latestMiniBlackState = null;
 let pendingDesktopSourceSelection = null;
 let pendingOAuthCallbackPayload = null;
+let desktopUpdater = null;
+
+function broadcastUpdaterState(updaterState) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('blackstream:updater-state', updaterState);
+    }
+  } catch {
+    // Ignore broadcast failure during window teardown
+  }
+}
+
+function prepareAppForUpdateRestart() {
+  isQuitting = true;
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.removeAllListeners('close');
+    overlayWindow.destroy();
+    overlayWindow = null;
+  }
+  if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+    miniBlackWindow.removeAllListeners('close');
+    miniBlackWindow.destroy();
+    miniBlackWindow = null;
+  }
+}
+
+function ensureDesktopUpdater() {
+  if (desktopUpdater) return desktopUpdater;
+  desktopUpdater = createDesktopUpdaterController({
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+    currentVersion: app.getVersion(),
+    resourcesPath: process.resourcesPath || '',
+    updateFeedUrl: runtimeConfig.updateFeedUrl || '',
+    onStateChange: broadcastUpdaterState,
+    onBeforeInstallQuit: prepareAppForUpdateRestart,
+  });
+  desktopUpdater.init();
+  return desktopUpdater;
+}
 
 function dispatchDesktopOAuthCallback(payload) {
   if (!payload) return;
@@ -345,6 +386,9 @@ function createMainWindow() {
       pendingOAuthCallbackPayload = null;
       mainWindow.webContents.send('blackstream:oauth-callback', payload);
     }
+    if (desktopUpdater && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('blackstream:updater-state', desktopUpdater.getState());
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -413,6 +457,7 @@ function ensureOverlayWindow() {
     backgroundColor: '#00000000',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
+      additionalArguments: PRELOAD_ADDITIONAL_ARGS,
       contextIsolation: true,
       nodeIntegration: false,
     },
@@ -462,6 +507,7 @@ function ensureMiniBlackWindow() {
     backgroundColor: '#060608',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
+      additionalArguments: PRELOAD_ADDITIONAL_ARGS,
       contextIsolation: true,
       nodeIntegration: false,
     },
@@ -665,7 +711,12 @@ function registerDesktopShortcut(acceleratorRaw) {
   }
 }
 
+ipcMain.on('blackstream:get-api-base-url-sync', (event) => {
+  event.returnValue = runtimeConfig.apiBaseUrl || null;
+});
+
 ipcMain.handle('blackstream:get-runtime-info', () => {
+  const updaterState = desktopUpdater ? desktopUpdater.getState() : null;
   return {
     appName: APP_NAME,
     appVersion: app.getVersion(),
@@ -673,7 +724,28 @@ ipcMain.handle('blackstream:get-runtime-info', () => {
     mode: runtimeConfig.mode,
     platform: process.platform,
     apiBaseUrl: runtimeConfig.apiBaseUrl,
+    isUpdaterSupported: Boolean(updaterState && updaterState.supported),
   };
+});
+
+ipcMain.handle('blackstream:updater-get-state', () => {
+  return ensureDesktopUpdater().getState();
+});
+
+ipcMain.handle('blackstream:updater-check', async () => {
+  return ensureDesktopUpdater().checkForUpdates({ manual: true });
+});
+
+ipcMain.handle('blackstream:updater-download', async () => {
+  return ensureDesktopUpdater().downloadUpdate();
+});
+
+ipcMain.handle('blackstream:updater-defer', () => {
+  return ensureDesktopUpdater().deferUpdate();
+});
+
+ipcMain.handle('blackstream:updater-install', () => {
+  return ensureDesktopUpdater().installAndRestart();
 });
 
 ipcMain.handle('blackstream:open-oauth-external', async (_event, rawUrl) => {
@@ -1072,6 +1144,8 @@ if (hasSingleInstanceLock) {
 
     ensureOverlayWindow();
     ensureMiniBlackWindow();
+    const updater = ensureDesktopUpdater();
+    updater.startAutoCheckSchedule();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -1083,6 +1157,9 @@ if (hasSingleInstanceLock) {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (desktopUpdater) {
+    desktopUpdater.stopAutoCheckSchedule();
+  }
 });
 
 app.on('will-quit', () => {

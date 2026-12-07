@@ -103,21 +103,24 @@ export function PixSupportModal({
     let ws: WebSocket | null = null;
 
     try {
-      ws = new WebSocket(buildRealtimeWsUrl(charge.id));
-      ws.onmessage = (evt) => {
-        if (!active) return;
-        try {
-          const parsed = JSON.parse(String(evt.data || '{}')) as RealtimeServerEvent;
-          if (
-            parsed.type === 'pix:charge-updated' &&
-            parsed.charge.id === charge.id
-          ) {
-            setCharge(parsed.charge);
+      const wsUrl = buildRealtimeWsUrl(charge.id);
+      if (wsUrl) {
+        ws = new WebSocket(wsUrl);
+        ws.onmessage = (evt) => {
+          if (!active) return;
+          try {
+            const parsed = JSON.parse(String(evt.data || '{}')) as RealtimeServerEvent;
+            if (
+              parsed.type === 'pix:charge-updated' &&
+              parsed.charge.id === charge.id
+            ) {
+              setCharge(parsed.charge);
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-      };
+        };
+      }
     } catch {
       // ignore websocket fallback to polling
     }

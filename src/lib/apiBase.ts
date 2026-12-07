@@ -8,6 +8,8 @@
  * `window.blackStreamDesktop.apiBaseUrl` (runtime `BLACK_STREAM_API_URL`).
  */
 
+declare const __BLACK_STREAM_BUILD_API_URL__: string | undefined;
+
 interface DesktopApiWindow extends Window {
   __BLACK_STREAM_PUBLIC_CONFIG__?: {
     apiBaseUrl?: string;
@@ -51,10 +53,16 @@ export function readConfiguredApiBaseUrl(): string | null {
   if (apiBaseOverrideForTests !== undefined) {
     resolved = normalizeApiBaseUrl(apiBaseOverrideForTests);
   } else {
-    const metaEnv =
+    // Direct static accesses allow Vite's bundler & define plugin to inline
+    // VITE_BLACK_STREAM_API_URL reliably in production builds.
+    const staticViteApiUrl =
       typeof import.meta !== 'undefined' && import.meta.env
-        ? (import.meta.env as Record<string, string | undefined>)
-        : {};
+        ? import.meta.env.VITE_BLACK_STREAM_API_URL
+        : undefined;
+    const definedBuildApiUrl =
+      typeof __BLACK_STREAM_BUILD_API_URL__ === 'string'
+        ? __BLACK_STREAM_BUILD_API_URL__
+        : undefined;
     const nodeEnv =
       typeof process !== 'undefined' && process.env
         ? (process.env as Record<string, string | undefined>)
@@ -63,7 +71,8 @@ export function readConfiguredApiBaseUrl(): string | null {
     const candidates: Array<unknown> = [
       win?.__BLACK_STREAM_PUBLIC_CONFIG__?.apiBaseUrl,
       win?.blackStreamDesktop?.apiBaseUrl,
-      metaEnv.VITE_BLACK_STREAM_API_URL,
+      staticViteApiUrl,
+      definedBuildApiUrl,
       nodeEnv.VITE_BLACK_STREAM_API_URL,
     ];
 

@@ -1,0 +1,764 @@
+/**
+ * BLACK STREAM — Electron Desktop Auto-Updater Engine
+ *
+ * Wraps `electron-updater` (NSIS on Windows) with:
+ *  - Strict HTTPS-only validation for optional custom update feed URLs
+ *  - Native SHA-512 integrity verification & Windows Authenticode verification
+ *    (never disables signature or TLS verification)
+ *  - Deduplicated check/download state machine (no repeated downloads when
+ *    already up to date or already downloaded)
+ *  - Safe plain-text release notes sanitization (no raw HTML passed to UI)
+ *  - User-controlled flow: check -> notify -> download with live progress ->
+ *    install & restart OR defer without losing local data/session
+ *  - Clean shutdown hook so hidden overlay / Mini Black windows never block
+ *    NSIS quitAndInstall()
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+
+const INITIAL_STARTUP_CHECK_DELAY_MS = 12_000;
+const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const MAX_RELEASE_NOTES_LENGTH = 2000;
+
+function isBlockedPrivateHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local')
+  ) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates an optional custom HTTPS update feed URL (generic provider).
+ * Strictly requires HTTPS and rejects local/private/metadata addresses.
+ */
+function normalizeSecureUpdateFeedUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (isBlockedPrivateHost(parsed.hostname)) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses a semantic version string (e.g. "v1.2.3" or "1.2.3-beta.1") into numeric tuple.
+ */
+function parseSemverTuple(rawVersion) {
+  const cleaned = String(rawVersion || '')
+    .trim()
+    .replace(/^v/i, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(cleaned);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] || '',
+  };
+}
+
+/**
+ * Returns >0 if a > b, <0 if a < b, 0 if equal.
+ */
+function compareSemver(a, b) {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  if (!pa || !pb) {
+    return String(a || '').localeCompare(String(b || ''));
+  }
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  if (pa.prerelease === pb.prerelease) return 0;
+  if (!pa.prerelease) return 1;
+  if (!pb.prerelease) return -1;
+  return pa.prerelease.localeCompare(pb.prerelease);
+}
+
+/**
+ * Converts release notes (string or array of release-note objects) to safe plain text.
+ * Strips HTML tags so the renderer never handles untrusted markup.
+ */
+function sanitizeReleaseNotes(rawNotes) {
+  if (!rawNotes) return null;
+  let combined = '';
+  if (typeof rawNotes === 'string') {
+    combined = rawNotes;
+  } else if (Array.isArray(rawNotes)) {
+    combined = rawNotes
+      .map((entry) => {
+        if (typeof entry === 'string') return entry;
+        if (entry && typeof entry === 'object') {
+          const ver = typeof entry.version === 'string' ? `v${entry.version.replace(/^v/i, '')}: ` : '';
+          const note = typeof entry.note === 'string' ? entry.note : '';
+          return `${ver}${note}`.trim();
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  const stripped = combined
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n\n')
+    .replace(/<\/li>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!stripped) return null;
+  if (stripped.length > MAX_RELEASE_NOTES_LENGTH) {
+    return `${stripped.slice(0, MAX_RELEASE_NOTES_LENGTH - 3).trim()}...`;
+  }
+  return stripped;
+}
+
+/**
+ * Translates raw electron-updater / network / integrity / signature errors into
+ * clear Portuguese messages for end users without exposing internal stack traces.
+ */
+function formatUpdaterError(err) {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : 'Erro desconhecido ao verificar atualizações.';
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('enotfound') ||
+    lower.includes('econnrefused') ||
+    lower.includes('econnreset') ||
+    lower.includes('err_internet_disconnected') ||
+    lower.includes('err_name_not_resolved') ||
+    lower.includes('network')
+  ) {
+    return 'Não foi possível conectar ao servidor de atualizações. Verifique sua conexão com a internet e tente novamente.';
+  }
+  if (lower.includes('etimedout') || lower.includes('timeout')) {
+    return 'A verificação de atualizações demorou mais que o esperado. Tente novamente em instantes.';
+  }
+  if (lower.includes('sha512') || lower.includes('checksum') || lower.includes('integrity')) {
+    return 'A verificação de integridade (SHA-512) do pacote falhou. O arquivo foi descartado por segurança — tente baixar novamente.';
+  }
+  if (
+    lower.includes('signature') ||
+    lower.includes('authenticode') ||
+    lower.includes('signed') ||
+    lower.includes('publisher')
+  ) {
+    return 'A verificação da assinatura digital da atualização falhou. A instalação foi bloqueada por segurança.';
+  }
+  if (lower.includes('404') || lower.includes('cannot find latest.yml') || lower.includes('no published versions')) {
+    return 'Nenhuma versão publicada foi encontrada no canal de atualizações ainda.';
+  }
+  if (lower.includes('403') || lower.includes('401') || lower.includes('rate limit')) {
+    return 'O servidor de atualizações recusou ou limitou temporariamente a consulta. Tente novamente mais tarde.';
+  }
+  if (lower.includes('eacces') || lower.includes('eperm') || lower.includes('enospc')) {
+    return 'Não foi possível gravar o arquivo de atualização no disco. Verifique o espaço disponível e as permissões do Windows.';
+  }
+  return 'Falha ao processar a atualização automática. Tente novamente mais tarde.';
+}
+
+function hasPackagedAppUpdateConfig(resourcesPath, existsSync = fs.existsSync) {
+  if (!resourcesPath || typeof resourcesPath !== 'string') return false;
+  try {
+    return Boolean(existsSync(path.join(resourcesPath, 'app-update.yml')));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Creates a state-managed desktop updater controller backed by electron-updater.
+ * All Electron & autoUpdater dependencies can be injected for deterministic testing.
+ */
+function createDesktopUpdaterController(options = {}) {
+  const isPackaged = Boolean(options.isPackaged);
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
+  const currentVersion =
+    typeof options.currentVersion === 'string' && options.currentVersion.trim()
+      ? options.currentVersion.trim()
+      : '1.0.0';
+  const resourcesPath =
+    typeof options.resourcesPath === 'string'
+      ? options.resourcesPath
+      : process.resourcesPath || '';
+  const customFeedUrl = normalizeSecureUpdateFeedUrl(options.updateFeedUrl || '');
+  const existsSync =
+    typeof options.existsSync === 'function' ? options.existsSync : fs.existsSync;
+  const onStateChange =
+    typeof options.onStateChange === 'function' ? options.onStateChange : () => {};
+  const onBeforeInstallQuit =
+    typeof options.onBeforeInstallQuit === 'function'
+      ? options.onBeforeInstallQuit
+      : () => {};
+  const logger = options.logger || {
+    info: (...args) => console.log('[BLACK STREAM Updater]', ...args),
+    warn: (...args) => console.warn('[BLACK STREAM Updater]', ...args),
+    error: (...args) => console.error('[BLACK STREAM Updater]', ...args),
+    debug: () => {},
+  };
+
+  let autoUpdater = options.autoUpdater || null;
+  const hasAppUpdateYml = hasPackagedAppUpdateConfig(resourcesPath, existsSync);
+  const canCheckPlatform = platform === 'win32' || platform === 'darwin' || platform === 'linux';
+  const hasConfiguredChannel = Boolean(customFeedUrl || hasAppUpdateYml);
+
+  let state = {
+    supported: false,
+    channelConfigured: hasConfiguredChannel,
+    providerLabel: customFeedUrl
+      ? 'Servidor HTTPS de atualizações'
+      : hasAppUpdateYml
+        ? 'GitHub Releases (oficial)'
+        : 'Canal não configurado',
+    status: 'unsupported',
+    currentVersion,
+    availableVersion: null,
+    releaseDate: null,
+    releaseNotes: null,
+    progress: null,
+    deferred: false,
+    lastCheckedAt: null,
+    error: null,
+    manualTrigger: false,
+  };
+
+  let checkInFlight = null;
+  let downloadInFlight = null;
+  let startupTimer = null;
+  let periodicTimer = null;
+  let initialized = false;
+  let deferredVersion = null;
+  let downloadedVersion = null;
+  let currentCheckIsManual = false;
+
+  function emitState(patch) {
+    state = {
+      ...state,
+      ...patch,
+    };
+    try {
+      onStateChange(getState());
+    } catch {
+      // Ignore broadcast errors when window is closed
+    }
+  }
+
+  function getState() {
+    return {
+      ...state,
+      progress: state.progress ? { ...state.progress } : null,
+    };
+  }
+
+  function loadElectronUpdaterIfNeeded() {
+    if (autoUpdater) return autoUpdater;
+    try {
+      const mod = require('electron-updater');
+      autoUpdater = mod.autoUpdater || null;
+      return autoUpdater;
+    } catch (err) {
+      logger.warn(
+        'electron-updater não pôde ser carregado:',
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    }
+  }
+
+  function init() {
+    if (initialized) return getState();
+    initialized = true;
+
+    if (!isPackaged) {
+      emitState({
+        supported: false,
+        status: 'unsupported',
+        error: null,
+      });
+      return getState();
+    }
+
+    if (!canCheckPlatform || !hasConfiguredChannel) {
+      emitState({
+        supported: false,
+        status: 'unsupported',
+        error: null,
+      });
+      return getState();
+    }
+
+    const updater = loadElectronUpdaterIfNeeded();
+    if (!updater) {
+      emitState({
+        supported: false,
+        status: 'unsupported',
+        error: 'Módulo de atualização automática indisponível neste pacote.',
+      });
+      return getState();
+    }
+
+    // Security & UX defaults:
+    // - Never auto-download silently without user consent (avoids bandwidth spikes during games)
+    // - Never allow downgrades or prereleases on the stable channel
+    // - Keep autoInstallOnAppQuit true ONLY once a verified download completes
+    // - Never disable verifyUpdateCodeSignature or TLS verification
+    updater.autoDownload = false;
+    updater.autoInstallOnAppQuit = true;
+    updater.autoRunAppAfterInstall = true;
+    updater.allowDowngrade = false;
+    updater.allowPrerelease = false;
+    updater.logger = logger;
+
+    if (customFeedUrl && typeof updater.setFeedURL === 'function') {
+      updater.setFeedURL({
+        provider: 'generic',
+        url: customFeedUrl,
+      });
+    }
+
+    updater.on('checking-for-update', () => {
+      emitState({
+        status: 'checking',
+        error: null,
+      });
+    });
+
+    updater.on('update-available', (info) => {
+      const nextVersion =
+        info && typeof info.version === 'string' && info.version.trim()
+          ? info.version.trim()
+          : null;
+
+      // Guard against re-downloading the currently installed or older version
+      if (!nextVersion || compareSemver(nextVersion, currentVersion) <= 0) {
+        emitState({
+          status: 'not-available',
+          availableVersion: null,
+          releaseDate: null,
+          releaseNotes: null,
+          progress: null,
+          deferred: false,
+          lastCheckedAt: Date.now(),
+          error: null,
+        });
+        return;
+      }
+
+      // If this exact version was already downloaded in this session, keep ready-to-install state
+      if (downloadedVersion && compareSemver(downloadedVersion, nextVersion) === 0) {
+        emitState({
+          status: 'downloaded',
+          availableVersion: nextVersion,
+          releaseDate:
+            info && typeof info.releaseDate === 'string' ? info.releaseDate : state.releaseDate,
+          releaseNotes: sanitizeReleaseNotes(info?.releaseNotes) ?? state.releaseNotes,
+          deferred: currentCheckIsManual ? false : deferredVersion === nextVersion,
+          lastCheckedAt: Date.now(),
+          error: null,
+        });
+        return;
+      }
+
+      emitState({
+        status: 'available',
+        availableVersion: nextVersion,
+        releaseDate:
+          info && typeof info.releaseDate === 'string' ? info.releaseDate : null,
+        releaseNotes: sanitizeReleaseNotes(info?.releaseNotes),
+        progress: null,
+        deferred: currentCheckIsManual ? false : deferredVersion === nextVersion,
+        lastCheckedAt: Date.now(),
+        error: null,
+      });
+    });
+
+    updater.on('update-not-available', () => {
+      emitState({
+        status: 'not-available',
+        availableVersion: null,
+        releaseDate: null,
+        releaseNotes: null,
+        progress: null,
+        deferred: false,
+        lastCheckedAt: Date.now(),
+        error: null,
+      });
+    });
+
+    updater.on('download-progress', (progressObj) => {
+      const percent =
+        progressObj && typeof progressObj.percent === 'number' && Number.isFinite(progressObj.percent)
+          ? Math.max(0, Math.min(100, Math.round(progressObj.percent * 10) / 10))
+          : 0;
+      const bytesPerSecond =
+        progressObj && typeof progressObj.bytesPerSecond === 'number' && Number.isFinite(progressObj.bytesPerSecond)
+          ? Math.max(0, Math.round(progressObj.bytesPerSecond))
+          : 0;
+      const transferred =
+        progressObj && typeof progressObj.transferred === 'number' && Number.isFinite(progressObj.transferred)
+          ? Math.max(0, Math.round(progressObj.transferred))
+          : 0;
+      const total =
+        progressObj && typeof progressObj.total === 'number' && Number.isFinite(progressObj.total)
+          ? Math.max(0, Math.round(progressObj.total))
+          : 0;
+
+      emitState({
+        status: 'downloading',
+        deferred: false,
+        progress: {
+          percent,
+          bytesPerSecond,
+          transferred,
+          total,
+        },
+        error: null,
+      });
+    });
+
+    updater.on('update-downloaded', (info) => {
+      const readyVersion =
+        info && typeof info.version === 'string' && info.version.trim()
+          ? info.version.trim()
+          : state.availableVersion;
+      downloadedVersion = readyVersion;
+      deferredVersion = null;
+      emitState({
+        status: 'downloaded',
+        availableVersion: readyVersion,
+        releaseDate:
+          info && typeof info.releaseDate === 'string' ? info.releaseDate : state.releaseDate,
+        releaseNotes: sanitizeReleaseNotes(info?.releaseNotes) ?? state.releaseNotes,
+        progress: {
+          percent: 100,
+          bytesPerSecond: 0,
+          transferred: state.progress?.total || state.progress?.transferred || 0,
+          total: state.progress?.total || state.progress?.transferred || 0,
+        },
+        deferred: false,
+        error: null,
+      });
+    });
+
+    updater.on('error', (err) => {
+      const friendly = formatUpdaterError(err);
+      logger.warn('Erro no atualizador:', err instanceof Error ? err.message : String(err));
+      // During silent automatic startup/periodic checks, avoid flashing disruptive errors
+      // when offline — keep idle/previous status unless triggered manually or during download.
+      if (!currentCheckIsManual && !downloadInFlight && state.status === 'checking') {
+        emitState({
+          status: 'idle',
+          lastCheckedAt: Date.now(),
+          error: null,
+          manualTrigger: false,
+        });
+        return;
+      }
+      emitState({
+        status: 'error',
+        error: friendly,
+        progress: null,
+        deferred: false,
+      });
+    });
+
+    emitState({
+      supported: true,
+      status: 'idle',
+      error: null,
+    });
+
+    return getState();
+  }
+
+  function startAutoCheckSchedule() {
+    if (!initialized) init();
+    if (!state.supported) return;
+
+    const initialDelay =
+      typeof options.initialDelayMs === 'number' && options.initialDelayMs >= 0
+        ? options.initialDelayMs
+        : INITIAL_STARTUP_CHECK_DELAY_MS;
+    const periodicInterval =
+      typeof options.periodicIntervalMs === 'number' && options.periodicIntervalMs > 0
+        ? options.periodicIntervalMs
+        : PERIODIC_CHECK_INTERVAL_MS;
+
+    if (startupTimer) clearTimeout(startupTimer);
+    if (periodicTimer) clearInterval(periodicTimer);
+
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      void checkForUpdates({ manual: false });
+    }, initialDelay);
+
+    periodicTimer = setInterval(() => {
+      if (state.status !== 'downloading' && state.status !== 'downloaded' && state.status !== 'installing') {
+        void checkForUpdates({ manual: false });
+      }
+    }, periodicInterval);
+  }
+
+  function stopAutoCheckSchedule() {
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+    if (periodicTimer) {
+      clearInterval(periodicTimer);
+      periodicTimer = null;
+    }
+  }
+
+  async function checkForUpdates(opts = {}) {
+    if (!initialized) init();
+    const manual = Boolean(opts.manual);
+
+    if (!state.supported || !autoUpdater) {
+      return {
+        ok: false,
+        state: getState(),
+        error: !isPackaged
+          ? 'A verificação automática funciona no aplicativo Windows instalado.'
+          : 'Canal de atualizações não configurado neste pacote.',
+      };
+    }
+
+    if (state.status === 'downloading') {
+      return { ok: true, state: getState() };
+    }
+
+    if (state.status === 'downloaded' && downloadedVersion) {
+      if (manual) {
+        emitState({ deferred: false, manualTrigger: true });
+      }
+      return { ok: true, state: getState() };
+    }
+
+    if (checkInFlight) {
+      if (manual) {
+        currentCheckIsManual = true;
+        emitState({ manualTrigger: true });
+      }
+      return checkInFlight;
+    }
+
+    currentCheckIsManual = manual;
+    emitState({
+      status: 'checking',
+      error: null,
+      manualTrigger: manual,
+    });
+
+    checkInFlight = (async () => {
+      try {
+        await autoUpdater.checkForUpdates();
+        return { ok: true, state: getState() };
+      } catch (err) {
+        const friendly = formatUpdaterError(err);
+        if (manual) {
+          emitState({
+            status: 'error',
+            error: friendly,
+            lastCheckedAt: Date.now(),
+            manualTrigger: true,
+          });
+        } else {
+          emitState({
+            status: 'idle',
+            lastCheckedAt: Date.now(),
+            error: null,
+            manualTrigger: false,
+          });
+        }
+        return { ok: false, state: getState(), error: friendly };
+      } finally {
+        checkInFlight = null;
+        currentCheckIsManual = false;
+      }
+    })();
+
+    return checkInFlight;
+  }
+
+  async function downloadUpdate() {
+    if (!initialized) init();
+
+    if (!state.supported || !autoUpdater) {
+      return {
+        ok: false,
+        state: getState(),
+        error: 'Atualização automática indisponível neste ambiente.',
+      };
+    }
+
+    // Prevent duplicate download if already downloaded for this version
+    if (
+      state.status === 'downloaded' &&
+      downloadedVersion &&
+      (!state.availableVersion || compareSemver(downloadedVersion, state.availableVersion) === 0)
+    ) {
+      return { ok: true, state: getState() };
+    }
+
+    if (state.status !== 'available' && state.status !== 'error') {
+      return {
+        ok: false,
+        state: getState(),
+        error: 'Nenhuma atualização pendente para baixar.',
+      };
+    }
+
+    if (!state.availableVersion || compareSemver(state.availableVersion, currentVersion) <= 0) {
+      return {
+        ok: false,
+        state: getState(),
+        error: 'O aplicativo já está na versão mais recente.',
+      };
+    }
+
+    if (downloadInFlight) {
+      return downloadInFlight;
+    }
+
+    emitState({
+      status: 'downloading',
+      deferred: false,
+      manualTrigger: true,
+      error: null,
+      progress: {
+        percent: 0,
+        bytesPerSecond: 0,
+        transferred: 0,
+        total: 0,
+      },
+    });
+
+    downloadInFlight = (async () => {
+      try {
+        await autoUpdater.downloadUpdate();
+        return { ok: true, state: getState() };
+      } catch (err) {
+        const friendly = formatUpdaterError(err);
+        emitState({
+          status: 'error',
+          error: friendly,
+          progress: null,
+          deferred: false,
+        });
+        return { ok: false, state: getState(), error: friendly };
+      } finally {
+        downloadInFlight = null;
+      }
+    })();
+
+    return downloadInFlight;
+  }
+
+  function deferUpdate() {
+    if (state.availableVersion) {
+      deferredVersion = state.availableVersion;
+    }
+    emitState({
+      deferred: true,
+    });
+    return { ok: true, state: getState() };
+  }
+
+  function installAndRestart() {
+    if (!state.supported || !autoUpdater) {
+      return {
+        ok: false,
+        state: getState(),
+        error: 'Atualização automática indisponível neste ambiente.',
+      };
+    }
+    if (state.status !== 'downloaded' || !downloadedVersion) {
+      return {
+        ok: false,
+        state: getState(),
+        error: 'Aguarde a conclusão do download antes de instalar a atualização.',
+      };
+    }
+
+    emitState({
+      status: 'installing',
+      error: null,
+    });
+
+    try {
+      stopAutoCheckSchedule();
+      // Allow main process to mark isQuitting=true and destroy hidden overlays
+      // so NSIS quitAndInstall() is never blocked by close preventDefault().
+      onBeforeInstallQuit();
+      autoUpdater.quitAndInstall(false, true);
+      return { ok: true, state: getState() };
+    } catch (err) {
+      const friendly = formatUpdaterError(err);
+      emitState({
+        status: 'error',
+        error: friendly,
+      });
+      return { ok: false, state: getState(), error: friendly };
+    }
+  }
+
+  return {
+    init,
+    getState,
+    startAutoCheckSchedule,
+    stopAutoCheckSchedule,
+    checkForUpdates,
+    downloadUpdate,
+    deferUpdate,
+    installAndRestart,
+  };
+}
+
+module.exports = {
+  INITIAL_STARTUP_CHECK_DELAY_MS,
+  PERIODIC_CHECK_INTERVAL_MS,
+  compareSemver,
+  createDesktopUpdaterController,
+  formatUpdaterError,
+  hasPackagedAppUpdateConfig,
+  normalizeSecureUpdateFeedUrl,
+  sanitizeReleaseNotes,
+};

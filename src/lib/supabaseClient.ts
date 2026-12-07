@@ -25,10 +25,18 @@ function readRuntimeWindowConfig(): RuntimePublicConfig {
 
 export function readSupabaseEnvConfig(): SupabaseEnvConfig {
   const runtimeCfg = readRuntimeWindowConfig();
-  const metaEnv =
+  const viteSupabaseUrl =
     typeof import.meta !== 'undefined' && import.meta.env
-      ? (import.meta.env as Record<string, string | undefined>)
-      : {};
+      ? import.meta.env.VITE_SUPABASE_URL
+      : undefined;
+  const viteSupabasePublishableKey =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
+      : undefined;
+  const viteSupabaseAnonKey =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_SUPABASE_ANON_KEY
+      : undefined;
   const nodeEnv =
     typeof process !== 'undefined' && process.env
       ? (process.env as Record<string, string | undefined>)
@@ -36,14 +44,14 @@ export function readSupabaseEnvConfig(): SupabaseEnvConfig {
 
   const url = String(
     runtimeCfg.supabaseUrl ||
-      metaEnv.VITE_SUPABASE_URL ||
+      viteSupabaseUrl ||
       nodeEnv.VITE_SUPABASE_URL ||
       '',
   ).trim();
   const publishableKey = String(
     runtimeCfg.supabasePublishableKey ||
-      metaEnv.VITE_SUPABASE_PUBLISHABLE_KEY ||
-      metaEnv.VITE_SUPABASE_ANON_KEY ||
+      viteSupabasePublishableKey ||
+      viteSupabaseAnonKey ||
       nodeEnv.VITE_SUPABASE_PUBLISHABLE_KEY ||
       nodeEnv.VITE_SUPABASE_ANON_KEY ||
       '',

@@ -19,11 +19,14 @@
     "desktop:dev": "electron .",
     "desktop:preview": "npm run build && electron . --local-dist",
     "dist:win:dir": "npm run build && electron-builder --win --dir --config electron-builder.yml",
-    "dist:win": "npm run build && electron-builder --win nsis --config electron-builder.yml"
+    "dist:win": "npm run build && electron-builder --win nsis --config electron-builder.yml",
+    "dist:win:publish": "npm run build && electron-builder --win nsis --config electron-builder.yml --publish always",
+    "release:check": "npm run lint && node --check electron/main.cjs electron/preload.cjs electron/runtimeConfig.cjs electron/updater.cjs electron/windowMatcher.cjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
     "dotenv": "^17.2.3",
+    "electron-updater": "^6.8.11",
     "express": "^4.21.2",
     "livekit-client": "^2.24.1",
     "livekit-server-sdk": "^2.19.3",
@@ -48,9 +51,5 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.0"
-  },
-  "allowScripts": {
-    "esbuild@0.28.2": true,
-    "electron-winstaller@5.4.0": true
   }
 }

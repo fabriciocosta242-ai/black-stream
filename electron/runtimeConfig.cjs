@@ -19,6 +19,7 @@ const LOCAL_APP_SCHEME = 'blackstream';
 const LOCAL_APP_HOST = 'app';
 const LOCAL_APP_ORIGIN = `${LOCAL_APP_SCHEME}://${LOCAL_APP_HOST}`;
 const LOCAL_APP_URL = `${LOCAL_APP_ORIGIN}/`;
+const DESKTOP_RUNTIME_MANIFEST_FILENAME = 'desktop-runtime.json';
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -71,6 +72,34 @@ function parseOptionalApiBaseUrl(rawValue) {
   return parsed.origin + parsed.pathname.replace(/\/+$/, '');
 }
 
+function readBundledDesktopManifest(distDir, io = {}) {
+  const readFileSync =
+    typeof io.readFileSync === 'function' ? io.readFileSync : fs.readFileSync;
+  const manifestPath = path.join(path.resolve(distDir), DESKTOP_RUNTIME_MANIFEST_FILENAME);
+  try {
+    const raw = readFileSync(manifestPath, 'utf8');
+    if (typeof raw !== 'string' || !raw.trim()) return { apiBaseUrl: null, updateFeedUrl: null };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return { apiBaseUrl: null, updateFeedUrl: null };
+    const rawUpdateUrl = typeof parsed.updateFeedUrl === 'string' ? parsed.updateFeedUrl.trim() : '';
+    const parsedUpdate = parseHttpUrl(rawUpdateUrl);
+    const updateFeedUrl =
+      parsedUpdate && parsedUpdate.protocol === 'https:'
+        ? parsedUpdate.origin + parsedUpdate.pathname.replace(/\/+$/, '')
+        : null;
+    return {
+      apiBaseUrl: parseOptionalApiBaseUrl(parsed.apiBaseUrl),
+      updateFeedUrl,
+    };
+  } catch {
+    return { apiBaseUrl: null, updateFeedUrl: null };
+  }
+}
+
+function readBundledDesktopApiBaseUrl(distDir, io = {}) {
+  return readBundledDesktopManifest(distDir, io).apiBaseUrl;
+}
+
 /**
  * Resolves how Electron should load BLACK STREAM:
  * 1. Explicit BLACK_STREAM_DESKTOP_URL (http/https) -> remote/custom dev URL.
@@ -85,10 +114,20 @@ function resolveDesktopRuntimeConfig(options = {}) {
     typeof options.baseDir === 'string' && options.baseDir
       ? options.baseDir
       : __dirname;
-  const distDir = path.resolve(baseDir, '..', 'dist');
-  const apiBaseUrl = parseOptionalApiBaseUrl(
+  const distDir =
+    typeof options.distDir === 'string' && options.distDir.trim()
+      ? path.resolve(options.distDir)
+      : path.resolve(baseDir, '..', 'dist');
+  const envApiBaseUrl = parseOptionalApiBaseUrl(
     env.BLACK_STREAM_API_URL || env.VITE_BLACK_STREAM_API_URL || '',
   );
+  const envUpdateParsed = parseHttpUrl(
+    env.BLACK_STREAM_UPDATE_URL || env.VITE_BLACK_STREAM_UPDATE_URL || '',
+  );
+  const envUpdateFeedUrl =
+    envUpdateParsed && envUpdateParsed.protocol === 'https:'
+      ? envUpdateParsed.origin + envUpdateParsed.pathname.replace(/\/+$/, '')
+      : null;
 
   const explicitUrl = parseHttpUrl(env.BLACK_STREAM_DESKTOP_URL || '');
   if (explicitUrl) {
@@ -98,7 +137,8 @@ function resolveDesktopRuntimeConfig(options = {}) {
       origin: explicitUrl.origin,
       distDir,
       useLocalProtocol: false,
-      apiBaseUrl,
+      apiBaseUrl: envApiBaseUrl,
+      updateFeedUrl: envUpdateFeedUrl,
     };
   }
 
@@ -108,13 +148,18 @@ function resolveDesktopRuntimeConfig(options = {}) {
     String(env.BLACK_STREAM_USE_LOCAL_DIST || '').trim().toLowerCase() === 'true';
 
   if (isPackaged || forceLocalDist) {
+    // Packaged Windows/macOS builds do not have .env.production.local in process.env.
+    // Read the public-only build manifest dist/desktop-runtime.json (packaged inside app.asar)
+    // whenever no explicit runtime env override is provided.
+    const bundled = readBundledDesktopManifest(distDir, options.io);
     return {
       mode: 'local-dist',
       appUrl: LOCAL_APP_URL,
       origin: LOCAL_APP_ORIGIN,
       distDir,
       useLocalProtocol: true,
-      apiBaseUrl,
+      apiBaseUrl: envApiBaseUrl || bundled.apiBaseUrl,
+      updateFeedUrl: envUpdateFeedUrl || bundled.updateFeedUrl,
     };
   }
 
@@ -124,7 +169,8 @@ function resolveDesktopRuntimeConfig(options = {}) {
     origin: DEFAULT_DEV_URL,
     distDir,
     useLocalProtocol: false,
-    apiBaseUrl,
+    apiBaseUrl: envApiBaseUrl,
+    updateFeedUrl: envUpdateFeedUrl,
   };
 }
 
@@ -382,6 +428,7 @@ module.exports = {
   APP_NAME,
   APP_USER_MODEL_ID,
   DEFAULT_DEV_URL,
+  DESKTOP_RUNTIME_MANIFEST_FILENAME,
   LOCAL_APP_SCHEME,
   LOCAL_APP_HOST,
   LOCAL_APP_ORIGIN,
@@ -396,6 +443,7 @@ module.exports = {
   isSafeExternalUrl,
   parseDesktopOAuthCallbackUrl,
   parseOptionalApiBaseUrl,
+  readBundledDesktopApiBaseUrl,
   resolveDesktopRuntimeConfig,
   resolveLocalDistFile,
   resolveWindowIconPath,

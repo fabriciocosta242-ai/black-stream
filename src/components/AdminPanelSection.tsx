@@ -26,6 +26,7 @@ import {
   updateAdminPixConfig,
   type AdminStatusResponse,
 } from '../lib/platformClient';
+import { resolveApiUrl } from '../lib/apiBase';
 import { fetchAdminStreamDiagnostics } from '../lib/streamClient';
 import type {
   AdminStreamDiagnosticsResponse,
@@ -312,7 +313,10 @@ export function AdminPanelSection({
     setFixesText(item.fixes.join('\n'));
   }
 
-  const webhookUrl = `${window.location.origin}/api/pix/webhook/${provider}`;
+  const resolvedWebhookPath = resolveApiUrl(`/api/pix/webhook/${provider}`);
+  const webhookUrl = resolvedWebhookPath.startsWith('http://') || resolvedWebhookPath.startsWith('https://')
+    ? resolvedWebhookPath
+    : `${window.location.origin}${resolvedWebhookPath}`;
 
   return (
     <section className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bg-[#0D0A0B] p-5 sm:p-6 space-y-5">

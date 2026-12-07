@@ -16,9 +16,19 @@ protocols:
     schemes:
       - blackstream
 
-# Strict whitelist: package ONLY the production frontend build (dist/) and
-# Electron desktop shell (electron/). Never include .env, server credentials,
-# backend Express code (server.ts), source files, Supabase SQL migrations, or tests.
+# Auto-update distribution channel via GitHub Releases (generates latest.yml,
+# .blockmap for delta updates, and resources/app-update.yml automatically).
+# In GitHub Actions, owner/repo are resolved automatically from GITHUB_REPOSITORY.
+publish:
+  - provider: github
+    releaseType: release
+    vPrefixedTagName: true
+    publishAutoUpdate: true
+
+# Strict whitelist: package ONLY the production frontend build (dist/),
+# Electron desktop shell (electron/), and electron-updater's minimal pure-JS
+# runtime dependencies. Never include .env, server credentials, Express/LiveKit
+# server libraries, source files, Supabase SQL migrations, or tests.
 files:
   - from: dist
     to: dist
@@ -34,6 +44,22 @@ files:
       - "!**/*.test.*"
   - package.json
   - "!node_modules/**/*"
+  - "node_modules/electron-updater/**/*"
+  - "node_modules/builder-util-runtime/**/*"
+  - "node_modules/argparse/**/*"
+  - "node_modules/debug/**/*"
+  - "node_modules/fs-extra/**/*"
+  - "node_modules/graceful-fs/**/*"
+  - "node_modules/js-yaml/**/*"
+  - "node_modules/jsonfile/**/*"
+  - "node_modules/lazy-val/**/*"
+  - "node_modules/lodash.escaperegexp/**/*"
+  - "node_modules/lodash.isequal/**/*"
+  - "node_modules/ms/**/*"
+  - "node_modules/sax/**/*"
+  - "node_modules/semver/**/*"
+  - "node_modules/tiny-typed-emitter/**/*"
+  - "node_modules/universalify/**/*"
   - "!**/.env*"
   - "!server.ts"
   - "!src/**/*"
@@ -52,6 +78,7 @@ win:
   artifactName: BLACK-STREAM-Setup-${version}-${arch}.${ext}
   requestedExecutionLevel: asInvoker
   signAndEditExecutable: true
+  verifyUpdateCodeSignature: true
 
 nsis:
   oneClick: false

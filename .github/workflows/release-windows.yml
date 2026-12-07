@@ -1,0 +1,111 @@
+name: Release BLACK STREAM Windows
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publicar automaticamente no GitHub Releases (latest.yml + instalador NSIS)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-windows:
+    name: Build & Publish Windows Installer (.exe + latest.yml)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Verify release tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tagVersion = "$env:REF_NAME".TrimStart('v')
+          $pkgVersion = (node -p "require('./package.json').version").Trim()
+          if ($tagVersion -ne $pkgVersion) {
+            Write-Error "Versao da tag (v$tagVersion) difere de package.json ($pkgVersion). Atualize package.json antes de criar a tag."
+            exit 1
+          }
+          Write-Host "Versao validada: v$pkgVersion"
+
+      - name: Run typecheck, Electron syntax check and packaging/updater tests
+        run: |
+          npm run release:check
+          npx tsx --test tests/electronPackaging.test.ts tests/desktopBackendConnectivity.test.ts tests/desktopUpdater.test.ts
+
+      - name: Write public production frontend env (.env.production.local)
+        shell: pwsh
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY || secrets.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_BLACK_STREAM_API_URL: ${{ vars.VITE_BLACK_STREAM_API_URL || secrets.VITE_BLACK_STREAM_API_URL }}
+          VITE_BLACK_STREAM_UPDATE_URL: ${{ vars.VITE_BLACK_STREAM_UPDATE_URL || secrets.VITE_BLACK_STREAM_UPDATE_URL }}
+        run: |
+          if (-not $env:VITE_SUPABASE_URL -or -not $env:VITE_SUPABASE_PUBLISHABLE_KEY -or -not $env:VITE_BLACK_STREAM_API_URL) {
+            Write-Error "Configure VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY e VITE_BLACK_STREAM_API_URL em GitHub Actions Variables/Secrets antes de publicar."
+            exit 1
+          }
+          $lines = @(
+            "VITE_SUPABASE_URL=$($env:VITE_SUPABASE_URL)",
+            "VITE_SUPABASE_PUBLISHABLE_KEY=$($env:VITE_SUPABASE_PUBLISHABLE_KEY)",
+            "VITE_BLACK_STREAM_API_URL=$($env:VITE_BLACK_STREAM_API_URL)"
+          )
+          if ($env:VITE_BLACK_STREAM_UPDATE_URL) {
+            $lines += "VITE_BLACK_STREAM_UPDATE_URL=$($env:VITE_BLACK_STREAM_UPDATE_URL)"
+          }
+          # Write UTF-8 without BOM cleanly for Vite
+          [System.IO.File]::WriteAllLines("$PWD\.env.production.local", $lines, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Build and publish Windows NSIS installer + auto-update metadata (latest.yml & .blockmap)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish_release }}
+        shell: pwsh
+        run: |
+          if ($env:PUBLISH_RELEASE -eq 'true') {
+            npm run dist:win:publish
+          } else {
+            npm run dist:win
+          }
+
+      - name: Upload installer & update metadata as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: black-stream-windows-release
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+          if-no-files-found: error
+
+      - name: Clean temporary .env.production.local
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path ".env.production.local") {
+            Remove-Item ".env.production.local" -Force
+          }

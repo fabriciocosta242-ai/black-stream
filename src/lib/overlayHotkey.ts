@@ -132,6 +132,7 @@ export interface BlackStreamDesktopBridge {
     cb: (payload: DesktopSelectionResolutionPayload) => void,
   ) => () => void;
   isDesktopOAuthSupported?: boolean;
+  isDesktopUpdaterSupported?: boolean;
   apiBaseUrl?: string | null;
   getDesktopRuntimeInfo?: () => Promise<{
     appName: string;
@@ -140,6 +141,7 @@ export interface BlackStreamDesktopBridge {
     mode: string;
     platform: string;
     apiBaseUrl: string | null;
+    isUpdaterSupported?: boolean;
   }>;
   openExternalOAuthUrl?: (
     url: string,
@@ -151,6 +153,54 @@ export interface BlackStreamDesktopBridge {
       errorDescription?: string;
     }) => void,
   ) => () => void;
+  getUpdaterState?: () => Promise<DesktopUpdaterState>;
+  checkForDesktopUpdates?: () => Promise<DesktopUpdaterActionResult>;
+  downloadDesktopUpdate?: () => Promise<DesktopUpdaterActionResult>;
+  deferDesktopUpdate?: () => Promise<DesktopUpdaterActionResult>;
+  installDesktopUpdateAndRestart?: () => Promise<DesktopUpdaterActionResult>;
+  onDesktopUpdaterState?: (
+    cb: (state: DesktopUpdaterState) => void,
+  ) => () => void;
+}
+
+export type DesktopUpdaterStatus =
+  | 'idle'
+  | 'unsupported'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export interface DesktopUpdaterProgress {
+  percent: number;
+  bytesPerSecond: number;
+  transferred: number;
+  total: number;
+}
+
+export interface DesktopUpdaterState {
+  supported: boolean;
+  channelConfigured: boolean;
+  providerLabel: string;
+  status: DesktopUpdaterStatus;
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseDate: string | null;
+  releaseNotes: string | null;
+  progress: DesktopUpdaterProgress | null;
+  deferred: boolean;
+  lastCheckedAt: number | null;
+  error: string | null;
+  manualTrigger: boolean;
+}
+
+export interface DesktopUpdaterActionResult {
+  ok: boolean;
+  state: DesktopUpdaterState;
+  error?: string;
 }
 
 declare global {

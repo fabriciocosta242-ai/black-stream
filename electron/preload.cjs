@@ -1,12 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-function readPreloadApiBaseUrl() {
-  const prefix = '--blackstream-api-url=';
-  const arg = Array.isArray(process.argv)
-    ? process.argv.find((item) => typeof item === 'string' && item.startsWith(prefix))
-    : null;
-  if (!arg) return null;
-  const candidate = arg.slice(prefix.length).trim();
+function normalizePreloadHttpUrl(rawValue) {
+  if (typeof rawValue !== 'string') return null;
+  const candidate = rawValue.trim();
+  if (!candidate) return null;
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
@@ -18,9 +15,27 @@ function readPreloadApiBaseUrl() {
   return null;
 }
 
+function readPreloadApiBaseUrl() {
+  const prefix = '--blackstream-api-url=';
+  const arg = Array.isArray(process.argv)
+    ? process.argv.find((item) => typeof item === 'string' && item.startsWith(prefix))
+    : null;
+  if (arg) {
+    const fromArg = normalizePreloadHttpUrl(arg.slice(prefix.length));
+    if (fromArg) return fromArg;
+  }
+  try {
+    const fromIpc = ipcRenderer.sendSync('blackstream:get-api-base-url-sync');
+    return normalizePreloadHttpUrl(fromIpc);
+  } catch {
+    return null;
+  }
+}
+
 contextBridge.exposeInMainWorld('blackStreamDesktop', {
   isDesktopOverlaySupported: true,
   isDesktopOAuthSupported: true,
+  isDesktopUpdaterSupported: true,
   apiBaseUrl: readPreloadApiBaseUrl(),
   registerOverlayShortcut: async (accelerator, onTrigger) => {
     ipcRenderer.removeAllListeners('blackstream:overlay-shortcut-triggered');
@@ -153,6 +168,27 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
     ipcRenderer.on('blackstream:oauth-callback', listener);
     return () => {
       ipcRenderer.removeListener('blackstream:oauth-callback', listener);
+    };
+  },
+  getUpdaterState: () =>
+    ipcRenderer.invoke('blackstream:updater-get-state'),
+  checkForDesktopUpdates: () =>
+    ipcRenderer.invoke('blackstream:updater-check'),
+  downloadDesktopUpdate: () =>
+    ipcRenderer.invoke('blackstream:updater-download'),
+  deferDesktopUpdate: () =>
+    ipcRenderer.invoke('blackstream:updater-defer'),
+  installDesktopUpdateAndRestart: () =>
+    ipcRenderer.invoke('blackstream:updater-install'),
+  onDesktopUpdaterState: (cb) => {
+    const listener = (_event, payload) => {
+      if (typeof cb === 'function' && payload && typeof payload === 'object') {
+        cb(payload);
+      }
+    };
+    ipcRenderer.on('blackstream:updater-state', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:updater-state', listener);
     };
   },
 });

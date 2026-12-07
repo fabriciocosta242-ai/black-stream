@@ -9,6 +9,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { AdminPanelSection } from '../components/AdminPanelSection';
+import { DesktopUpdatesSettingsCard } from '../components/DesktopUpdatesSettingsCard';
 import { ShortcutsSettingsPanel } from '../components/ShortcutsSettingsPanel';
 import {
   fetchUserSessions,
@@ -619,6 +620,8 @@ export function SettingsView({
           )}
         </section>
       )}
+
+      <DesktopUpdatesSettingsCard />
 
       <AdminPanelSection
         user={user}
