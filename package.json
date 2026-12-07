@@ -1,7 +1,7 @@
 {
   "name": "black-stream",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "BLACK STREAM — Transmissão de jogos e tela em alta qualidade",
   "author": "BLACK STREAM",
   "main": "electron/main.cjs",
