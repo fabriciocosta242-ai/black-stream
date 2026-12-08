@@ -55,6 +55,9 @@ export interface CodecCapabilityDetail {
   encode1440pSupported?: boolean | null;
   encode1440pPowerEfficient?: boolean | null;
   encode1440pSmooth?: boolean | null;
+  encode2160pSupported?: boolean | null;
+  encode2160pPowerEfficient?: boolean | null;
+  encode2160pSmooth?: boolean | null;
   decodeSupported: boolean | null;
   decodePowerEfficient: boolean | null;
 }
@@ -69,6 +72,7 @@ export interface HardwareCapabilitiesReport {
   decodeHardwareSupported: boolean | null;
   preferredHardwareCodec: VideoCodec | null;
   encode1440pSupported?: boolean | null;
+  encode2160pSupported?: boolean | null;
 }
 
 export interface PublishCodecPlan {
@@ -741,6 +745,15 @@ const CODEC_PROBE_CONFIGS: {
     ],
   },
   {
+    codec: 'h265',
+    label: 'H.265',
+    contentTypes: [
+      'video/H265; profile-id=1; tier-flag=0; level-id=120',
+      'video/H265; profile-id=1',
+      'video/H265',
+    ],
+  },
+  {
     codec: 'vp9',
     label: 'VP9',
     contentTypes: ['video/VP9; profile-id=0', 'video/VP9'],
@@ -793,7 +806,7 @@ export async function detectHardwareCapabilities(): Promise<HardwareCapabilities
       );
       const isSvc = item.codec === 'vp9' || item.codec === 'av1';
 
-      const [enc, encL1T1, encL1T3, enc120, enc1440, dec] = await Promise.all([
+      const [enc, encL1T1, encL1T3, enc120, enc1440, enc2160, dec] = await Promise.all([
         queryMediaCapability('encode', probeContentTypes, 60, 6_000_000),
         isSvc
           ? queryMediaCapability(
@@ -831,6 +844,15 @@ export async function detectHardwareCapabilities(): Promise<HardwareCapabilities
           2560,
           1440,
         ),
+        queryMediaCapability(
+          'encode',
+          probeContentTypes,
+          60,
+          28_000_000,
+          undefined,
+          3840,
+          2160,
+        ),
         queryMediaCapability('decode', probeContentTypes, 60, 6_000_000),
       ]);
 
@@ -855,6 +877,9 @@ export async function detectHardwareCapabilities(): Promise<HardwareCapabilities
         encode1440pSupported: enc1440.supported,
         encode1440pPowerEfficient: enc1440.powerEfficient,
         encode1440pSmooth: enc1440.smooth,
+        encode2160pSupported: enc2160.supported,
+        encode2160pPowerEfficient: enc2160.powerEfficient,
+        encode2160pSmooth: enc2160.smooth,
         decodeSupported: dec.supported,
         decodePowerEfficient: dec.powerEfficient,
       };
@@ -877,9 +902,9 @@ export async function detectHardwareCapabilities(): Promise<HardwareCapabilities
       c.decodePowerEfficient === true,
   );
 
-  // Order of preference for confirmed HW encode: smooth HW codecs first (H.264 -> VP9 -> AV1 -> VP8),
+  // Order of preference for confirmed HW encode: smooth HW codecs first (H.264 -> VP9 -> AV1 -> H.265 -> VP8),
   // then remaining HW codecs even if smooth was false/unavailable. Strictly vendor-agnostic.
-  const preferredOrder: VideoCodec[] = ['h264', 'vp9', 'av1', 'vp8'];
+  const preferredOrder: VideoCodec[] = ['h264', 'vp9', 'av1', 'h265', 'vp8'];
   let preferredHardwareCodec: VideoCodec | null = null;
   for (const candidate of preferredOrder) {
     if (
@@ -909,6 +934,15 @@ export async function detectHardwareCapabilities(): Promise<HardwareCapabilities
       )
     : null;
 
+  const has2160Probe = codecDetails.some(
+    (c) => c.encode2160pSupported !== undefined && c.encode2160pSupported !== null,
+  );
+  const encode2160pSupported = has2160Probe
+    ? codecDetails.some(
+        (c) => c.senderSupported && c.encode2160pSupported === true,
+      )
+    : null;
+
   return {
     detectedAt: Date.now(),
     gpu,
@@ -919,6 +953,7 @@ export async function detectHardwareCapabilities(): Promise<HardwareCapabilities
     decodeHardwareSupported: hasDecodeApi ? decodeHwCodecs.length > 0 : null,
     preferredHardwareCodec,
     encode1440pSupported,
+    encode2160pSupported,
   };
 }
 
@@ -1089,8 +1124,35 @@ export function isNvidiaH264PrimaryGpu(
   return true;
 }
 
+/**
+ * Identifies AMD Radeon GPUs supporting AMF / VCN hardware encoding on Windows
+ * (including Radeon RX 7600 / RX 7000 / RX 6000 / RX 8000 / RX 9000).
+ * Never assumes AMF is active without real WebRTC outbound-rtp confirmation.
+ */
+export function isAmdAmfGpu(
+  gpu: GpuAdapterInfo | null | undefined,
+): boolean {
+  if (!gpu || gpu.isSoftwareRenderer) return false;
+  if (gpu.vendor === 'AMD') return true;
+  const desc = `${gpu.renderer ?? ''} ${gpu.rawVendor ?? ''}`.toLowerCase();
+  return /\b(amd|radeon|rx\s*\d{3,4})\b/.test(desc);
+}
+
+/**
+ * Identifies AMD RDNA 3 / VCN 4.0+ GPUs (e.g. Radeon RX 7600, RX 7700/7800/7900,
+ * RX 8000/9000) that include native hardware AV1, HEVC (H.265), and H.264 AMF encoders.
+ */
+export function isAmdRdna3Av1Gpu(
+  gpu: GpuAdapterInfo | null | undefined,
+): boolean {
+  if (!isAmdAmfGpu(gpu)) return false;
+  const desc = `${gpu?.renderer ?? ''} ${gpu?.rawVendor ?? ''}`.toLowerCase();
+  return /\b(rx\s*[789]\d{3}|rdna\s*[34]|w7\d{3})\b/.test(desc);
+}
+
 export type HardwareEncoderVerificationStatus =
   | 'nvidia-nvenc-confirmed'
+  | 'amd-amf-confirmed'
   | 'hardware-confirmed'
   | 'mixed-simulcast'
   | 'software-cpu'
@@ -1099,6 +1161,7 @@ export type HardwareEncoderVerificationStatus =
 export interface HardwareEncoderVerification {
   status: HardwareEncoderVerificationStatus;
   verifiedNvidiaNvenc: boolean;
+  verifiedAmdAmf?: boolean;
   label: string;
   notice: string | null;
 }
@@ -1106,7 +1169,7 @@ export interface HardwareEncoderVerification {
 /**
  * Verifies encoder hardware acceleration strictly from measured WebRTC outbound-rtp
  * diagnostics (`encoderImplementation`, `encoderMode`, `codec`). Never claims NVIDIA NVENC
- * is in use without real hardware encoder confirmation from the active browser session.
+ * or AMD AMF is in use without real hardware encoder confirmation from the active session.
  */
 export function evaluateHardwareEncoderVerification(
   gpu: GpuAdapterInfo | null | undefined,
@@ -1119,6 +1182,7 @@ export function evaluateHardwareEncoderVerification(
   const implLower = impl.toLowerCase();
   const codecUpper = (diagnostics.codec ?? '').toUpperCase();
   const isNvidiaGpu = Boolean(gpu && !gpu.isSoftwareRenderer && gpu.vendor === 'NVIDIA');
+  const isAmdGpu = isAmdAmfGpu(gpu);
 
   const hwTokens = [
     'nvenc',
@@ -1152,6 +1216,7 @@ export function evaluateHardwareEncoderVerification(
     return {
       status: 'mixed-simulcast',
       verifiedNvidiaNvenc: false,
+      verifiedAmdAmf: false,
       label: 'Híbrido (HW + CPU nas camadas simulcast)',
       notice:
         'Parte das camadas simulcast caiu para codificação por CPU; a estabilidade será priorizada automaticamente se houver carga.',
@@ -1162,26 +1227,38 @@ export function evaluateHardwareEncoderVerification(
     const isAmpereNonH264 =
       isNvidiaH264PrimaryGpu(gpu) &&
       (codecUpper === 'VP9' || codecUpper === 'AV1' || codecUpper === 'VP8');
+    const isAmdNonHwCodec =
+      isAmdGpu &&
+      (codecUpper === 'VP9' || codecUpper === 'VP8' || (codecUpper === 'AV1' && !isAmdRdna3Av1Gpu(gpu)));
     return {
       status: 'software-cpu',
       verifiedNvidiaNvenc: false,
+      verifiedAmdAmf: false,
       label: 'Software (CPU)',
       notice: isAmpereNonH264
         ? `Codificando em ${codecUpper} por CPU (esta GPU NVIDIA acelera H.264 em hardware, não ${codecUpper}).`
-        : isNvidiaGpu
-          ? 'GPU NVIDIA detectada, mas o navegador está codificando por CPU (verifique aceleração de hardware no Chrome ou configurações gráficas do Windows).'
-          : null,
+        : isAmdNonHwCodec
+          ? `Codificando em ${codecUpper} por CPU (GPU AMD acelera H.264/HEVC${isAmdRdna3Av1Gpu(gpu) ? '/AV1' : ''} via AMF).`
+          : isNvidiaGpu
+            ? 'GPU NVIDIA detectada, mas o codificador está rodando por CPU (verifique aceleração de hardware e driver NVIDIA).'
+            : isAmdGpu
+              ? 'GPU AMD detectada, mas o codificador está rodando por CPU (fallback automático ativo; verifique driver AMD Adrenalin / MediaFoundation).'
+              : null,
     };
   }
 
   if (diagnostics.encoderMode === 'hardware') {
+    const hasConfirmedHwImpl =
+      implLower.includes('nvenc') ||
+      implLower.includes('amf') ||
+      implLower.includes('mediafoundation') ||
+      implLower.includes('externalencoder') ||
+      implLower.includes('vaapi') ||
+      implLower.includes('hardware');
+
     const confirmedNvidia =
       isNvidiaGpu &&
-      (implLower.includes('nvenc') ||
-        implLower.includes('mediafoundation') ||
-        implLower.includes('externalencoder') ||
-        implLower.includes('vaapi') ||
-        implLower.includes('hardware')) &&
+      hasConfirmedHwImpl &&
       (codecUpper === '' ||
         codecUpper === 'H.264' ||
         codecUpper === 'H264' ||
@@ -1195,7 +1272,30 @@ export function evaluateHardwareEncoderVerification(
       return {
         status: 'nvidia-nvenc-confirmed',
         verifiedNvidiaNvenc: true,
+        verifiedAmdAmf: false,
         label: impl ? `Hardware NVIDIA (${impl})` : 'Hardware NVIDIA (confirmado)',
+        notice: null,
+      };
+    }
+
+    const confirmedAmd =
+      isAmdGpu &&
+      hasConfirmedHwImpl &&
+      (codecUpper === '' ||
+        codecUpper === 'H.264' ||
+        codecUpper === 'H264' ||
+        codecUpper === 'AVC' ||
+        codecUpper === 'H.265' ||
+        codecUpper === 'H265' ||
+        codecUpper === 'HEVC' ||
+        (codecUpper === 'AV1' && isAmdRdna3Av1Gpu(gpu)));
+
+    if (confirmedAmd) {
+      return {
+        status: 'amd-amf-confirmed',
+        verifiedNvidiaNvenc: false,
+        verifiedAmdAmf: true,
+        label: impl ? `Hardware AMD AMF (${impl})` : 'Hardware AMD AMF (confirmado)',
         notice: null,
       };
     }
@@ -1203,6 +1303,7 @@ export function evaluateHardwareEncoderVerification(
     return {
       status: 'hardware-confirmed',
       verifiedNvidiaNvenc: false,
+      verifiedAmdAmf: false,
       label: impl ? `Hardware (${impl})` : 'Hardware (confirmado)',
       notice: null,
     };
@@ -1211,6 +1312,7 @@ export function evaluateHardwareEncoderVerification(
   return {
     status: 'unconfirmed',
     verifiedNvidiaNvenc: false,
+    verifiedAmdAmf: false,
     label: 'Aguardando confirmação real via WebRTC',
     notice: null,
   };

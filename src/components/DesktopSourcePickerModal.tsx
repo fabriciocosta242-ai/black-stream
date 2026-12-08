@@ -165,6 +165,7 @@ export function DesktopSourcePickerModal({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [includeAudio, setIncludeAudio] = useState(true);
+  const [includeWindowSystemAudio, setIncludeWindowSystemAudio] = useState(false);
   const [loading, setLoading] = useState(true);
   const [thumbnailsLoading, setThumbnailsLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -614,7 +615,10 @@ export function DesktopSourcePickerModal({
                   onConfirm={(item) =>
                     onConfirmSource({
                       source: item,
-                      includeAudio: item.kind === 'screen' && includeAudio,
+                      includeAudio:
+                        item.kind === 'screen'
+                          ? includeAudio
+                          : includeWindowSystemAudio,
                     })
                   }
                 />
@@ -623,17 +627,31 @@ export function DesktopSourcePickerModal({
           )}
 
           {activeTab === 'window' && (
-            <div className="rounded-xl border border-white/[0.08] bg-[#080507] px-3.5 py-2.5 text-[11px] text-[#A1A1AA] flex items-start gap-2.5">
-              <Info className="w-3.5 h-3.5 text-[#EF4444] shrink-0 mt-0.5" />
-              <div className="space-y-1 leading-relaxed">
-                <p className="text-[#E4E4E7] font-medium">
-                  Não encontrou seu jogo DirectX ou Vulkan?
-                </p>
-                <p>
-                  <strong className="text-[#E4E4E7]">Tela cheia exclusiva:</strong> altere o modo de exibição do jogo para <strong className="text-white">Janela sem bordas</strong>.{' '}
-                  <strong className="text-[#E4E4E7]">Executando como Administrador:</strong> abra o BLACK STREAM como Administrador ou use <strong className="text-white">Tela inteira</strong>.{' '}
-                  <strong className="text-[#E4E4E7]">Minimizado:</strong> restaure a janela do jogo e volte ao seletor.
-                </p>
+            <div className="space-y-2.5">
+              <div className="rounded-xl border border-amber-500/25 bg-amber-950/20 px-3.5 py-2.5 text-[11px] text-[#D4D4D8] flex items-start gap-2.5">
+                <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1 leading-relaxed">
+                  <p className="text-amber-200 font-medium">
+                    Áudio de janela individual no Windows (limitação do Electron/Chromium)
+                  </p>
+                  <p className="text-[#A1A1AA]">
+                    O Electron no Windows ainda não isola nativamente o áudio de um único aplicativo (WASAPI Process Loopback). Por padrão, janelas são transmitidas <strong className="text-white">sem áudio</strong> para não vazar Discord, navegador ou outros programas. Se quiser som do jogo nesta janela, você pode ativar opcionalmente o <strong className="text-amber-200">áudio geral do sistema</strong> abaixo.
+                  </p>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-white/[0.08] bg-[#080507] px-3.5 py-2.5 text-[11px] text-[#A1A1AA] flex items-start gap-2.5">
+                <Info className="w-3.5 h-3.5 text-[#EF4444] shrink-0 mt-0.5" />
+                <div className="space-y-1 leading-relaxed">
+                  <p className="text-[#E4E4E7] font-medium">
+                    Não encontrou seu jogo DirectX ou Vulkan?
+                  </p>
+                  <p>
+                    <strong className="text-[#E4E4E7]">Tela cheia exclusiva:</strong> altere o modo de exibição do jogo para <strong className="text-white">Janela sem bordas</strong>.{' '}
+                    <strong className="text-[#E4E4E7]">Executando como Administrador:</strong> abra o BLACK STREAM como Administrador ou use <strong className="text-white">Tela inteira</strong>.{' '}
+                    <strong className="text-[#E4E4E7]">Minimizado:</strong> restaure a janela do jogo e volte ao seletor.
+                  </p>
+                </div>
               </div>
             </div>
           )}
@@ -653,9 +671,19 @@ export function DesktopSourcePickerModal({
               Compartilhar áudio do sistema nesta tela
             </label>
           ) : (
-            <span className="text-[11px] text-[#A1A1AA]">
-              Janela isolada — nunca substitui silenciosamente pela tela inteira.
-            </span>
+            <label className="inline-flex items-center gap-2 text-xs text-[#E4E4E7] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeWindowSystemAudio}
+                onChange={(e) => setIncludeWindowSystemAudio(e.target.checked)}
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>
+                Incluir áudio geral do sistema{' '}
+                <span className="text-[#A1A1AA]">(inclui Discord/outros apps)</span>
+              </span>
+            </label>
           )}
 
           <div className="flex items-center gap-2 ml-auto">
@@ -674,7 +702,9 @@ export function DesktopSourcePickerModal({
                   onConfirmSource({
                     source: selectedSource,
                     includeAudio:
-                      selectedSource.kind === 'screen' && includeAudio,
+                      selectedSource.kind === 'screen'
+                        ? includeAudio
+                        : includeWindowSystemAudio,
                   });
                 }
               }}

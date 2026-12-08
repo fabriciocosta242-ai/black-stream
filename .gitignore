@@ -8,3 +8,6 @@ coverage/
 !.env.example
 .blackstream-data/
 release/
+
+# Arquivos locais do Google AI Studio
+.aistudio/

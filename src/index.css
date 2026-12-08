@@ -60,6 +60,33 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
+
+  /* Electron Desktop ONLY: eliminate scrollbar appear/disappear feedback loops and
+     layout jitter on non-maximized windows and manual drag-resizing (Site untouched). */
+  html[data-bs-platform="desktop"] {
+    overflow-x: clip;
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(161, 161, 170, 0.32) transparent;
+  }
+
+  html[data-bs-platform="desktop"] body,
+  html[data-bs-platform="desktop"] #root {
+    overflow-x: clip;
+    min-height: 100vh;
+  }
+
+  html[data-bs-platform="desktop"] .bs-black-smoke-stage,
+  html[data-bs-platform="desktop"] .bs-smoke-sidebar-stage {
+    contain: strict;
+  }
+
+  html[data-bs-platform="desktop"][data-bs-resizing="1"] *,
+  html[data-bs-platform="desktop"][data-bs-resizing="1"] *::before,
+  html[data-bs-platform="desktop"][data-bs-resizing="1"] *::after {
+    transition-duration: 0ms !important;
+  }
 }
 
 .font-display {

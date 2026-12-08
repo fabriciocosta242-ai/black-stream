@@ -15,6 +15,7 @@ import { Sidebar, type SidebarTab } from './components/Sidebar';
 import { TopActionBar } from './components/TopActionBar';
 import {
   clearSupabaseBackendSession,
+  completeDesktopOAuthPayload,
   completeOAuthCallbackFromUrl,
   fetchCurrentUser,
   fetchFriendsSnapshot,
@@ -37,6 +38,10 @@ import {
   isEditableKeyboardTarget,
   type OverlayHotkeyConfig,
 } from './lib/overlayHotkey';
+import {
+  getPlatformCapabilities,
+  isElectronDesktopEnvironment,
+} from './lib/platform';
 import {
   clearNotifications,
   fetchAdminStatus,
@@ -325,6 +330,7 @@ function toLegacyOverlayHotkey(binding: ShortcutBinding): OverlayHotkeyConfig {
 }
 
 function getElectronHudMode(): 'overlay' | 'mini-black' | null {
+  if (!isElectronDesktopEnvironment()) return null;
   try {
     const params = new URLSearchParams(window.location.search);
     if (params.get('electronOverlay') === '1') return 'overlay';
@@ -599,11 +605,18 @@ function MainBlackStreamApp() {
     useState<DirectMessage | null>(null);
   const [friendsRefreshKey, setFriendsRefreshKey] = useState(0);
   const [guestSessionVersion, setGuestSessionVersion] = useState(0);
+  const [streamsTabRefreshTrigger, setStreamsTabRefreshTrigger] = useState(0);
+  useEffect(() => {
+    if (route.view === 'streams') {
+      setStreamsTabRefreshTrigger((v) => v + 1);
+    }
+  }, [route.view]);
   const liveStreamsAuthKey = user ? `${user.id}:${friendsRefreshKey}` : null;
   const { streams, loading } = useLiveStreams(
     isShellTab,
     liveStreamsAuthKey,
     guestSessionVersion,
+    streamsTabRefreshTrigger,
   );
   const handleGuestStreamAuthorized = useCallback(() => {
     setGuestSessionVersion((v) => v + 1);
@@ -637,6 +650,14 @@ function MainBlackStreamApp() {
   desktopRegRef.current = desktopRegistrationStatuses;
   const isBroadcastLiveRef = useRef(false);
   const [isBroadcastLive, setIsBroadcastLive] = useState(false);
+  const [desktopOverlayMode, setDesktopOverlayMode] = useState<StreamMode>('friends');
+  const desktopOverlayModeTouchedRef = useRef(false);
+  const [pendingBroadcastRequest, setPendingBroadcastRequest] = useState<{
+    mode: StreamMode;
+    autoStart: boolean;
+    nonce: number;
+  } | null>(null);
+  const broadcastRequestSeqRef = useRef(0);
   const watchHandlersRef = useRef<Partial<Record<ShortcutActionId, () => void>>>(
     {},
   );
@@ -705,6 +726,33 @@ function MainBlackStreamApp() {
       cancelled = true;
     };
   }, [showToast]);
+
+  useLayoutEffect(() => {
+    const isDesktop = isElectronDesktopEnvironment();
+    document.documentElement.dataset.bsPlatform = isDesktop ? 'desktop' : 'web';
+    if (!isDesktop) return undefined;
+
+    let resizeTimer: number | null = null;
+    const handleDesktopResize = () => {
+      document.documentElement.dataset.bsResizing = '1';
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+      }
+      resizeTimer = window.setTimeout(() => {
+        delete document.documentElement.dataset.bsResizing;
+        resizeTimer = null;
+      }, 140);
+    };
+
+    window.addEventListener('resize', handleDesktopResize, { passive: true });
+    return () => {
+      window.removeEventListener('resize', handleDesktopResize);
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+      }
+      delete document.documentElement.dataset.bsResizing;
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const docSig = getPreferencesDocumentSignature(preferences);
@@ -912,6 +960,7 @@ function MainBlackStreamApp() {
         void clearSupabaseBackendSession();
         clearAccountThemeCache();
         clearSignedUrlCache();
+        setIsVerifiedAdmin(false);
         setUser(null);
         setNotifications([]);
         setUnreadNotificationsCount(0);
@@ -942,10 +991,53 @@ function MainBlackStreamApp() {
 
     const stopKeepAlive = startSupabaseSessionKeepAlive();
 
+    // Desktop-only: persistent listener for late/detached Google OAuth callbacks
+    // (127.0.0.1 loopback or blackstream:// protocol) + silent session resync
+    // when returning from system tray or background. Never active on Web/Site.
+    let unsubscribeDesktopOAuth: (() => void) | undefined;
+    let handleDesktopFocusResync: (() => void) | undefined;
+    if (isElectronDesktopEnvironment()) {
+      unsubscribeDesktopOAuth = window.blackStreamDesktop?.onDesktopOAuthCallback?.(
+        (payload) => {
+          if (!active) return;
+          void completeDesktopOAuthPayload(payload)
+            .then((result) => {
+              if (!active || !result.handled) return;
+              if (result.error) {
+                setOauthAuthError(result.error);
+                setRoute({ view: 'account' });
+                return;
+              }
+              if (result.user) {
+                setOauthAuthError(null);
+                hydrateAuthenticatedUser(result.user);
+              }
+            })
+            .catch(() => null);
+        },
+      );
+
+      let lastDesktopResyncAt = 0;
+      handleDesktopFocusResync = () => {
+        if (!active || !userRef.current) return;
+        const now = Date.now();
+        if (now - lastDesktopResyncAt < 15_000) return;
+        lastDesktopResyncAt = now;
+        void syncSupabaseBackendSession(undefined, { forceRefresh: false }).catch(
+          () => false,
+        );
+      };
+      window.addEventListener('focus', handleDesktopFocusResync);
+    }
+
     return () => {
       active = false;
       unsubscribeAuth();
       stopKeepAlive();
+      unsubscribeDesktopOAuth?.();
+      if (handleDesktopFocusResync) {
+        window.removeEventListener('focus', handleDesktopFocusResync);
+      }
     };
   }, [applyAccountPlayerSettings]);
 
@@ -1204,8 +1296,9 @@ function MainBlackStreamApp() {
   // Verify exclusive owner/admin permission against backend whenever user changes
   useEffect(() => {
     let active = true;
+    // Immediately revoke any prior account's admin UI privilege before checking the new account
+    setIsVerifiedAdmin(false);
     if (!user?.id) {
-      setIsVerifiedAdmin(false);
       return () => {
         active = false;
       };
@@ -1631,10 +1724,16 @@ function MainBlackStreamApp() {
         return;
       }
 
-      // Broadcast & Chrome F10 actions
-      if (actionId === 'floatingPanelToggle' && currentRoute.view === 'watch') {
-        watchHandlersRef.current.miniBlackToggle?.();
-        return;
+      // Broadcast & Desktop F10 Mini Panel actions
+      const desktopCaps = getPlatformCapabilities();
+      if (actionId === 'floatingPanelToggle') {
+        if (!desktopCaps.supportsGlobalF10MiniPanel) {
+          return;
+        }
+        if (currentRoute.view === 'watch') {
+          watchHandlersRef.current.miniBlackToggle?.();
+          return;
+        }
       }
 
       if (
@@ -1685,14 +1784,18 @@ function MainBlackStreamApp() {
       const matches = findMatchingShortcutsInMap(e, shortcutMapRef.current);
       if (matches.length === 0) return;
 
+      const desktopCaps = getPlatformCapabilities();
       const hasDesktopGlobalBridge = Boolean(
-        window.blackStreamDesktop?.syncGlobalShortcuts,
+        desktopCaps.isDesktop && window.blackStreamDesktop?.syncGlobalShortcuts,
       );
 
       for (const actionId of matches) {
         const def = SHORTCUT_DEFINITION_BY_ID[actionId];
         const binding = shortcutMapRef.current[actionId];
         if (!def || !binding) continue;
+        if (def.desktopOnly && !desktopCaps.supportsGlobalF10MiniPanel) {
+          continue;
+        }
 
         const isFnKey = /^F\d{1,2}$/i.test(binding.code);
         if (editing && !isFnKey) continue;
@@ -1733,7 +1836,134 @@ function MainBlackStreamApp() {
   const handleBroadcastLiveStatusChange = useCallback((isLive: boolean) => {
     isBroadcastLiveRef.current = isLive;
     setIsBroadcastLive((prev) => (prev === isLive ? prev : isLive));
+    window.blackStreamDesktop?.setDesktopLiveState?.(isLive);
   }, []);
+
+  // Keep default broadcast mode aligned with authentication state on login/logout/account switch
+  // so visiting BroadcastView while logged out never leaves an authenticated account stuck in guest-private.
+  useEffect(() => {
+    desktopOverlayModeTouchedRef.current = false;
+    if (!user) {
+      setDesktopOverlayMode('guest-private');
+    } else {
+      setDesktopOverlayMode('friends');
+    }
+  }, [user?.id]);
+
+  // Keep Electron Overlay HUD synchronized even when idle or outside BroadcastView
+  useEffect(() => {
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.updateElectronOverlayState) return;
+    if (route.view === 'broadcast' && isBroadcastLive) return;
+    bridge.updateElectronOverlayState({
+      live: false,
+      connecting: false,
+      isAuthenticated: Boolean(user),
+      userName: user?.name ?? null,
+      selectedMode: desktopOverlayMode,
+      activeMode: desktopOverlayMode,
+      inviteCode: null,
+      viewerCount: 0,
+      hotkeyLabel: shortcutMap.floatingPanelToggle.label,
+    });
+  }, [
+    route.view,
+    isBroadcastLive,
+    user?.id,
+    user?.name,
+    desktopOverlayMode,
+    shortcutMap.floatingPanelToggle.label,
+  ]);
+
+  // Handle commands from Windows System Tray & Electron Overlay Mini Panel even when BroadcastView is not mounted
+  useEffect(() => {
+    const bridge = window.blackStreamDesktop;
+    const disposeShell = bridge?.onDesktopShellCommand?.((cmd) => {
+      if (!cmd || typeof cmd.type !== 'string') return;
+      if (cmd.type === 'navigate' && typeof cmd.view === 'string') {
+        if (isBroadcastLiveRef.current && cmd.view !== 'broadcast') {
+          if (cmd.view === 'settings') {
+            setSettingsOpen(true);
+            return;
+          }
+          showToast('Transmissão ao vivo ativa. Encerre a live antes de mudar de tela.');
+          return;
+        }
+        if (
+          cmd.view === 'home' ||
+          cmd.view === 'streams' ||
+          cmd.view === 'personalization' ||
+          cmd.view === 'account' ||
+          cmd.view === 'settings' ||
+          cmd.view === 'broadcast'
+        ) {
+          navigateTo({ view: cmd.view });
+        }
+      } else if (cmd.type === 'start-stream') {
+        if (isBroadcastLiveRef.current) return;
+        const targetMode: StreamMode = userRef.current
+          ? desktopOverlayMode
+          : 'guest-private';
+        const nextNonce = ++broadcastRequestSeqRef.current;
+        setPendingBroadcastRequest({
+          mode: targetMode,
+          autoStart: true,
+          nonce: nextNonce,
+        });
+        navigateTo({ view: 'broadcast' });
+      } else if (cmd.type === 'stop-stream') {
+        if (isBroadcastLiveRef.current) {
+          broadcastHandlersRef.current.broadcastStopRequest?.();
+        }
+      }
+    });
+
+    const disposeOverlay = bridge?.onElectronOverlayCommand?.((cmd) => {
+      if (!cmd || typeof cmd.type !== 'string') return;
+      if (cmd.type === 'set-broadcast-mode') {
+        const nextMode: StreamMode =
+          cmd.payload === 'friends' ? 'friends' : 'guest-private';
+        desktopOverlayModeTouchedRef.current = true;
+        setDesktopOverlayMode(nextMode);
+      } else if (cmd.type === 'start-stream') {
+        if (isBroadcastLiveRef.current) return;
+        const payloadObj =
+          cmd.payload && typeof cmd.payload === 'object'
+            ? (cmd.payload as { mode?: unknown })
+            : {};
+        const requestedMode: StreamMode =
+          payloadObj.mode === 'friends' && userRef.current
+            ? 'friends'
+            : 'guest-private';
+        desktopOverlayModeTouchedRef.current = true;
+        setDesktopOverlayMode(requestedMode);
+        const nextNonce = ++broadcastRequestSeqRef.current;
+        setPendingBroadcastRequest({
+          mode: requestedMode,
+          autoStart: true,
+          nonce: nextNonce,
+        });
+        navigateTo({ view: 'broadcast' });
+      } else if (cmd.type === 'open-settings') {
+        if (isBroadcastLiveRef.current) {
+          setSettingsOpen(true);
+        } else {
+          navigateTo({ view: 'settings' });
+        }
+      } else if (cmd.type === 'open-account') {
+        if (isBroadcastLiveRef.current) {
+          showToast('Encerre a transmissão atual para gerenciar sua conta.');
+        } else {
+          navigateTo({ view: 'account' });
+        }
+      }
+    });
+
+    return () => {
+      disposeShell?.();
+      disposeOverlay?.();
+    };
+  }, [desktopOverlayMode, navigateTo, showToast]);
 
   function clearPendingAccountSyncState(previousUserId?: string | null) {
     syncSeqRef.current += 1;
@@ -1749,6 +1979,17 @@ function MainBlackStreamApp() {
     if (previousUserId) {
       savePendingPrefsSessionBackup(previousUserId, null);
     }
+  }
+
+  function resetTransientAccountStateForSwitch() {
+    clearSignedUrlCache();
+    setIsVerifiedAdmin(false);
+    setNotifications([]);
+    setUnreadNotificationsCount(0);
+    setFriendsForNotifications([]);
+    setPresenceUpdates({});
+    setIncomingRealtimeMessage(null);
+    setAccountSectionRequest(null);
   }
 
   async function handleRegister(params: {
@@ -1769,6 +2010,9 @@ function MainBlackStreamApp() {
       importPreferences: params.importLocalPreferences ? guestPrefs : undefined,
     });
     clearPendingAccountSyncState(prevUserId);
+    if (prevUserId && prevUserId !== created.id) {
+      resetTransientAccountStateForSwitch();
+    }
     const nextPrefs = migrateUserPreferences(
       created.preferences,
       DEFAULT_USER_PREFERENCES,
@@ -1801,6 +2045,9 @@ function MainBlackStreamApp() {
       importPreferences: params.importLocalPreferences ? guestPrefs : undefined,
     });
     clearPendingAccountSyncState(prevUserId);
+    if (prevUserId && prevUserId !== logged.id) {
+      resetTransientAccountStateForSwitch();
+    }
     const nextPrefs = migrateUserPreferences(
       logged.preferences,
       DEFAULT_USER_PREFERENCES,
@@ -1830,6 +2077,9 @@ function MainBlackStreamApp() {
     });
     if (result.mode === 'popup') {
       clearPendingAccountSyncState(prevUserId);
+      if (prevUserId && prevUserId !== result.user.id) {
+        resetTransientAccountStateForSwitch();
+      }
       const nextPrefs = migrateUserPreferences(
         result.user.preferences,
         DEFAULT_USER_PREFERENCES,
@@ -1849,6 +2099,7 @@ function MainBlackStreamApp() {
 
   async function handleLogout() {
     const prevUserId = userRef.current?.id;
+    setIsVerifiedAdmin(false);
     try {
       await logoutAccount();
     } catch (err) {
@@ -2242,9 +2493,16 @@ function MainBlackStreamApp() {
               isAuthenticated={Boolean(user)}
               authLoading={authLoading}
               userName={user?.name}
+              initialBroadcastMode={desktopOverlayMode}
+              externalStartRequest={pendingBroadcastRequest}
+              onBroadcastModeChange={(mode) => {
+                desktopOverlayModeTouchedRef.current = true;
+                setDesktopOverlayMode(mode);
+              }}
               onOpenAccount={handleOpenAccount}
               onGuestStreamCreated={handleGuestStreamAuthorized}
               onRefreshCapabilities={refreshHardwareCapabilities}
+              onChangeHardwareMode={handleChangeHwMode}
               onOpenSettings={handleOpenSettingsModal}
               onRegisterShortcutHandlers={registerBroadcastHandlers}
               onLiveStatusChange={handleBroadcastLiveStatusChange}
@@ -2293,6 +2551,8 @@ function MainBlackStreamApp() {
               roomName={route.roomName}
               initialJoinResponse={route.prejoined}
               streamMode={route.streamMode}
+              authLoading={authLoading}
+              authUserId={user?.id ?? null}
               defaultMuted={preferences.viewerStartMuted}
               miniBlackHotkey={miniBlackHotkey}
               shortcutMap={shortcutMap}
@@ -2541,12 +2801,11 @@ function MainBlackStreamApp() {
         </Suspense>
       )}
 
-      {typeof window !== 'undefined' &&
-        Boolean(window.blackStreamDesktop?.isDesktopUpdaterSupported) && (
-          <Suspense fallback={null}>
-            <DesktopUpdateBanner />
-          </Suspense>
-        )}
+      {getPlatformCapabilities().supportsDesktopAutoUpdater && (
+        <Suspense fallback={null}>
+          <DesktopUpdateBanner />
+        </Suspense>
+      )}
 
       {toastBanner}
     </div>

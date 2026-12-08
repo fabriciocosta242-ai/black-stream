@@ -39,6 +39,7 @@ import {
   sanitizeProfilePrivacy,
 } from './profilePresets';
 import {
+  clearLocalSupabaseAuthTokens,
   ensureFreshSupabaseSession,
   getAuthenticatedSupabaseUser,
   getSupabaseClient,
@@ -813,9 +814,84 @@ function consumePendingOAuthImportPreferences(): UserPreferences | null {
 
 let oauthFinalizationInFlightCount = 0;
 let activeOAuthFinalizationPromise: Promise<PublicUser | null> | null = null;
+const inFlightCodeExchanges = new Map<string, Promise<void>>();
+const completedOAuthCodes = new Map<string, number>();
+const OAUTH_CODE_CACHE_TTL_MS = 2 * 60 * 1000;
 
 export function isSupabaseOAuthFinalizationInFlight(): boolean {
   return oauthFinalizationInFlightCount > 0;
+}
+
+function pruneCompletedOAuthCodes(): void {
+  const now = Date.now();
+  for (const [seenCode, seenAt] of completedOAuthCodes.entries()) {
+    if (now - seenAt > OAUTH_CODE_CACHE_TTL_MS) {
+      completedOAuthCodes.delete(seenCode);
+    }
+  }
+}
+
+async function prepareCleanLocalSessionForNewAuth(
+  supabase: SupabaseClient,
+): Promise<void> {
+  clearSignedUrlCache();
+  try {
+    const { data } = await supabase.auth.getSession();
+    if (data?.session) {
+      try {
+        await supabase.auth.signOut({ scope: 'local' });
+      } catch {
+        // Fallback to direct storage token cleanup below
+      }
+    }
+  } catch {
+    // Ignore session inspection error
+  }
+  clearLocalSupabaseAuthTokens({ includePkceVerifiers: false });
+}
+
+async function exchangeOAuthCodeSafely(
+  supabase: SupabaseClient,
+  code: string,
+  flowId?: string,
+): Promise<void> {
+  const cleanCode = code.trim();
+  if (!cleanCode) {
+    throw new Error('Código de autenticação OAuth ausente no retorno do Google.');
+  }
+  pruneCompletedOAuthCodes();
+  if (completedOAuthCodes.has(cleanCode)) {
+    return;
+  }
+  const existing = inFlightCodeExchanges.get(cleanCode);
+  if (existing) {
+    await existing;
+    return;
+  }
+
+  const cleanFlowId = typeof flowId === 'string' ? flowId.trim() : '';
+  const run = (async () => {
+    const exchangeFn = supabase.auth.exchangeCodeForSession as unknown as (
+      authCode: string,
+      options?: { flowId?: string },
+    ) => Promise<{ error: { message: string } | null }>;
+    const { error: exchangeErr } = cleanFlowId
+      ? await exchangeFn.call(supabase.auth, cleanCode, { flowId: cleanFlowId })
+      : await supabase.auth.exchangeCodeForSession(cleanCode);
+    if (exchangeErr) {
+      throw new Error(mapSupabaseAuthErrorMessage(exchangeErr.message));
+    }
+    completedOAuthCodes.set(cleanCode, Date.now());
+  })();
+
+  inFlightCodeExchanges.set(cleanCode, run);
+  try {
+    await run;
+  } finally {
+    if (inFlightCodeExchanges.get(cleanCode) === run) {
+      inFlightCodeExchanges.delete(cleanCode);
+    }
+  }
 }
 
 async function finalizeOAuthUserWithOptionalImport(
@@ -873,20 +949,111 @@ function isElectronDesktopCustomProtocolOAuth(): boolean {
   );
 }
 
+let desktopInteractiveOAuthInFlight = false;
+
+export function isDesktopInteractiveOAuthInFlight(): boolean {
+  return desktopInteractiveOAuthInFlight;
+}
+
+export async function supabaseCompleteDesktopOAuthPayload(payload: {
+  code?: string;
+  flowId?: string;
+  error?: string;
+  errorDescription?: string;
+}): Promise<{
+  handled: boolean;
+  user: PublicUser | null;
+  error: string | null;
+}> {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    return { handled: false, user: null, error: null };
+  }
+
+  const code = typeof payload?.code === 'string' ? payload.code.trim() : '';
+  const flowId = typeof payload?.flowId === 'string' ? payload.flowId.trim() : '';
+  const oauthError = typeof payload?.error === 'string' ? payload.error.trim() : '';
+  const oauthErrorDesc =
+    typeof payload?.errorDescription === 'string'
+      ? payload.errorDescription.trim()
+      : '';
+
+  if (!code && !oauthError) {
+    return { handled: false, user: null, error: null };
+  }
+
+  try {
+    await window.blackStreamDesktop?.ackDesktopOAuthCallback?.(code || undefined);
+  } catch {
+    // ignore ack failure
+  }
+
+  if (oauthError) {
+    storePendingOAuthImportPreferences(undefined);
+    return {
+      handled: true,
+      user: null,
+      error: mapSupabaseAuthErrorMessage(oauthErrorDesc || oauthError),
+    };
+  }
+
+  oauthFinalizationInFlightCount += 1;
+  try {
+    await exchangeOAuthCodeSafely(supabase, code, flowId);
+    const user = await finalizeOAuthUserWithOptionalImport(supabase);
+    if (!user) {
+      return {
+        handled: true,
+        user: null,
+        error: 'Sessão não iniciada após o login com Google.',
+      };
+    }
+    return { handled: true, user, error: null };
+  } catch (err) {
+    storePendingOAuthImportPreferences(undefined);
+    return {
+      handled: true,
+      user: null,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível concluir o login com Google no aplicativo Desktop.',
+    };
+  } finally {
+    oauthFinalizationInFlightCount = Math.max(0, oauthFinalizationInFlightCount - 1);
+  }
+}
+
 export async function supabaseSignInWithGoogle(
   keepSignedIn = true,
   options?: { importPreferences?: UserPreferences },
 ): Promise<GoogleSignInResult> {
   const supabase = requireClient();
+  // Always tear down any prior local session BEFORE starting a new PKCE OAuth flow
+  // so switching away from an ADM/existing account never leaves the old session active
+  // and never clears the newly created PKCE verifier afterwards.
   setSupabaseSessionPersistence(keepSignedIn);
   storePendingOAuthImportPreferences(options?.importPreferences);
 
   // Packaged Electron desktop (blackstream://app/): open Google OAuth in the
   // user's system browser (avoids Google's 403 disallowed_useragent block in
-  // embedded WebViews) and complete PKCE exchange via blackstream://app/auth/callback.
+  // embedded WebViews) and complete PKCE exchange via local loopback HTTP
+  // callback (http://127.0.0.1:43821/auth/callback) with blackstream:// fallback.
   if (isElectronDesktopCustomProtocolOAuth()) {
+    await prepareCleanLocalSessionForNewAuth(supabase);
     const bridge = window.blackStreamDesktop!;
-    const desktopRedirectTo = 'blackstream://app/auth/callback';
+    let desktopRedirectTo = 'blackstream://app/auth/callback';
+
+    if (typeof bridge.startDesktopOAuthSession === 'function') {
+      try {
+        const oauthSession = await bridge.startDesktopOAuthSession();
+        if (oauthSession?.ok && oauthSession.redirectTo) {
+          desktopRedirectTo = oauthSession.redirectTo;
+        }
+      } catch {
+        // Fall back safely to custom protocol redirect
+      }
+    }
 
     let authData: { url?: string | null } | null = null;
     try {
@@ -901,26 +1068,31 @@ export async function supabaseSignInWithGoogle(
         },
       });
       if (error) {
+        void bridge.cancelDesktopOAuthSession?.().catch(() => {});
         storePendingOAuthImportPreferences(undefined);
         throw new Error(mapSupabaseAuthErrorMessage(error.message));
       }
       authData = data;
     } catch (err) {
+      void bridge.cancelDesktopOAuthSession?.().catch(() => {});
       storePendingOAuthImportPreferences(undefined);
       throw err;
     }
 
     const authUrl = typeof authData?.url === 'string' ? authData.url.trim() : '';
     if (!authUrl || !/^https:\/\//i.test(authUrl)) {
+      void bridge.cancelDesktopOAuthSession?.().catch(() => {});
       storePendingOAuthImportPreferences(undefined);
       throw new Error(
         'Não foi possível iniciar a URL de autenticação do Google no Supabase.',
       );
     }
 
+    desktopInteractiveOAuthInFlight = true;
     let cancelDesktopCallback = () => {};
     const callbackPromise = new Promise<{
       code: string;
+      flowId: string;
       error: string;
       errorDescription: string;
     }>((resolve, reject) => {
@@ -933,8 +1105,11 @@ export async function supabaseSignInWithGoogle(
         if (settled) return;
         settled = true;
         cleanup();
+        const code = typeof payload?.code === 'string' ? payload.code.trim() : '';
+        void bridge.ackDesktopOAuthCallback?.(code || undefined).catch(() => {});
         resolve({
-          code: typeof payload?.code === 'string' ? payload.code.trim() : '',
+          code,
+          flowId: typeof payload?.flowId === 'string' ? payload.flowId.trim() : '',
           error: typeof payload?.error === 'string' ? payload.error.trim() : '',
           errorDescription:
             typeof payload?.errorDescription === 'string'
@@ -947,9 +1122,10 @@ export async function supabaseSignInWithGoogle(
         if (settled) return;
         settled = true;
         cleanup();
+        void bridge.cancelDesktopOAuthSession?.().catch(() => {});
         reject(
           new Error(
-            'Tempo limite excedido ao aguardar o retorno do login com Google no navegador. Verifique se blackstream://app/auth/callback está autorizado no Supabase Auth.',
+            `Tempo limite excedido ao aguardar o retorno do login com Google no navegador. Verifique se ${desktopRedirectTo} e blackstream://app/auth/callback estão autorizados nas Redirect URLs do Supabase Auth.`,
           ),
         );
       }, OAUTH_POPUP_TIMEOUT_MS);
@@ -961,55 +1137,62 @@ export async function supabaseSignInWithGoogle(
       };
     });
 
-    let openRes: { ok: boolean; error?: string } | undefined;
     try {
-      openRes = await bridge.openExternalOAuthUrl!(authUrl);
-    } catch (err) {
-      cancelDesktopCallback();
-      storePendingOAuthImportPreferences(undefined);
-      throw err;
-    }
-    if (!openRes?.ok) {
-      cancelDesktopCallback();
-      storePendingOAuthImportPreferences(undefined);
-      throw new Error(
-        openRes?.error ||
-          'Não foi possível abrir o navegador do sistema para entrar com Google.',
-      );
-    }
-
-    const desktopCallback = await callbackPromise;
-    if (desktopCallback.error) {
-      storePendingOAuthImportPreferences(undefined);
-      throw new Error(
-        mapSupabaseAuthErrorMessage(
-          desktopCallback.errorDescription || desktopCallback.error,
-        ),
-      );
-    }
-    if (!desktopCallback.code) {
-      storePendingOAuthImportPreferences(undefined);
-      throw new Error(
-        'Código de autenticação OAuth ausente no retorno do Google.',
-      );
-    }
-
-    oauthFinalizationInFlightCount += 1;
-    try {
-      const { error: exchangeErr } = await supabase.auth.exchangeCodeForSession(
-        desktopCallback.code,
-      );
-      if (exchangeErr) {
+      let openRes: { ok: boolean; error?: string } | undefined;
+      try {
+        openRes = await bridge.openExternalOAuthUrl!(authUrl);
+      } catch (err) {
+        cancelDesktopCallback();
+        void bridge.cancelDesktopOAuthSession?.().catch(() => {});
         storePendingOAuthImportPreferences(undefined);
-        throw new Error(mapSupabaseAuthErrorMessage(exchangeErr.message));
+        throw err;
       }
-      const user = await finalizeOAuthUserWithOptionalImport(supabase);
-      if (!user) {
-        throw new Error('Sessão não iniciada após o login com Google.');
+      if (!openRes?.ok) {
+        cancelDesktopCallback();
+        void bridge.cancelDesktopOAuthSession?.().catch(() => {});
+        storePendingOAuthImportPreferences(undefined);
+        throw new Error(
+          openRes?.error ||
+            'Não foi possível abrir o navegador do sistema para entrar com Google.',
+        );
       }
-      return { mode: 'popup', user };
+
+      const desktopCallback = await callbackPromise;
+      if (desktopCallback.error) {
+        storePendingOAuthImportPreferences(undefined);
+        throw new Error(
+          mapSupabaseAuthErrorMessage(
+            desktopCallback.errorDescription || desktopCallback.error,
+          ),
+        );
+      }
+      if (!desktopCallback.code) {
+        storePendingOAuthImportPreferences(undefined);
+        throw new Error(
+          'Código de autenticação OAuth ausente no retorno do Google.',
+        );
+      }
+
+      oauthFinalizationInFlightCount += 1;
+      try {
+        await exchangeOAuthCodeSafely(
+          supabase,
+          desktopCallback.code,
+          desktopCallback.flowId,
+        );
+        const user = await finalizeOAuthUserWithOptionalImport(supabase);
+        if (!user) {
+          throw new Error('Sessão não iniciada após o login com Google.');
+        }
+        return { mode: 'popup', user };
+      } catch (err) {
+        storePendingOAuthImportPreferences(undefined);
+        throw err;
+      } finally {
+        oauthFinalizationInFlightCount = Math.max(0, oauthFinalizationInFlightCount - 1);
+      }
     } finally {
-      oauthFinalizationInFlightCount = Math.max(0, oauthFinalizationInFlightCount - 1);
+      desktopInteractiveOAuthInFlight = false;
     }
   }
 
@@ -1055,6 +1238,9 @@ export async function supabaseSignInWithGoogle(
 
   let authData: { url?: string | null } | null = null;
   try {
+    // Clear any prior local account session AFTER opening the popup synchronously
+    // and BEFORE signInWithOAuth creates the new PKCE verifier.
+    await prepareCleanLocalSessionForNewAuth(supabase);
     const { data, error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
@@ -1111,6 +1297,7 @@ export async function supabaseSignInWithGoogle(
 
   const callbackResult = await new Promise<{
     code: string;
+    flowId: string;
     error: string;
     errorDescription: string;
   }>((resolve, reject) => {
@@ -1142,6 +1329,7 @@ export async function supabaseSignInWithGoogle(
 
     const finishResolve = (payload: {
       code: string;
+      flowId: string;
       error: string;
       errorDescription: string;
     }) => {
@@ -1215,6 +1403,7 @@ export async function supabaseSignInWithGoogle(
       const msg = event.data as {
         type?: unknown;
         code?: unknown;
+        flowId?: unknown;
         error?: unknown;
         errorDescription?: unknown;
       } | null;
@@ -1222,6 +1411,7 @@ export async function supabaseSignInWithGoogle(
 
       finishResolve({
         code: typeof msg.code === 'string' ? msg.code.trim() : '',
+        flowId: typeof msg.flowId === 'string' ? msg.flowId.trim() : '',
         error: typeof msg.error === 'string' ? msg.error.trim() : '',
         errorDescription:
           typeof msg.errorDescription === 'string'
@@ -1263,19 +1453,20 @@ export async function supabaseSignInWithGoogle(
 
   oauthFinalizationInFlightCount += 1;
   try {
-    const { error: exchangeErr } = await supabase.auth.exchangeCodeForSession(
+    await exchangeOAuthCodeSafely(
+      supabase,
       callbackResult.code,
+      callbackResult.flowId,
     );
-    if (exchangeErr) {
-      storePendingOAuthImportPreferences(undefined);
-      throw new Error(mapSupabaseAuthErrorMessage(exchangeErr.message));
-    }
 
     const user = await finalizeOAuthUserWithOptionalImport(supabase);
     if (!user) {
       throw new Error('Sessão não iniciada após o login com Google.');
     }
     return { mode: 'popup', user };
+  } catch (err) {
+    storePendingOAuthImportPreferences(undefined);
+    throw err;
   } finally {
     oauthFinalizationInFlightCount = Math.max(0, oauthFinalizationInFlightCount - 1);
   }
@@ -1305,13 +1496,14 @@ export async function supabaseCompleteOAuthCallbackFromUrl(): Promise<{
   const hashParams = new URLSearchParams(
     currentUrl.hash ? currentUrl.hash.replace(/^#/, '') : '',
   );
-  const code = (currentUrl.searchParams.get('code') || '').trim();
-  const oauthError = (
+  let code = (currentUrl.searchParams.get('code') || '').trim();
+  let flowId = (currentUrl.searchParams.get('sb_flow_id') || '').trim();
+  let oauthError = (
     currentUrl.searchParams.get('error') ||
     hashParams.get('error') ||
     ''
   ).trim();
-  const oauthErrorDesc = (
+  let oauthErrorDesc = (
     currentUrl.searchParams.get('error_description') ||
     hashParams.get('error_description') ||
     ''
@@ -1319,6 +1511,30 @@ export async function supabaseCompleteOAuthCallbackFromUrl(): Promise<{
   const isRecoveryHash =
     hashParams.get('type') === 'recovery' ||
     currentUrl.searchParams.get('recovery') === '1';
+
+  // On Electron Desktop cold-start deep links, pull any buffered OAuth callback payload.
+  if (
+    !code &&
+    !oauthError &&
+    !isRecoveryHash &&
+    window.blackStreamDesktop?.consumePendingDesktopOAuthCallback
+  ) {
+    try {
+      const pending =
+        await window.blackStreamDesktop.consumePendingDesktopOAuthCallback();
+      if (pending && (pending.code || pending.error)) {
+        code = typeof pending.code === 'string' ? pending.code.trim() : '';
+        flowId = typeof pending.flowId === 'string' ? pending.flowId.trim() : '';
+        oauthError = typeof pending.error === 'string' ? pending.error.trim() : '';
+        oauthErrorDesc =
+          typeof pending.errorDescription === 'string'
+            ? pending.errorDescription.trim()
+            : '';
+      }
+    } catch {
+      // ignore bridge error
+    }
+  }
 
   if (isRecoveryHash || (!code && !oauthError)) {
     return { handled: false, user: null, error: null };
@@ -1328,6 +1544,7 @@ export async function supabaseCompleteOAuthCallbackFromUrl(): Promise<{
     try {
       const cleanUrl = new URL(window.location.href);
       cleanUrl.searchParams.delete('code');
+      cleanUrl.searchParams.delete('sb_flow_id');
       cleanUrl.searchParams.delete('state');
       cleanUrl.searchParams.delete('error');
       cleanUrl.searchParams.delete('error_code');
@@ -1359,19 +1576,10 @@ export async function supabaseCompleteOAuthCallbackFromUrl(): Promise<{
 
   oauthFinalizationInFlightCount += 1;
   try {
-    // Wait for Supabase client init (detectSessionInUrl may already have exchanged the PKCE code)
-    const { data: sessionData } = await supabase.auth.getSession();
-    if (!sessionData?.session && code) {
-      const { error: exchangeErr } =
-        await supabase.auth.exchangeCodeForSession(code);
-      if (exchangeErr) {
-        storePendingOAuthImportPreferences(undefined);
-        return {
-          handled: true,
-          user: null,
-          error: mapSupabaseAuthErrorMessage(exchangeErr.message),
-        };
-      }
+    // Always exchange a fresh callback PKCE code even if an older session was still
+    // present in storage (prevents account-switching from staying stuck on an ADM session).
+    if (code) {
+      await exchangeOAuthCodeSafely(supabase, code, flowId);
     }
 
     const user = await finalizeOAuthUserWithOptionalImport(supabase);
@@ -1438,6 +1646,7 @@ export async function supabaseRegisterAccount(
   input: RegisterRequest,
 ): Promise<PublicUser> {
   const supabase = requireClient();
+  await prepareCleanLocalSessionForNewAuth(supabase);
   const persist =
     typeof input.keepSignedIn === 'boolean'
       ? input.keepSignedIn
@@ -1506,6 +1715,7 @@ export async function supabaseLoginAccount(
   input: LoginRequest,
 ): Promise<PublicUser> {
   const supabase = requireClient();
+  await prepareCleanLocalSessionForNewAuth(supabase);
   const persist =
     typeof input.keepSignedIn === 'boolean'
       ? input.keepSignedIn
@@ -1592,12 +1802,23 @@ export async function supabaseLoginAccount(
 export async function supabaseLogoutAccount(): Promise<void> {
   clearSignedUrlCache();
   const supabase = getSupabaseClient();
-  if (!supabase) return;
-  try {
-    await supabase.auth.signOut();
-  } catch {
-    // Ignore network failures during signOut
+  if (supabase) {
+    let globalSucceeded = false;
+    try {
+      const { error } = await supabase.auth.signOut({ scope: 'global' });
+      globalSucceeded = !error;
+    } catch {
+      globalSucceeded = false;
+    }
+    if (!globalSucceeded) {
+      try {
+        await supabase.auth.signOut({ scope: 'local' });
+      } catch {
+        // Ignore local signOut error; always clear storage tokens below
+      }
+    }
   }
+  clearLocalSupabaseAuthTokens({ includePkceVerifiers: true });
 }
 
 export async function supabaseRequestPasswordReset(

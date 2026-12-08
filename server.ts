@@ -94,10 +94,12 @@ import {
   areUsersAcceptedFriendsServerSide,
   canUserAccessHostStream,
   getAcceptedFriendIdsForUser,
+  getAcceptedFriendIdsForUserWithStatus,
   invalidateFriendshipCacheForPair,
 } from './src/server/streamAuth.ts';
 import {
   GUEST_STREAM_COOKIE_NAME,
+  GUEST_STREAM_HEADER_NAME,
   GuestStreamSessionManager,
   InviteBruteForceLimiter,
   formatInviteCode,
@@ -315,7 +317,8 @@ function normalizeQuality(value: unknown): StreamQuality {
     value === '480p' ||
     value === '720p' ||
     value === '1080p' ||
-    value === '1440p'
+    value === '1440p' ||
+    value === '2160p'
   ) {
     return value;
   }
@@ -1030,19 +1033,43 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   });
 
   function resolveGuestStreamSession(req: Request): GuestStreamSession | null {
+    const rawHeader = req.headers[GUEST_STREAM_HEADER_NAME];
+    const headerToken =
+      typeof rawHeader === 'string'
+        ? rawHeader.trim()
+        : Array.isArray(rawHeader) && typeof rawHeader[0] === 'string'
+          ? rawHeader[0].trim()
+          : null;
+    if (headerToken) {
+      const fromHeader = guestSessionManager.verifySignedToken(headerToken);
+      if (fromHeader) return fromHeader;
+    }
     const rawCookie = parseCookieValue(req, GUEST_STREAM_COOKIE_NAME);
     return guestSessionManager.verifySignedToken(rawCookie);
+  }
+
+  function getOrIssueGuestStreamSessionWithToken(
+    req: Request,
+    res: Response,
+  ): { session: GuestStreamSession; signedToken: string } {
+    const existing = resolveGuestStreamSession(req);
+    if (existing) {
+      const existingToken =
+        guestSessionManager.signExistingSession(existing.guestSessionId) || '';
+      if (existingToken) {
+        return { session: existing, signedToken: existingToken };
+      }
+    }
+    const { session, signedToken } = guestSessionManager.issueSession();
+    res.append('Set-Cookie', guestSessionManager.buildSetCookieHeader(signedToken));
+    return { session, signedToken };
   }
 
   function getOrIssueGuestStreamSession(
     req: Request,
     res: Response,
   ): GuestStreamSession {
-    const existing = resolveGuestStreamSession(req);
-    if (existing) return existing;
-    const { session, signedToken } = guestSessionManager.issueSession();
-    res.append('Set-Cookie', guestSessionManager.buildSetCookieHeader(signedToken));
-    return session;
+    return getOrIssueGuestStreamSessionWithToken(req, res).session;
   }
 
   function isGuestInviteExpired(stream: InternalStreamRecord, now = Date.now()): boolean {
@@ -1092,7 +1119,8 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   async function getAuthorizedStreamListForUser(
     auth: RequestAuthContext,
   ): Promise<PublicStream[]> {
-    const friendIds = await getAcceptedFriendIdsForUser(auth, accountStore);
+    const { ok: friendListLookupOk, friendIds } =
+      await getAcceptedFriendIdsForUserWithStatus(auth, accountStore);
     const principalKey = `u:${auth.userId}`;
     const now = Date.now();
     const list: PublicStream[] = [];
@@ -1108,6 +1136,25 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       if (stream.revokedUserIds.has(auth.userId)) continue;
       if (stream.hostUserId === auth.userId || friendIds.has(stream.hostUserId)) {
         list.push(toPublicStream(stream, principalKey));
+        continue;
+      }
+      // If the viewer's bulk friend-list lookup could not run authoritatively (e.g., viewer
+      // authenticated via bs_auth_bridge without a cached token or transient PostgREST error),
+      // verify the exact friendship pair using the active host's verified Supabase token
+      // (RLS policy `friendships_select_participant` allows either participant to read the row).
+      if (!friendListLookupOk && stream.hostSupabaseToken) {
+        const isAcceptedFriend = await canUserAccessHostStream(
+          auth,
+          stream.hostUserId,
+          accountStore,
+          {
+            bypassCache: false,
+            fallbackSupabaseToken: stream.hostSupabaseToken,
+          },
+        );
+        if (isAcceptedFriend) {
+          list.push(toPublicStream(stream, principalKey));
+        }
       }
     }
     list.sort((a, b) => b.startedAt - a.startedAt);
@@ -1201,7 +1248,10 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
             client.auth,
             stream.hostUserId,
             accountStore,
-            { bypassCache: false },
+            {
+              bypassCache: false,
+              fallbackSupabaseToken: stream.hostSupabaseToken,
+            },
           ));
         if (allowed) {
           client.visibleRooms.add(stream.roomName);
@@ -1858,14 +1908,20 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     setAuthBridgeCookie(res, signed, remainingSec);
   }
 
-  function revokeAuthBridgeFromRequest(req: Request, res: Response): void {
+  function revokeAuthBridgeFromRequest(
+    req: Request,
+    res: Response,
+    emitClearCookie = true,
+  ): void {
     const rawCookie = parseCookieValue(req, AUTH_BRIDGE_COOKIE_NAME);
     const parsed = verifyAuthBridgeCookieValue(rawCookie);
     if (parsed) {
       bridgeTokensByJti.delete(parsed.jti);
       revokedBridgeJtis.set(parsed.jti, parsed.exp);
     }
-    clearAuthBridgeCookie(res);
+    if (emitClearCookie) {
+      clearAuthBridgeCookie(res);
+    }
   }
 
   function resolveAuthBridgeContext(req: Request): RequestAuthContext | null {
@@ -1900,6 +1956,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   ): Promise<RequestAuthContext | null> {
     const candidates = getRequestAuthCandidates(req);
 
+    const explicitCustomToken = extractCustomAuthHeaderToken(req);
     for (const { token, fromBearer } of candidates) {
       const localUserId = accountStore.verifySessionToken(token);
       if (localUserId) {
@@ -1925,8 +1982,14 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       }
     }
 
+    // If the caller explicitly sent X-BlackStream-Auth with an invalid/revoked token,
+    // never fall back to a stale HttpOnly cookie from a previous account (e.g. ADM).
+    if (explicitCustomToken) {
+      return null;
+    }
+
     // Verified HttpOnly Supabase auth bridge fallback when upstream proxies
-    // strip or rewrite Authorization / custom headers in production.
+    // strip or rewrite Authorization headers in production.
     return resolveAuthBridgeContext(req);
   }
 
@@ -2017,7 +2080,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
           );
           res.setHeader(
             'Access-Control-Allow-Headers',
-            'Content-Type, Authorization, X-BlackStream-Auth, X-Requested-With, X-Host-Secret, Accept, Cache-Control',
+            'Content-Type, Authorization, X-BlackStream-Auth, X-Guest-Stream-Session, X-Requested-With, X-Host-Secret, Accept, Cache-Control',
           );
           res.setHeader('Access-Control-Max-Age', '600');
           if (req.method === 'OPTIONS') {
@@ -2382,6 +2445,8 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     for (const candidateToken of candidates) {
       const supaUser = await verifySupabaseAccessToken(candidateToken);
       if (supaUser) {
+        // Revoke any previous account's auth bridge JTI in memory before issuing the new cookie
+        revokeAuthBridgeFromRequest(req, res, false);
         accountStore.upsertSupabaseShadowUser(supaUser);
         issueAuthBridgeForVerifiedIdentity(res, supaUser, candidateToken);
         res.json({
@@ -3775,6 +3840,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       hasTurnTls443: turnStatus.hasTurnTls443,
       turnSource: turnStatus.turnSource,
       livekitStatus,
+      hasSupabaseAuthConfig: isServerSupabaseConfigured(),
     };
     res.json(status);
   });
@@ -3783,16 +3849,16 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     const auth = await resolveRequestAuthContext(req);
     if (auth) {
       const streams = await getAuthorizedStreamListForUser(auth);
-      res.json({ streams });
+      res.json({ streams, authenticated: true });
       return;
     }
     const guestSession = resolveGuestStreamSession(req);
     if (guestSession) {
       const streams = getAuthorizedStreamListForGuest(guestSession);
-      res.json({ streams });
+      res.json({ streams, authenticated: false });
       return;
     }
-    res.json({ streams: [] });
+    res.json({ streams: [], authenticated: false });
   });
 
   app.get('/api/streams/events', async (req: Request, res: Response) => {
@@ -4077,7 +4143,8 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       (body.quality === '480p' ||
         body.quality === '720p' ||
         body.quality === '1080p' ||
-        body.quality === '1440p') &&
+        body.quality === '1440p' ||
+        body.quality === '2160p') &&
       body.quality !== stream.quality
     ) {
       stream.quality = body.quality;
@@ -4433,6 +4500,18 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   app.post('/api/streams/start', async (req: Request, res: Response) => {
     const auth = await resolveRequestAuthContext(req);
     if (!auth) {
+      const hasBearerJwt = getRequestAuthCandidates(req).some(
+        (c) => c.fromBearer && c.token.split('.').length === 3,
+      );
+      if (hasBearerJwt && !isServerSupabaseConfigured()) {
+        res.status(503).json({
+          error:
+            'O servidor ainda não tem SUPABASE_URL e SUPABASE_PUBLISHABLE_KEY configuradas para validar contas autenticadas. Configure essas variáveis no backend hospedado.',
+          code: 'supabase-auth-unconfigured',
+          requiresAuth: false,
+        });
+        return;
+      }
       res.status(401).json({
         error:
           'Faça login na sua conta para iniciar uma transmissão exclusiva para seus amigos.',
@@ -4568,6 +4647,16 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     stream.hostDisconnectedAt = null;
     stream.lastHeartbeatAt = Date.now();
+    if (stream.hostAuthSource === 'supabase') {
+      const freshHostAuth = await resolveRequestAuthContext(req);
+      if (
+        freshHostAuth?.source === 'supabase' &&
+        freshHostAuth.userId === stream.hostUserId &&
+        freshHostAuth.supabaseToken
+      ) {
+        stream.hostSupabaseToken = freshHostAuth.supabaseToken;
+      }
+    }
     const wasConfirmed = stream.isLiveConfirmed;
     stream.isLiveConfirmed = true;
 
@@ -4694,7 +4783,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     },
   );
 
-  app.post('/api/streams/:roomName/heartbeat', (req: Request, res: Response) => {
+  app.post('/api/streams/:roomName/heartbeat', async (req: Request, res: Response) => {
     const roomName = String(req.params.roomName || '');
     const stream = activeStreams.get(roomName);
     if (!stream || stream.streamMode !== 'friends') {
@@ -4710,6 +4799,17 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     stream.hostDisconnectedAt = null;
     stream.lastHeartbeatAt = Date.now();
+    if (stream.hostAuthSource === 'supabase') {
+      const candidateToken =
+        extractCustomAuthHeaderToken(req) ??
+        extractBearerTokenValue(req.headers.authorization);
+      if (candidateToken && candidateToken !== stream.hostSupabaseToken) {
+        const freshHostAuth = await verifySupabaseAccessToken(candidateToken);
+        if (freshHostAuth && freshHostAuth.id === stream.hostUserId) {
+          stream.hostSupabaseToken = candidateToken;
+        }
+      }
+    }
 
     const changed = applyStreamHeartbeatUpdate(stream, req.body || {});
     const publicStream = toPublicStream(stream, `u:${stream.hostUserId}`);
@@ -4977,6 +5077,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     let hostUserId = '';
     let hostGuestSessionId: string | null = null;
+    let hostGuestSessionToken: string | undefined;
     let hostAuthSource: 'local' | 'supabase' | 'guest' = 'guest';
     let hostSupabaseToken: string | undefined;
     let hostPrincipalType: 'user' | 'guest' = 'guest';
@@ -4998,8 +5099,10 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       defaultHostName =
         hostAccount?.name || `Host #${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     } else {
-      const guestSession = getOrIssueGuestStreamSession(req, res);
+      const issued = getOrIssueGuestStreamSessionWithToken(req, res);
+      const guestSession = issued.session;
       hostGuestSessionId = guestSession.guestSessionId;
+      hostGuestSessionToken = issued.signedToken;
       hostPrincipalType = 'guest';
       hostPrincipalId = guestSession.guestSessionId;
       hostPrincipalKey = `g:${guestSession.guestSessionId}`;
@@ -5045,6 +5148,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       extraResponseFields: {
         inviteCode: formattedInviteCode,
         inviteExpiresAt,
+        ...(hostGuestSessionToken ? { guestSessionToken: hostGuestSessionToken } : {}),
       },
       res,
       createRecord: (transport, transportReason, p2pChannelId) => ({
@@ -5122,7 +5226,15 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     if (stream.hostAuthSource === 'guest') {
       const guestSession = resolveGuestStreamSession(req);
-      if (!guestSession || guestSession.guestSessionId !== stream.hostGuestSessionId) {
+      if (guestSession && guestSession.guestSessionId !== stream.hostGuestSessionId) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Sessão de visitante inválida para gerenciar esta Live privada.',
+        };
+      }
+      const resolvedGuestId = guestSession?.guestSessionId || stream.hostGuestSessionId;
+      if (!resolvedGuestId) {
         return {
           ok: false,
           status: 403,
@@ -5133,8 +5245,8 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         ok: true,
         stream,
         hostPrincipalType: 'guest',
-        hostPrincipalId: guestSession.guestSessionId,
-        hostPrincipalKey: `g:${guestSession.guestSessionId}`,
+        hostPrincipalId: resolvedGuestId,
+        hostPrincipalKey: `g:${resolvedGuestId}`,
       };
     }
 
@@ -5506,6 +5618,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       supabaseToken?: string;
     };
 
+    let issuedGuestSessionToken: string | undefined;
     if (auth) {
       const profile = accountStore.getUserById(auth.userId);
       principal = {
@@ -5516,7 +5629,9 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         supabaseToken: auth.supabaseToken,
       };
     } else {
-      const guestSession = getOrIssueGuestStreamSession(req, res);
+      const issued = getOrIssueGuestStreamSessionWithToken(req, res);
+      const guestSession = issued.session;
+      issuedGuestSessionToken = issued.signedToken;
       principal = {
         principalType: 'guest',
         principalId: guestSession.guestSessionId,
@@ -5543,7 +5658,11 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     try {
       const payload = await issueGuestViewerJoinPayload(cfg, matched, principal);
-      res.json(payload);
+      res.json(
+        issuedGuestSessionToken
+          ? { ...payload, guestSessionToken: issuedGuestSessionToken }
+          : payload,
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Erro ao gerar acesso para convidado.';
@@ -5604,6 +5723,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     );
 
     // Optional invite code upgrade if supplied directly to the room endpoint (still rate-limited)
+    let issuedGuestSessionToken: string | undefined;
     if (!authorized && providedCode) {
       const clientKey = computeVisitorAntiAbuseHash(req);
       const rateCheck = inviteRateLimiter.check(clientKey);
@@ -5617,7 +5737,9 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       }
       if (stream.inviteCode && timingSafeMatch(providedCode, stream.inviteCode)) {
         inviteRateLimiter.recordSuccess(clientKey);
-        const resolvedGuest = auth ? null : getOrIssueGuestStreamSession(req, res);
+        const issued = auth ? null : getOrIssueGuestStreamSessionWithToken(req, res);
+        const resolvedGuest = issued?.session ?? null;
+        issuedGuestSessionToken = issued?.signedToken;
         principalKey = auth
           ? `u:${auth.userId}`
           : `g:${resolvedGuest!.guestSessionId}`;
@@ -5669,7 +5791,11 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     try {
       const payload = await issueGuestViewerJoinPayload(cfg, stream, principal);
-      res.json(payload);
+      res.json(
+        issuedGuestSessionToken
+          ? { ...payload, guestSessionToken: issuedGuestSessionToken }
+          : payload,
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Erro ao gerar acesso.';
@@ -5788,6 +5914,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         var hashRaw = (window.location.hash || '').replace(/^#/, '');
         var hashParams = new URLSearchParams(hashRaw);
         var code = searchParams.get('code') || '';
+        var flowId = searchParams.get('sb_flow_id') || '';
         var error = searchParams.get('error') || hashParams.get('error') || '';
         var errorDescription =
           searchParams.get('error_description') ||
@@ -5799,7 +5926,12 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
             if (!storage) return false;
             for (var i = 0; i < storage.length; i += 1) {
               var k = storage.key(i);
-              if (k && /^sb-.*-code-verifier$/i.test(k) && storage.getItem(k)) {
+              if (
+                k &&
+                /^sb-.*-code-verifier(?:-[a-z0-9_-]+)?$/i.test(k) &&
+                !/-code-verifier-index$/i.test(k) &&
+                storage.getItem(k)
+              ) {
                 return true;
               }
             }
@@ -5828,6 +5960,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
               {
                 type: 'BLACK_STREAM_OAUTH_CALLBACK',
                 code: code,
+                flowId: flowId,
                 error: error,
                 errorDescription: errorDescription
               },

@@ -1,4 +1,11 @@
-import { createHash, createPublicKey, verify as cryptoVerify, type JsonWebKey } from 'crypto';
+import {
+  createHash,
+  createHmac,
+  createPublicKey,
+  timingSafeEqual,
+  verify as cryptoVerify,
+  type JsonWebKey,
+} from 'crypto';
 import { validateSupabaseProjectUrl } from '../shared/supabaseUrl.ts';
 
 export interface VerifiedSupabaseIdentity {
@@ -487,6 +494,82 @@ async function verifySupabaseJwtViaJwks(
   };
 }
 
+function verifySupabaseJwtViaHmac(
+  supabaseUrl: string,
+  trimmedToken: string,
+): VerifiedSupabaseIdentity | null {
+  const jwtSecret = stripWrappingQuotes(String(process.env.SUPABASE_JWT_SECRET || ''));
+  if (!jwtSecret || jwtSecret.length < 16) return null;
+
+  const parts = trimmedToken.split('.');
+  if (parts.length !== 3) return null;
+
+  const header = decodeBase64UrlJson<{ alg?: unknown }>(parts[0]);
+  const payload = decodeBase64UrlJson<{
+    sub?: unknown;
+    email?: unknown;
+    iss?: unknown;
+    aud?: unknown;
+    exp?: unknown;
+    nbf?: unknown;
+    app_metadata?: { provider?: string } | null;
+    user_metadata?: Record<string, unknown> | null;
+  }>(parts[1]);
+  const signature = decodeBase64UrlBuffer(parts[2]);
+  if (!header || !payload || !signature || signature.length === 0) return null;
+  if (header.alg !== 'HS256') return null;
+
+  const expectedIss = `${supabaseUrl}/auth/v1`;
+  if (typeof payload.iss !== 'string' || payload.iss.replace(/\/+$/, '') !== expectedIss) {
+    return null;
+  }
+
+  const audOk =
+    payload.aud === 'authenticated' ||
+    (Array.isArray(payload.aud) && payload.aud.includes('authenticated'));
+  if (!audOk) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= nowSec - 5) {
+    return null;
+  }
+  if (typeof payload.nbf === 'number' && Number.isFinite(payload.nbf) && payload.nbf > nowSec + 30) {
+    return null;
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub.trim()) {
+    return null;
+  }
+
+  const expectedSig = createHmac('sha256', jwtSecret)
+    .update(`${parts[0]}.${parts[1]}`)
+    .digest();
+  if (
+    signature.length !== expectedSig.length ||
+    !timingSafeEqual(signature, expectedSig)
+  ) {
+    return null;
+  }
+
+  const normalized = normalizeSupabaseUserPayload({
+    id: payload.sub.trim(),
+    email: typeof payload.email === 'string' ? payload.email : '',
+    email_confirmed_at:
+      payload.user_metadata?.email_verified === true ||
+      payload.app_metadata?.provider === 'google' ||
+      typeof payload.email === 'string'
+        ? new Date().toISOString()
+        : null,
+    app_metadata: payload.app_metadata ?? null,
+    user_metadata: payload.user_metadata ?? null,
+  });
+  if (!normalized) return null;
+
+  return {
+    ...normalized,
+    expiresAtSeconds: Math.floor(payload.exp),
+  };
+}
+
 export async function verifySupabaseAccessToken(
   token: string,
 ): Promise<VerifiedSupabaseIdentity | null> {
@@ -534,6 +617,12 @@ export async function verifySupabaseAccessToken(
   // from runtime process.env or GoTrue /auth/v1/user is temporarily unreachable).
   if (!identity && !explicitlyRevoked && url) {
     identity = await verifySupabaseJwtViaJwks(url, trimmed);
+  }
+
+  // Optional authoritative HS256 verification if SUPABASE_JWT_SECRET is configured on server
+  // (covers legacy Supabase projects still signing access tokens with HS256).
+  if (!identity && !explicitlyRevoked && url) {
+    identity = verifySupabaseJwtViaHmac(url, trimmed);
   }
 
   if (!identity) {

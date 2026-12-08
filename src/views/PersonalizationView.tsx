@@ -43,6 +43,7 @@ import {
   isSupabaseMediaRef,
   resolveSupabaseMediaUrl,
 } from '../lib/supabaseStorage';
+import { getPlatformCapabilities } from '../lib/platform';
 import {
   ACCENT_PRESETS,
   BACKGROUND_PRESETS,
@@ -591,7 +592,16 @@ export const PersonalizationView = memo(function PersonalizationView({
       ? draftTheme.globalStyle
       : draftTheme.elementStyles[activeTarget];
 
-  const activeTargetDescriptor = APP_VISUAL_ELEMENT_TARGETS.find(
+  const showDesktopMiniPanelOptions =
+    getPlatformCapabilities().supportsGlobalF10MiniPanel;
+  const visibleVisualTargets = useMemo(
+    () =>
+      showDesktopMiniPanelOptions
+        ? APP_VISUAL_ELEMENT_TARGETS
+        : APP_VISUAL_ELEMENT_TARGETS.filter((t) => t.id !== 'floatingPanel'),
+    [showDesktopMiniPanelOptions],
+  );
+  const activeTargetDescriptor = visibleVisualTargets.find(
     (t) => t.id === activeTarget,
   );
 
@@ -1115,35 +1125,36 @@ export const PersonalizationView = memo(function PersonalizationView({
               </div>
             </div>
 
-            {/* Simulated Floating Panel + Mini Player + Dialog */}
+            {/* Simulated Floating Panel (Desktop only) + Mini Player + Dialog */}
             <div className="lg:col-span-3 flex flex-col justify-between gap-3">
-              {/* Floating Panel (F10) */}
-              <div
-                data-bs-fx={resolveEffectiveElementStyle(
-                  effectivePreviewTheme,
-                  'floatingPanel',
-                )}
-                style={{
-                  borderWidth: `${effectivePreviewTheme.controls.borderThickness}px`,
-                  borderRadius: `${effectivePreviewTheme.controls.borderRadius}px`,
-                }}
-                className="border border-white/[0.12] bg-[#0B080D] p-3 space-y-1.5"
-              >
-                <div className="flex items-center justify-between text-[10px]">
-                  <span className="font-semibold uppercase tracking-wider text-white">
-                    Painel F10
-                  </span>
-                  <span className="font-mono-tabular text-[#FCA5A5]">60 FPS</span>
-                </div>
-                <p className="text-[10px] text-[#A1A1AA]">
-                  {getVisualStyleLabel(
-                    resolveEffectiveElementStyle(
-                      effectivePreviewTheme,
-                      'floatingPanel',
-                    ),
+              {showDesktopMiniPanelOptions && (
+                <div
+                  data-bs-fx={resolveEffectiveElementStyle(
+                    effectivePreviewTheme,
+                    'floatingPanel',
                   )}
-                </p>
-              </div>
+                  style={{
+                    borderWidth: `${effectivePreviewTheme.controls.borderThickness}px`,
+                    borderRadius: `${effectivePreviewTheme.controls.borderRadius}px`,
+                  }}
+                  className="border border-white/[0.12] bg-[#0B080D] p-3 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-semibold uppercase tracking-wider text-white">
+                      Painel F10
+                    </span>
+                    <span className="font-mono-tabular text-[#FCA5A5]">60 FPS</span>
+                  </div>
+                  <p className="text-[10px] text-[#A1A1AA]">
+                    {getVisualStyleLabel(
+                      resolveEffectiveElementStyle(
+                        effectivePreviewTheme,
+                        'floatingPanel',
+                      ),
+                    )}
+                  </p>
+                </div>
+              )}
 
               {/* Mini Black */}
               <div
@@ -1591,7 +1602,7 @@ export const PersonalizationView = memo(function PersonalizationView({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {APP_VISUAL_ELEMENT_TARGETS.map((target) => {
+          {visibleVisualTargets.map((target) => {
             const effectiveStyle = resolveEffectiveElementStyle(
               draftTheme,
               target.id,
@@ -2388,33 +2399,35 @@ export const PersonalizationView = memo(function PersonalizationView({
             </button>
           </div>
 
-          <div className="rounded-xl border border-white/[0.08] bg-[#070609] p-4 flex items-center justify-between gap-3">
-            <div>
-              <span className="block text-xs font-semibold text-white">
-                Abrir Painel Rápido ao iniciar live
-              </span>
-              <span className="text-[11px] text-[#A1A1AA]">
-                Mostra o painel compacto automaticamente ao entrar ao vivo.
-              </span>
+          {showDesktopMiniPanelOptions && (
+            <div className="rounded-xl border border-white/[0.08] bg-[#070609] p-4 flex items-center justify-between gap-3">
+              <div>
+                <span className="block text-xs font-semibold text-white">
+                  Abrir Mini Painel (F10) ao iniciar live
+                </span>
+                <span className="text-[11px] text-[#A1A1AA]">
+                  Mostra o Mini Painel flutuante automaticamente ao entrar ao vivo no aplicativo Windows.
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={preferences.autoOpenFloatingPanel}
+                onClick={() =>
+                  onUpdatePreferences({
+                    autoOpenFloatingPanel: !preferences.autoOpenFloatingPanel,
+                  })
+                }
+                className={`min-w-[68px] min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  preferences.autoOpenFloatingPanel
+                    ? 'bg-purple-600 text-white'
+                    : 'bg-white/[0.08] text-[#A1A1AA]'
+                }`}
+              >
+                {preferences.autoOpenFloatingPanel ? 'Sim' : 'Não'}
+              </button>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={preferences.autoOpenFloatingPanel}
-              onClick={() =>
-                onUpdatePreferences({
-                  autoOpenFloatingPanel: !preferences.autoOpenFloatingPanel,
-                })
-              }
-              className={`min-w-[68px] min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                preferences.autoOpenFloatingPanel
-                  ? 'bg-purple-600 text-white'
-                  : 'bg-white/[0.08] text-[#A1A1AA]'
-              }`}
-            >
-              {preferences.autoOpenFloatingPanel ? 'Sim' : 'Não'}
-            </button>
-          </div>
+          )}
 
           <div className="rounded-xl border border-white/[0.08] bg-[#070609] p-4 flex items-center justify-between gap-3">
             <div>

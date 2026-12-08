@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ConnectionQuality,
   ConnectionState,
@@ -135,8 +135,10 @@ import { OutgoingAudioController } from '../lib/outgoingAudioController';
 import {
   DEFAULT_OVERLAY_HOTKEY,
   type DesktopSelectionResolutionPayload,
+  type DesktopSystemTelemetryPayload,
   type OverlayHotkeyConfig,
 } from '../lib/overlayHotkey';
+import { getDesktopBridge, getPlatformCapabilities } from '../lib/platform';
 import type { ShortcutActionId, ShortcutMap } from '../lib/shortcuts';
 import {
   applyVideoCaptureConstraints,
@@ -160,9 +162,17 @@ import {
   type P2PSessionTelemetry,
 } from '../lib/p2pStreamEngine';
 import { DEFAULT_BLACK_BOOST_CONFIG } from '../lib/preferences';
+import { DesktopLiveDiagnosticsCard } from '../components/DesktopLiveDiagnosticsCard';
+import { DesktopPerformancePanel } from '../components/DesktopPerformancePanel';
+import {
+  DEFAULT_DESKTOP_PERFORMANCE_PROFILE,
+  loadDesktopPerformanceProfile,
+  saveDesktopPerformanceProfile,
+} from '../lib/desktopPerformanceEngine';
 import {
   formatStreamQualityLabel,
   getBitrateForPreset,
+  MAX_DESKTOP_MANUAL_BITRATE_MBPS,
   MAX_MANUAL_BITRATE_MBPS,
   MIN_MANUAL_BITRATE_MBPS,
   QUALITY_PRESETS,
@@ -171,6 +181,8 @@ import {
   type BlackBoostConfig,
   type BlackBoostTelemetry,
   type ConnectedStreamViewer,
+  type DesktopCodecPreference,
+  type DesktopPerformanceProfile,
   type HardwareAccelerationMode,
   type OriginEncoderTelemetry,
   type P2PConnectionPath,
@@ -193,9 +205,17 @@ interface BroadcastViewProps {
   isAuthenticated?: boolean;
   authLoading?: boolean;
   userName?: string;
+  initialBroadcastMode?: StreamMode;
+  externalStartRequest?: {
+    mode: StreamMode;
+    autoStart: boolean;
+    nonce: number;
+  } | null;
+  onBroadcastModeChange?: (mode: StreamMode) => void;
   onOpenAccount?: () => void;
   onGuestStreamCreated?: () => void;
   onRefreshCapabilities?: () => Promise<HardwareCapabilitiesReport>;
+  onChangeHardwareMode?: (mode: HardwareAccelerationMode) => void;
   onOpenSettings?: () => void;
   onRegisterShortcutHandlers?: (
     handlers: Partial<Record<ShortcutActionId, () => void>>,
@@ -424,24 +444,60 @@ export function BroadcastView({
   isAuthenticated = false,
   authLoading = false,
   userName,
+  initialBroadcastMode,
+  externalStartRequest = null,
+  onBroadcastModeChange,
   onOpenAccount,
   onGuestStreamCreated,
   onRefreshCapabilities,
+  onChangeHardwareMode,
   onOpenSettings,
   onRegisterShortcutHandlers,
   onLiveStatusChange,
   onBackHome,
 }: BroadcastViewProps) {
+  const desktopPerfSupported = getPlatformCapabilities().supportsDesktopPerformanceEngine;
+  const effectiveMaxManualBitrateMbps = desktopPerfSupported
+    ? MAX_DESKTOP_MANUAL_BITRATE_MBPS
+    : MAX_MANUAL_BITRATE_MBPS;
+  const [desktopPerfProfile, setDesktopPerfProfile] =
+    useState<DesktopPerformanceProfile>(() =>
+      desktopPerfSupported
+        ? loadDesktopPerformanceProfile()
+        : DEFAULT_DESKTOP_PERFORMANCE_PROFILE,
+    );
+  const [desktopSysTelemetry, setDesktopSysTelemetry] =
+    useState<DesktopSystemTelemetryPayload | null>(null);
+  const desktopPreferredCodecRef = useRef<DesktopCodecPreference>(
+    desktopPerfSupported ? desktopPerfProfile.preferredCodec : 'auto',
+  );
+  desktopPreferredCodecRef.current = desktopPerfSupported
+    ? desktopPerfProfile.preferredCodec
+    : 'auto';
+  const desktopManualLockRef = useRef<boolean>(
+    desktopPerfSupported && desktopPerfProfile.mode === 'manual',
+  );
+  desktopManualLockRef.current =
+    desktopPerfSupported && desktopPerfProfile.mode === 'manual';
+
   const [title, setTitle] = useState('');
-  const [quality, setQuality] = useState<StreamQuality>('1080p');
-  const [fps, setFps] = useState<StreamFps>(60);
-  const [manualBitrateMbps, setManualBitrateMbps] = useState<number | null>(
-    null,
+  const [quality, setQuality] = useState<StreamQuality>(() =>
+    desktopPerfSupported ? desktopPerfProfile.quality : '1080p',
+  );
+  const [fps, setFps] = useState<StreamFps>(() =>
+    desktopPerfSupported ? desktopPerfProfile.fps : 60,
+  );
+  const [manualBitrateMbps, setManualBitrateMbps] = useState<number | null>(() =>
+    desktopPerfSupported && desktopPerfProfile.bitrateMode === 'manual'
+      ? desktopPerfProfile.manualBitrateMbps
+      : null,
   );
   const [selectedBroadcastMode, setSelectedBroadcastMode] =
-    useState<StreamMode>('friends');
+    useState<StreamMode>(() => initialBroadcastMode ?? (isAuthenticated ? 'friends' : 'guest-private'));
   const [activeStreamMode, setActiveStreamMode] =
-    useState<StreamMode>('friends');
+    useState<StreamMode>(() => initialBroadcastMode ?? (isAuthenticated ? 'friends' : 'guest-private'));
+  const userTouchedModeWhileAuthRef = useRef<boolean>(false);
+  const lastHandledExternalStartNonceRef = useRef<number>(0);
   const [inviteExpiresInMinutes, setInviteExpiresInMinutes] = useState<
     number | null
   >(null);
@@ -648,6 +704,35 @@ export function BroadcastView({
   isAuthenticatedRef.current = isAuthenticated;
   authLoadingRef.current = authLoading;
 
+  // Poll real Electron OS/GPU/CPU/Display telemetry strictly on Windows Desktop
+  useEffect(() => {
+    if (!desktopPerfSupported) return;
+    const bridge = getDesktopBridge();
+    if (!bridge?.getDesktopPerformanceTelemetry) return;
+    let active = true;
+
+    const poll = async () => {
+      try {
+        const snapshot = await bridge.getDesktopPerformanceTelemetry?.();
+        if (active && snapshot) {
+          setDesktopSysTelemetry(snapshot);
+        }
+      } catch {
+        // Ignore transient IPC telemetry errors
+      }
+    };
+
+    void poll();
+    const intervalMs = phase === 'live' ? 2500 : 12000;
+    const timer = window.setInterval(() => {
+      void poll();
+    }, intervalMs);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [desktopPerfSupported, phase]);
+
   function getTargetedNvencPolicy(
     targetQuality: StreamQuality,
     targetFps: StreamFps,
@@ -757,6 +842,55 @@ export function BroadcastView({
     onLiveStatusChange?.(phase === 'live' || phase === 'connecting');
   }, [phase, onLiveStatusChange]);
 
+  useEffect(() => {
+    if (phase === 'setup' && initialBroadcastMode) {
+      setSelectedBroadcastMode(initialBroadcastMode);
+      selectedBroadcastModeRef.current = initialBroadcastMode;
+    }
+  }, [initialBroadcastMode, phase]);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      userTouchedModeWhileAuthRef.current = false;
+      return;
+    }
+    if (phase === 'setup' && !userTouchedModeWhileAuthRef.current && !initialBroadcastMode) {
+      setSelectedBroadcastMode('friends');
+      selectedBroadcastModeRef.current = 'friends';
+    }
+  }, [isAuthenticated, phase, initialBroadcastMode]);
+
+  const handleSelectBroadcastMode = useCallback(
+    (nextMode: StreamMode) => {
+      if (isAuthenticatedRef.current) {
+        userTouchedModeWhileAuthRef.current = true;
+      }
+      setSelectedBroadcastMode(nextMode);
+      selectedBroadcastModeRef.current = nextMode;
+      onBroadcastModeChange?.(nextMode);
+    },
+    [onBroadcastModeChange],
+  );
+
+  useEffect(() => {
+    if (
+      !externalStartRequest ||
+      externalStartRequest.nonce <= lastHandledExternalStartNonceRef.current
+    ) {
+      return;
+    }
+    lastHandledExternalStartNonceRef.current = externalStartRequest.nonce;
+    setSelectedBroadcastMode(externalStartRequest.mode);
+    selectedBroadcastModeRef.current = externalStartRequest.mode;
+    if (externalStartRequest.autoStart && phase === 'setup') {
+      const timer = window.setTimeout(() => {
+        latestShortcutActionsRef.current.startBroadcast();
+      }, 60);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [externalStartRequest, phase]);
+
   // Sync Electron always-on-top floating overlay visibility & commands while live
   useEffect(() => {
     if (phase !== 'live') {
@@ -765,12 +899,25 @@ export function BroadcastView({
       setIsFloatingPanelExternal(false);
       setConfirmStopModalOpen(false);
       setShortcutConflictNotice(null);
-      window.blackStreamDesktop?.toggleAlwaysOnTopOverlay?.(false);
-      window.blackStreamDesktop?.updateElectronOverlayState?.({ live: false });
+      // Do NOT force-hide the Electron Overlay window when idle/setup so global F10
+      // can open and control the Mini Panel before going live.
+      window.blackStreamDesktop?.updateElectronOverlayState?.({
+        live: false,
+        connecting: phase === 'connecting',
+        isAuthenticated,
+        userName: userName ?? null,
+        selectedMode: selectedBroadcastMode,
+        activeMode: activeStreamMode,
+        inviteCode: null,
+        viewerCount: 0,
+        hotkeyLabel:
+          shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label,
+        statusMessage: errorMessage,
+      });
       return undefined;
     }
 
-    if (autoOpenFloatingPanel) {
+    if (autoOpenFloatingPanel && getPlatformCapabilities().supportsGlobalF10MiniPanel) {
       setFloatingPanelOpen(true);
     }
 
@@ -819,7 +966,17 @@ export function BroadcastView({
       disposeVisibility?.();
       disposeOverlayCmd?.();
     };
-  }, [phase, autoOpenFloatingPanel]);
+  }, [
+    phase,
+    autoOpenFloatingPanel,
+    isAuthenticated,
+    userName,
+    selectedBroadcastMode,
+    activeStreamMode,
+    shortcutMap?.floatingPanelToggle?.label,
+    overlayHotkey.label,
+    errorMessage,
+  ]);
 
   useEffect(() => {
     if (phase === 'live') {
@@ -834,9 +991,13 @@ export function BroadcastView({
     if (!bridge?.updateElectronOverlayState) return;
 
     const capturedH = captureResult.actualHeight ?? null;
-    const supportedQualities: StreamQuality[] = QUALITIES.filter((q) => {
+    const baseQualities: StreamQuality[] = desktopPerfSupported
+      ? [...QUALITIES, '2160p']
+      : QUALITIES;
+    const supportedQualities: StreamQuality[] = baseQualities.filter((q) => {
       if (q === quality) return true;
       if (!capturedH) return true;
+      if (q === '2160p') return capturedH >= 2000;
       if (q === '1440p') return capturedH >= 1260;
       if (q === '1080p') return capturedH >= 940;
       if (q === '720p') return capturedH >= 640;
@@ -854,6 +1015,7 @@ export function BroadcastView({
 
     bridge.updateElectronOverlayState({
       live: true,
+      connecting: false,
       title: activeStream?.title || title.trim() || 'Transmissão ao vivo',
       quality,
       supportedQualities,
@@ -865,6 +1027,14 @@ export function BroadcastView({
       hotkeyLabel:
         shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label,
       confirmingStop: confirmStopModalOpen,
+      isAuthenticated,
+      userName: userName ?? null,
+      selectedMode: selectedBroadcastMode,
+      activeMode: activeStreamMode,
+      inviteCode: privateAccessCode,
+      viewerCount: activeStream?.viewerCount ?? connectedViewers.length,
+      audioNotice: captureResult.audioNotice,
+      statusMessage: null,
     });
   }, [
     phase,
@@ -875,15 +1045,23 @@ export function BroadcastView({
     liveDiag.encodeFps,
     liveDiag.captureFps,
     activeStream?.title,
+    activeStream?.viewerCount,
+    connectedViewers.length,
     title,
     outgoingAudioMuted,
     outgoingAudioVolume,
     shortcutMap?.floatingPanelToggle?.label,
     overlayHotkey.label,
     confirmStopModalOpen,
+    isAuthenticated,
+    userName,
+    selectedBroadcastMode,
+    activeStreamMode,
+    privateAccessCode,
   ]);
 
   const handleToggleFloatingPanel = () => {
+    if (!getPlatformCapabilities().supportsGlobalF10MiniPanel) return;
     if (phase !== 'live') return;
     const isElectron = Boolean(window.blackStreamDesktop?.toggleAlwaysOnTopOverlay);
     if (!isElectron && getDocumentPiPApi() && floatingPanelRef.current) {
@@ -907,6 +1085,7 @@ export function BroadcastView({
   // Populate always-fresh shortcut handlers for App-level dispatcher
   latestShortcutActionsRef.current = {
     toggleFloatingPanel: () => {
+      if (!getPlatformCapabilities().supportsGlobalF10MiniPanel) return;
       if (phase === 'live') {
         handleToggleFloatingPanel();
       } else if (phase === 'setup') {
@@ -1375,6 +1554,7 @@ export function BroadcastView({
             pubCfg.fps,
             {
               preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps,
+              manualResolutionLock: desktopManualLockRef.current,
               networkConstrained:
                 liveDiagRef.current.qualityLimitationReason === 'bandwidth',
               singleLayerConfirmedHardware:
@@ -1508,6 +1688,7 @@ export function BroadcastView({
             performanceScaleStep: perfCtrl.getScaleStep(),
             disableExtraSimulcastLayers: perfCtrl.areExtraLayersDisabled(),
             preserveResolutionAt60Fps: swapNvencPolicy.preserveResolutionAt60Fps,
+            manualResolutionLock: desktopManualLockRef.current,
           },
         );
         sessionMgr.recordNegotiationStatus({
@@ -1929,6 +2110,7 @@ export function BroadcastView({
             disableExtraSimulcastLayers: perfEval.state.extraLayersDisabled,
             restoreExtraSimulcastLayers: perfEval.restoreExtraLayers,
             preserveResolutionAt60Fps: liveNvencPolicy.preserveResolutionAt60Fps,
+            manualResolutionLock: desktopManualLockRef.current,
             networkConstrained: diagnostics.qualityLimitationReason === 'bandwidth',
             singleLayerConfirmedHardware: effectiveSingleLayerHw,
           });
@@ -2202,6 +2384,7 @@ export function BroadcastView({
       nativeWidth: capture.actualWidth,
       nativeHeight: capture.actualHeight,
       manualBitrateMbps: manualBitrateMbpsRef.current,
+      maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
       maxExtraSimulcastLayers: nvencPolicy.maxExtraSimulcastLayers,
     });
 
@@ -2209,11 +2392,15 @@ export function BroadcastView({
       room.engine as { serverVersion?: string } | undefined
     )?.serverVersion;
 
+    const preferredCodec = desktopPerfSupported
+      ? desktopPreferredCodecRef.current
+      : 'auto';
     const queue = buildAdaptiveCodecQueue({
       hwMode,
       caps: resolvedCaps,
       roomEnabledCodecs: room.localParticipant.enabledPublishVideoCodecs,
       avoidCodecs: demotedCodecsRef.current,
+      preferredCodec,
     });
     const plan = optimizePublishCodecPlan({
       hwMode,
@@ -2224,6 +2411,8 @@ export function BroadcastView({
       fps: targetFps,
       serverVersion,
       avoidCodecs: demotedCodecsRef.current,
+      preferredCodec,
+      enableViewerBackupCodec: desktopPerfSupported,
     });
     const initialCandidate: AdaptiveCodecCandidate =
       queue.find((c) => c.codec === plan.primaryCodec) ?? {
@@ -2257,6 +2446,7 @@ export function BroadcastView({
         fps: targetFps,
         manualBitrateMbps: manualBitrateMbpsRef.current,
         blackBoostConfig: blackBoostConfigRef.current,
+        maxCustomBitrateMbps: effectiveMaxManualBitrateMbps,
       },
     );
     const pubBoost = bitrateControllerRef.current.getBlackBoostTelemetry();
@@ -2279,7 +2469,7 @@ export function BroadcastView({
             layerPlan.simulcastLayers.length > 0
               ? layerPlan.simulcastLayers
               : undefined,
-          backupCodec: false,
+          backupCodec: desktopPerfSupported ? plan.backupCodec : false,
           screenShareEncoding: {
             maxBitrate: layerPlan.maxBitrate,
             maxFramerate: targetFps,
@@ -2288,7 +2478,10 @@ export function BroadcastView({
           degradationPreference: resolveBroadcastDegradationPreference(
             targetQuality,
             targetFps,
-            { preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps },
+            {
+              preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps,
+              manualResolutionLock: desktopManualLockRef.current,
+            },
           ),
         },
       );
@@ -2351,7 +2544,10 @@ export function BroadcastView({
             degradationPreference: resolveBroadcastDegradationPreference(
               targetQuality,
               targetFps,
-              { preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps },
+              {
+                preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps,
+                manualResolutionLock: desktopManualLockRef.current,
+              },
             ),
           },
         );
@@ -2381,6 +2577,7 @@ export function BroadcastView({
       manualBitrateMbps: manualBitrateMbpsRef.current,
       scalabilityMode: publishPlanRef.current?.scalabilityMode,
       preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps,
+      manualResolutionLock: desktopManualLockRef.current,
       networkConstrained:
         liveDiagRef.current.qualityLimitationReason === 'bandwidth',
       singleLayerConfirmedHardware:
@@ -3588,10 +3785,16 @@ export function BroadcastView({
       // Authoritatively determine broadcast modality after capture selection:
       // - Authenticated account -> respects chosen modality ('friends' or 'guest-private')
       // - Visitor without account -> always 'guest-private' with high-entropy invite code
+      const isDesktopApp = Boolean(getDesktopBridge());
       let resolvedAuthenticated = isAuthenticatedRef.current;
       let liveToken: string | null = null;
       if (isSupabaseConfigured()) {
         liveToken = await getSupabaseAccessToken().catch(() => null);
+        if (!liveToken && resolvedAuthenticated) {
+          liveToken = await getSupabaseAccessToken({ forceRefresh: true }).catch(
+            () => null,
+          );
+        }
         if (liveToken) {
           resolvedAuthenticated = true;
         }
@@ -3605,7 +3808,20 @@ export function BroadcastView({
       if (resolvedAuthenticated && isSupabaseConfigured() && liveToken) {
         // Ensure verified HttpOnly auth-bridge cookie is in sync before starting
         // either a friends live or an authenticated private-by-code live
-        await syncSupabaseBackendSession(liveToken).catch(() => false);
+        const synced = await syncSupabaseBackendSession(liveToken).catch(
+          () => false,
+        );
+        if (isDesktopApp && !synced) {
+          const refreshedToken = await getSupabaseAccessToken({
+            forceRefresh: true,
+          }).catch(() => null);
+          if (refreshedToken) {
+            liveToken = refreshedToken;
+            await syncSupabaseBackendSession(refreshedToken, {
+              forceRefresh: true,
+            }).catch(() => false);
+          }
+        }
       }
 
       const resolvedCaps = (await capsPromise) ?? activeCaps;
@@ -3624,38 +3840,74 @@ export function BroadcastView({
       // Automatic connection selection: LiveKit primary -> WebRTC P2P -> STUN -> Cloudflare TURN
       const preset = QUALITY_PRESETS[quality];
       const hostName = userName?.trim() || getOrCreateAutoHostName();
-      const startRes = await startStreamSession(
-        {
-          title: title.trim() || undefined,
-          hostName,
-          quality,
-          fps,
-          isPrivate: false,
-          preferredTransport: 'auto',
-          inviteExpiresInMinutes:
-            targetMode === 'guest-private' ? inviteExpiresInMinutes : null,
-          actualWidth: capture.actualWidth
-            ? Math.min(capture.actualWidth, preset.width)
-            : preset.width,
-          actualHeight: capture.actualHeight
-            ? Math.min(capture.actualHeight, preset.height)
-            : preset.height,
-          actualFps: capture.actualFps ?? fps,
-          hasTabAudio: capture.hasTabAudio,
-          displaySurface: capture.displaySurface,
-        },
-        targetMode,
-      );
+      const startRequestPayload = {
+        title: title.trim() || undefined,
+        hostName,
+        quality,
+        fps,
+        isPrivate: false,
+        preferredTransport: 'auto' as const,
+        inviteExpiresInMinutes:
+          targetMode === 'guest-private' ? inviteExpiresInMinutes : null,
+        actualWidth: capture.actualWidth
+          ? Math.min(capture.actualWidth, preset.width)
+          : preset.width,
+        actualHeight: capture.actualHeight
+          ? Math.min(capture.actualHeight, preset.height)
+          : preset.height,
+        actualFps: capture.actualFps ?? fps,
+        hasTabAudio: capture.hasTabAudio,
+        displaySurface: capture.displaySurface,
+      };
+
+      let startRes;
+      try {
+        startRes = await startStreamSession(startRequestPayload, targetMode);
+      } catch (startErr) {
+        if (
+          isDesktopApp &&
+          resolvedAuthenticated &&
+          targetMode === 'friends' &&
+          isSupabaseConfigured() &&
+          startErr instanceof StartStreamError &&
+          startErr.status === 401
+        ) {
+          const refreshedToken = await getSupabaseAccessToken({
+            forceRefresh: true,
+          }).catch(() => null);
+          if (refreshedToken) {
+            await syncSupabaseBackendSession(refreshedToken, {
+              forceRefresh: true,
+            }).catch(() => false);
+            startRes = await startStreamSession(startRequestPayload, targetMode);
+          } else {
+            throw startErr;
+          }
+        } else {
+          throw startErr;
+        }
+      }
 
       sessionRef.current = {
         roomName: startRes.stream.roomName,
         hostSecret: startRes.hostSecret,
       };
+      const resolvedPrivateCode =
+        targetMode === 'guest-private'
+          ? (startRes.inviteCode ?? startRes.accessCode ?? null)
+          : null;
+      const resolvedPrivateExpiresAt =
+        targetMode === 'guest-private'
+          ? (startRes.inviteExpiresAt ?? null)
+          : null;
+
       if (targetMode === 'guest-private') {
-        setPrivateAccessCode(startRes.inviteCode ?? startRes.accessCode ?? null);
-        setGuestInviteExpiresAt(startRes.inviteExpiresAt ?? null);
-        setGuestInviteRevoked(false);
-        onGuestStreamCreated?.();
+        if (!isDesktopApp) {
+          setPrivateAccessCode(resolvedPrivateCode);
+          setGuestInviteExpiresAt(resolvedPrivateExpiresAt);
+          setGuestInviteRevoked(false);
+          onGuestStreamCreated?.();
+        }
       } else {
         setPrivateAccessCode(null);
         setGuestInviteExpiresAt(null);
@@ -3691,6 +3943,15 @@ export function BroadcastView({
           targetFps: fps,
           resolvedCaps,
         });
+      }
+
+      // Desktop-only: reveal private code strictly AFTER confirmStreamLive succeeds
+      // so mobile viewers never receive a code before the room is confirmed live.
+      if (isDesktopApp && targetMode === 'guest-private') {
+        setPrivateAccessCode(resolvedPrivateCode);
+        setGuestInviteExpiresAt(resolvedPrivateExpiresAt);
+        setGuestInviteRevoked(false);
+        onGuestStreamCreated?.();
       }
 
       setPhase('live');
@@ -4213,6 +4474,10 @@ export function BroadcastView({
           qualityRef.current,
           fpsRef.current,
           surface,
+          {
+            allowSystemAudioOnWindow:
+              payload.source.kind === 'window' && payload.includeAudio,
+          },
         );
         await startBroadcastWithCapture(chosenCapture);
       } catch (err) {
@@ -4241,6 +4506,10 @@ export function BroadcastView({
           qualityRef.current,
           fpsRef.current,
           surface,
+          {
+            allowSystemAudioOnWindow:
+              payload.source.kind === 'window' && payload.includeAudio,
+          },
         );
         await applyLiveSwitchCapture(newCapture);
       } catch (err) {
@@ -4497,13 +4766,24 @@ export function BroadcastView({
     const normalizedManual =
       typeof nextManualMbps === 'number' && Number.isFinite(nextManualMbps)
         ? Math.min(
-            MAX_MANUAL_BITRATE_MBPS,
+            effectiveMaxManualBitrateMbps,
             Math.max(MIN_MANUAL_BITRATE_MBPS, Math.round(nextManualMbps)),
           )
         : null;
 
     setManualBitrateMbps(normalizedManual);
     manualBitrateMbpsRef.current = normalizedManual;
+
+    if (desktopPerfSupported) {
+      setDesktopPerfProfile((prev) =>
+        saveDesktopPerformanceProfile({
+          ...prev,
+          bitrateMode: normalizedManual === null ? 'auto' : 'manual',
+          manualBitrateMbps:
+            normalizedManual !== null ? normalizedManual : prev.manualBitrateMbps,
+        }),
+      );
+    }
 
     if (phase !== 'live') return;
 
@@ -4531,6 +4811,7 @@ export function BroadcastView({
       curQuality,
       curFps,
       normalizedManual,
+      effectiveMaxManualBitrateMbps,
     );
 
     const bitrateNvencPolicy = getTargetedNvencPolicy(
@@ -4544,6 +4825,7 @@ export function BroadcastView({
       nativeWidth: cap.actualWidth,
       nativeHeight: cap.actualHeight,
       manualBitrateMbps: normalizedManual,
+      maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
       maxExtraSimulcastLayers: bitrateNvencPolicy.maxExtraSimulcastLayers,
     });
 
@@ -4573,6 +4855,7 @@ export function BroadcastView({
       nativeWidth: cap.actualWidth,
       nativeHeight: cap.actualHeight,
       manualBitrateMbps: normalizedManual,
+      maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
       scalabilityMode: publishPlanRef.current?.scalabilityMode,
       performanceScaleStep: perfCtrl.getScaleStep(),
       disableExtraSimulcastLayers: perfCtrl.areExtraLayersDisabled(),
@@ -4935,9 +5218,13 @@ export function BroadcastView({
           : `Codificação: ${txResLabel} · Indisponível`;
 
     const capturedHeight = captureResult.actualHeight ?? null;
-    const supportedQualities: StreamQuality[] = QUALITIES.filter((q) => {
+    const baseLiveQualities: StreamQuality[] = desktopPerfSupported
+      ? [...QUALITIES, '2160p']
+      : QUALITIES;
+    const supportedQualities: StreamQuality[] = baseLiveQualities.filter((q) => {
       if (q === quality) return true;
       if (!capturedHeight) return true;
+      if (q === '2160p') return capturedHeight >= 2000;
       if (q === '1440p') return capturedHeight >= 1260;
       if (q === '1080p') return capturedHeight >= 940;
       if (q === '720p') return capturedHeight >= 640;
@@ -5095,18 +5382,20 @@ export function BroadcastView({
                 <span className="hidden lg:inline">Controles</span>
               </button>
 
-              <button
-                type="button"
-                onClick={handleToggleFloatingPanel}
-                className={`bs-fx-btn min-h-[42px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
-                  floatingPanelOpen || isFloatingPanelExternal
-                    ? 'border-[#DC2626] bg-[#260B11] text-white'
-                    : 'border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF4444]" />
-                Painel ({shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label})
-              </button>
+              {getPlatformCapabilities().supportsGlobalF10MiniPanel && (
+                <button
+                  type="button"
+                  onClick={handleToggleFloatingPanel}
+                  className={`bs-fx-btn min-h-[42px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                    floatingPanelOpen || isFloatingPanelExternal
+                      ? 'border-[#DC2626] bg-[#260B11] text-white'
+                      : 'border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF4444]" />
+                  Painel ({shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label})
+                </button>
+              )}
 
               <button
                 type="button"
@@ -5566,13 +5855,13 @@ export function BroadcastView({
                   id="live-bitrate-slider"
                   type="range"
                   min={MIN_MANUAL_BITRATE_MBPS}
-                  max={MAX_MANUAL_BITRATE_MBPS}
+                  max={effectiveMaxManualBitrateMbps}
                   step={1}
                   disabled={isUpdatingSettings}
                   value={
                     manualBitrateMbps ??
                     Math.min(
-                      MAX_MANUAL_BITRATE_MBPS,
+                      effectiveMaxManualBitrateMbps,
                       Math.max(
                         MIN_MANUAL_BITRATE_MBPS,
                         Math.round(
@@ -5588,7 +5877,7 @@ export function BroadcastView({
                 />
                 <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[#71717A] mt-0.5">
                   <span>{MIN_MANUAL_BITRATE_MBPS} Mbps</span>
-                  <span>{MAX_MANUAL_BITRATE_MBPS} Mbps</span>
+                  <span>{effectiveMaxManualBitrateMbps} Mbps</span>
                 </div>
               </div>
               <p className="mt-1 text-[11px] text-[#71717A]">
@@ -5745,6 +6034,30 @@ export function BroadcastView({
                 </div>
               )}
             </div>
+          )}
+
+          {desktopPerfSupported && (
+            <DesktopLiveDiagnosticsCard
+              configuredQuality={quality}
+              configuredFps={fps}
+              configuredBitrateBps={resolveTargetBitrateBps(
+                quality,
+                fps,
+                manualBitrateMbps,
+                effectiveMaxManualBitrateMbps,
+              )}
+              configuredCodec={desktopPerfProfile.preferredCodec}
+              hardwareMode={hwMode}
+              diagnostics={liveDiag}
+              sysTelemetry={desktopSysTelemetry}
+              connectionStateLabel={
+                connectionState === ConnectionState.Reconnecting
+                  ? 'Reconectando...'
+                  : phase === 'live'
+                    ? 'Conectado'
+                    : 'Preparando'
+              }
+            />
           )}
 
           {/* Real WebRTC Hardware & Encoder Diagnostics */}
@@ -6260,40 +6573,42 @@ export function BroadcastView({
           </div>
         )}
 
-        <FloatingControlPanel
-          ref={floatingPanelRef}
-          open={floatingPanelOpen}
-          hotkeyLabel={
-            shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label
-          }
-          overlayHotkey={overlayHotkey}
-          hasAudioTrack={captureResult.hasTabAudio}
-          outgoingAudioMuted={outgoingAudioMuted}
-          outgoingAudioVolume={outgoingAudioVolume}
-          quality={quality}
-          supportedQualities={supportedQualities}
-          isUpdatingQuality={isUpdatingSettings}
-          currentFps={compactFps}
-          currentResolution={compactResolution}
-          connectionState={connectionState}
-          isReconnectingNetwork={isNetworkReconnecting}
-          previewVideoTrack={captureResult.videoTrack}
-          onSwitchSource={() => void handleSwitchShareSource()}
-          onExternalPiPStateChange={setIsFloatingPanelExternal}
-          onClose={() => setFloatingPanelOpen(false)}
-          onToggleOpen={() => setFloatingPanelOpen((prev) => !prev)}
-          onToggleOutgoingMute={() =>
-            void applyOutgoingAudioState(
-              outgoingAudioVolume,
-              !outgoingAudioMuted,
-            )
-          }
-          onChangeOutgoingVolume={(vol) =>
-            void applyOutgoingAudioState(vol, false)
-          }
-          onSelectQuality={(q) => void applyLiveStreamSettings(q, fps)}
-          onStopBroadcast={() => void handleStopBroadcast()}
-        />
+        {getPlatformCapabilities().supportsGlobalF10MiniPanel && (
+          <FloatingControlPanel
+            ref={floatingPanelRef}
+            open={floatingPanelOpen}
+            hotkeyLabel={
+              shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label
+            }
+            overlayHotkey={overlayHotkey}
+            hasAudioTrack={captureResult.hasTabAudio}
+            outgoingAudioMuted={outgoingAudioMuted}
+            outgoingAudioVolume={outgoingAudioVolume}
+            quality={quality}
+            supportedQualities={supportedQualities}
+            isUpdatingQuality={isUpdatingSettings}
+            currentFps={compactFps}
+            currentResolution={compactResolution}
+            connectionState={connectionState}
+            isReconnectingNetwork={isNetworkReconnecting}
+            previewVideoTrack={captureResult.videoTrack}
+            onSwitchSource={() => void handleSwitchShareSource()}
+            onExternalPiPStateChange={setIsFloatingPanelExternal}
+            onClose={() => setFloatingPanelOpen(false)}
+            onToggleOpen={() => setFloatingPanelOpen((prev) => !prev)}
+            onToggleOutgoingMute={() =>
+              void applyOutgoingAudioState(
+                outgoingAudioVolume,
+                !outgoingAudioMuted,
+              )
+            }
+            onChangeOutgoingVolume={(vol) =>
+              void applyOutgoingAudioState(vol, false)
+            }
+            onSelectQuality={(q) => void applyLiveStreamSettings(q, fps)}
+            onStopBroadcast={() => void handleStopBroadcast()}
+          />
+        )}
 
         {confirmStopModalOpen && (
           <div
@@ -6458,7 +6773,7 @@ export function BroadcastView({
                       type="button"
                       role="radio"
                       aria-checked={selectedBroadcastMode === 'friends'}
-                      onClick={() => setSelectedBroadcastMode('friends')}
+                      onClick={() => handleSelectBroadcastMode('friends')}
                       className={`text-left rounded-xl border px-3.5 py-3 transition-all cursor-pointer flex items-start gap-2.5 ${
                         selectedBroadcastMode === 'friends'
                           ? 'border-[#DC2626] bg-[#24090F] text-white'
@@ -6488,7 +6803,7 @@ export function BroadcastView({
                       type="button"
                       role="radio"
                       aria-checked={selectedBroadcastMode === 'guest-private'}
-                      onClick={() => setSelectedBroadcastMode('guest-private')}
+                      onClick={() => handleSelectBroadcastMode('guest-private')}
                       className={`text-left rounded-xl border px-3.5 py-3 transition-all cursor-pointer flex items-start gap-2.5 ${
                         selectedBroadcastMode === 'guest-private'
                           ? 'border-[#DC2626] bg-[#24090F] text-white'
@@ -6772,12 +7087,12 @@ export function BroadcastView({
                   id="setup-bitrate-slider"
                   type="range"
                   min={MIN_MANUAL_BITRATE_MBPS}
-                  max={MAX_MANUAL_BITRATE_MBPS}
+                  max={effectiveMaxManualBitrateMbps}
                   step={1}
                   value={
                     manualBitrateMbps ??
                     Math.min(
-                      MAX_MANUAL_BITRATE_MBPS,
+                      effectiveMaxManualBitrateMbps,
                       Math.max(
                         MIN_MANUAL_BITRATE_MBPS,
                         Math.round(
@@ -6794,7 +7109,7 @@ export function BroadcastView({
 
                 <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#71717A]">
                   <span>{MIN_MANUAL_BITRATE_MBPS} Mbps</span>
-                  <span>{MAX_MANUAL_BITRATE_MBPS} Mbps</span>
+                  <span>{effectiveMaxManualBitrateMbps} Mbps</span>
                 </div>
               </div>
 
@@ -6882,6 +7197,26 @@ export function BroadcastView({
               </div>
             </div>
           </div>
+
+          {desktopPerfSupported && (
+            <DesktopPerformancePanel
+              hwCapabilities={activeCaps}
+              hwMode={hwMode}
+              profile={desktopPerfProfile}
+              sysTelemetry={desktopSysTelemetry}
+              compact
+              onChangeHardwareMode={onChangeHardwareMode}
+              onChangeProfile={(next) => {
+                setDesktopPerfProfile(next);
+                setQuality(next.quality);
+                setFps(next.fps);
+                const nextManual =
+                  next.bitrateMode === 'manual' ? next.manualBitrateMbps : null;
+                setManualBitrateMbps(nextManual);
+                manualBitrateMbpsRef.current = nextManual;
+              }}
+            />
+          )}
 
           {captureSupport.inIframe && !captureSupport.policyAllowed && (
             <div className="rounded-xl border border-[#DC2626]/40 bg-[#260B11] p-4 text-xs sm:text-sm text-[#F7F7F8] space-y-3">

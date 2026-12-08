@@ -15,6 +15,7 @@ import {
   type StreamQuality,
 } from '../shared/types';
 import { isBackendApiAvailable, resolveApiUrl } from './apiBase';
+import { isElectronDesktopEnvironment } from './platform';
 import {
   applyRawDisplayAudioConstraints,
   buildRawDisplayAudioConstraints,
@@ -22,9 +23,11 @@ import {
 import {
   fetchWithAuthRetry,
   fetchConfigStatus,
+  getStoredGuestStreamSessionToken,
   JoinStreamError,
   joinGuestStreamByInvite,
   joinStreamByCode,
+  setStoredGuestStreamSessionToken,
   subscribeStreamEvents,
   useLiveStreams,
   type StreamEventSubscription,
@@ -123,6 +126,9 @@ export async function startStreamSession(
       Boolean(data.requiresAuth) || res.status === 401,
     );
   }
+  if (streamMode === 'guest-private' && data.guestSessionToken) {
+    setStoredGuestStreamSessionToken(data.guestSessionToken);
+  }
   return data;
 }
 
@@ -136,19 +142,41 @@ export async function confirmStreamLive(
     'Content-Type': 'application/json',
     'X-Host-Secret': hostSecret,
   };
-  const res = await fetchWithAuthRetry(
-    `${streamBasePath(streamMode)}/${encodeURIComponent(roomName)}/confirm`,
-    {
-      method: 'POST',
-      extraHeaders,
-      body: JSON.stringify(metadata),
-    },
-  );
-  const data = (await res.json()) as { stream?: PublicStream; error?: string };
-  if (!res.ok || !data.stream) {
-    throw new Error(data.error || 'Erro ao publicar transmissão.');
+  const endpoint = `${streamBasePath(streamMode)}/${encodeURIComponent(roomName)}/confirm`;
+  const maxAttempts = isElectronDesktopEnvironment() ? 2 : 1;
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchWithAuthRetry(endpoint, {
+        method: 'POST',
+        extraHeaders,
+        body: JSON.stringify(metadata),
+      });
+      const data = (await res.json()) as { stream?: PublicStream; error?: string };
+      if (res.ok && data.stream) {
+        return data.stream;
+      }
+      lastError = new Error(data.error || 'Erro ao publicar transmissão.');
+      if (attempt < maxAttempts && (res.status >= 500 || res.status === 401)) {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        continue;
+      }
+      throw lastError;
+    } catch (err) {
+      lastError =
+        err instanceof Error
+          ? err
+          : new Error('Erro ao publicar transmissão.');
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        continue;
+      }
+      throw lastError;
+    }
   }
-  return data.stream;
+
+  throw lastError ?? new Error('Erro ao publicar transmissão.');
 }
 
 export async function sendStreamHeartbeat(
@@ -226,16 +254,27 @@ export function sendEndStreamBeacon(
       `${streamBasePath(streamMode)}/${encodeURIComponent(roomName)}/end`,
     );
     const body = JSON.stringify({ hostSecret });
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon(url, new Blob([body], { type: 'text/plain' }));
-    } else {
+    const guestToken =
+      streamMode === 'guest-private' ? getStoredGuestStreamSessionToken() : null;
+    const isCrossOrigin = /^https?:\/\//i.test(url);
+    if (isCrossOrigin || !navigator.sendBeacon) {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'BlackStream',
+        'X-Host-Secret': hostSecret,
+      };
+      if (guestToken) {
+        headers['X-Guest-Stream-Session'] = guestToken;
+      }
       void fetch(url, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json', 'X-Host-Secret': hostSecret },
+        headers,
         body,
         keepalive: true,
       });
+    } else {
+      navigator.sendBeacon(url, new Blob([body], { type: 'text/plain' }));
     }
   } catch {
     // Ignore errors during unload
@@ -358,6 +397,9 @@ export async function joinStreamSession(
         accessDenied: Boolean(data.accessDenied) || res.status === 403,
       },
     );
+  }
+  if (streamMode === 'guest-private' && data.guestSessionToken) {
+    setStoredGuestStreamSessionToken(data.guestSessionToken);
   }
   return data;
 }
@@ -586,7 +628,9 @@ export async function captureExclusiveTabScreen(
   quality: StreamQuality,
   fps: StreamFps,
   preferredSurface: 'monitor' | 'window' | 'browser' = 'monitor',
+  options?: { allowSystemAudioOnWindow?: boolean },
 ): Promise<ScreenCaptureResult> {
+  const allowSystemAudioOnWindow = Boolean(options?.allowSystemAudioOnWindow);
   const support = checkDisplayCaptureSupport();
 
   if (!support.supported) {
@@ -604,10 +648,18 @@ export async function captureExclusiveTabScreen(
     );
   }
 
+  const targetPreset = QUALITY_PRESETS[quality];
   const rawAudioConstraints = buildRawDisplayAudioConstraints();
-  const videoConstraints = {
+  const baseVideoConstraints = {
     frameRate: { ideal: fps },
   };
+  const videoConstraints = isElectronDesktopEnvironment()
+    ? {
+        width: { ideal: targetPreset.width },
+        height: { ideal: targetPreset.height },
+        frameRate: { ideal: fps },
+      }
+    : baseVideoConstraints;
   const preferredVideoConstraints = {
     ...videoConstraints,
     displaySurface: preferredSurface,
@@ -633,9 +685,9 @@ export async function captureExclusiveTabScreen(
 
       if (err.name === 'OverconstrainedError' || err.name === 'TypeError') {
         try {
-          // First fallback: keep video FPS and raw non-APM audio without optional surface/windowAudio hints
+          // First fallback: keep video FPS and raw non-APM audio without optional surface/windowAudio/ideal dimension hints
           mediaStream = await navigator.mediaDevices.getDisplayMedia({
-            video: videoConstraints,
+            video: baseVideoConstraints,
             audio: {
               echoCancellation: false,
               noiseSuppression: false,
@@ -772,17 +824,26 @@ export async function captureExclusiveTabScreen(
         'Tela inteira compartilhada sem áudio. O Chrome ou o sistema operacional não disponibilizou faixa de áudio para esta tela (ou a opção de compartilhar áudio não foi marcada no seletor).';
     }
   } else if (displaySurface === 'window') {
-    // Preserve strict isolated window audio: never leak general system audio on a single window
+    // Preserve strict isolated window audio by default: only keep system loopback audio
+    // when the user explicitly opted in via the desktop picker with full disclosure.
     if (
       liveAudioCandidate &&
       !isSystemAudioLabel(liveAudioCandidate.label || '')
     ) {
       audioTrack = await keepSingleLiveAudioTrack(liveAudioCandidate);
+      if (allowSystemAudioOnWindow) {
+        audioNotice =
+          'Áudio geral do sistema ativo nesta janela (inclui todos os sons do Windows, como jogo, Discord e navegador — o Electron/Windows não isola o áudio apenas desta janela).';
+      }
+    } else if (liveAudioCandidate && allowSystemAudioOnWindow) {
+      audioTrack = await keepSingleLiveAudioTrack(liveAudioCandidate);
+      audioNotice =
+        'Áudio geral do sistema ativo nesta janela (inclui todos os sons do Windows, como jogo, Discord e navegador — o Electron/Windows não isola o áudio apenas desta janela).';
     } else {
       stopAllAudioTracks();
       audioNotice = liveAudioCandidate
-        ? 'O Chrome ofereceu áudio geral do sistema para esta janela, que foi bloqueado para não vazar outros apps. Para enviar áudio específico, use a aba "Guia do Chrome" ou uma janela com áudio isolado.'
-        : 'Janela compartilhada sem áudio específico. Para transmitir áudio isolado no Chrome, selecione uma janela compatível ou a aba "Guia do Chrome" com áudio ativado.';
+        ? 'Áudio geral do sistema bloqueado para esta janela para não vazar Discord/navegador. Para incluir som, ative explicitamente o áudio geral do sistema ou compartilhe uma Tela inteira / Guia do Chrome.'
+        : 'Janela compartilhada sem áudio. O Windows/Electron não isola nativamente o áudio de uma única janela sem um módulo WASAPI dedicado.';
     }
   } else if (displaySurface === 'browser') {
     if (liveAudioCandidate) {
@@ -898,7 +959,8 @@ export async function applyVideoCaptureConstraints(
   const heightLimited =
     actualHeight !== null &&
     actualHeight > 0 &&
-    ((quality === '1440p' && actualHeight < 1260) ||
+    ((quality === '2160p' && actualHeight < 1800) ||
+      (quality === '1440p' && actualHeight < 1260) ||
       (quality === '1080p' && actualHeight < 940) ||
       (quality === '720p' && actualHeight < 640));
 

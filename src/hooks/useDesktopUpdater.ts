@@ -3,15 +3,10 @@ import type {
   DesktopUpdaterActionResult,
   DesktopUpdaterState,
 } from '../lib/overlayHotkey';
+import { getPlatformCapabilities } from '../lib/platform';
 
 export function isDesktopUpdaterBridgeAvailable(): boolean {
-  if (typeof window === 'undefined') return false;
-  const bridge = window.blackStreamDesktop;
-  return Boolean(
-    bridge &&
-      bridge.isDesktopUpdaterSupported &&
-      typeof bridge.getUpdaterState === 'function',
-  );
+  return getPlatformCapabilities().supportsDesktopAutoUpdater;
 }
 
 export function formatBytesCompact(bytes: number): string {

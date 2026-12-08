@@ -52,6 +52,7 @@ import {
   matchesOverlayHotkey,
   type OverlayHotkeyConfig,
 } from '../lib/overlayHotkey';
+import { getPlatformCapabilities } from '../lib/platform';
 import {
   matchesShortcutBinding,
   type ShortcutActionId,
@@ -89,6 +90,7 @@ import {
   type ViewerAudioPrevSnapshot,
   type ViewerAudioTelemetry,
 } from '../lib/audioOptimization';
+import { syncSupabaseBackendSession } from '../lib/authClient';
 import {
   JoinStreamError,
   joinStreamSession,
@@ -133,6 +135,8 @@ interface WatchViewProps {
   roomName: string;
   initialJoinResponse?: JoinStreamResponse;
   streamMode?: StreamMode;
+  authLoading?: boolean;
+  authUserId?: string | null;
   defaultMuted?: boolean;
   miniBlackHotkey?: OverlayHotkeyConfig;
   shortcutMap?: ShortcutMap;
@@ -343,6 +347,8 @@ export function WatchView({
   roomName,
   initialJoinResponse,
   streamMode,
+  authLoading = false,
+  authUserId = null,
   defaultMuted = false,
   miniBlackHotkey = DEFAULT_MINI_BLACK_HOTKEY,
   shortcutMap,
@@ -995,15 +1001,45 @@ export function WatchView({
           .catch(() => null);
 
         const prejoined = initialJoinRef.current;
+        if (
+          resolvedStreamMode === 'friends' &&
+          authLoading &&
+          !(prejoined && prejoined.stream.roomName === roomName)
+        ) {
+          return;
+        }
         initialJoinRef.current = undefined;
-        const joinRes =
-          prejoined && prejoined.stream.roomName === roomName
-            ? prejoined
-            : await joinStreamSession(
+        let joinRes: JoinStreamResponse;
+        if (prejoined && prejoined.stream.roomName === roomName) {
+          joinRes = prejoined;
+        } else {
+          try {
+            joinRes = await joinStreamSession(
+              roomName,
+              submittedAccessCode || undefined,
+              resolvedStreamMode,
+            );
+          } catch (firstErr) {
+            if (
+              resolvedStreamMode === 'friends' &&
+              Boolean(authUserId) &&
+              firstErr instanceof JoinStreamError &&
+              firstErr.requiresAuth
+            ) {
+              // User IS authenticated locally; force-sync Supabase JWT -> backend auth bridge and retry once.
+              await syncSupabaseBackendSession(undefined, { forceRefresh: true }).catch(
+                () => false,
+              );
+              joinRes = await joinStreamSession(
                 roomName,
                 submittedAccessCode || undefined,
                 resolvedStreamMode,
               );
+            } else {
+              throw firstErr;
+            }
+          }
+        }
 
         if (cancelled) {
           leaveStreamSession(roomName, joinRes.viewerIdentity, resolvedStreamMode);
@@ -1893,13 +1929,18 @@ export function WatchView({
             setRequiresCodePrompt(true);
             setAccessCodeError(submittedAccessCode ? err.message : null);
           } else {
-            setRequiresAuthNotice(
-              err instanceof JoinStreamError && err.requiresAuth,
-            );
+            const isAuthRequired =
+              err instanceof JoinStreamError && err.requiresAuth;
+            // Never falsely ask an already-authenticated user to log in again;
+            // non-friends are always rejected with HTTP 403 (accessDenied, requiresAuth=false).
+            const shouldPromptLogin = isAuthRequired && !authUserId;
+            setRequiresAuthNotice(shouldPromptLogin);
             setEndedReason(
-              err instanceof Error
-                ? err.message
-                : 'Não foi possível conectar à transmissão.',
+              isAuthRequired && authUserId
+                ? 'Não foi possível validar sua sessão no servidor para esta transmissão de amigos. Tente reconectar.'
+                : err instanceof Error
+                  ? err.message
+                  : 'Não foi possível conectar à transmissão.',
             );
           }
         }
@@ -1943,6 +1984,8 @@ export function WatchView({
   }, [
     roomName,
     resolvedStreamMode,
+    authLoading,
+    authUserId,
     submittedAccessCode,
     reconnectNonce,
     applyPreferencesToPublication,
@@ -2898,7 +2941,9 @@ export function WatchView({
             if (isEditableKeyboardTarget(ev.target)) return;
             const toggleBinding = shortcutMapRef.current?.miniBlackToggle;
             const returnBinding = shortcutMapRef.current?.miniBlackReturn;
-            const floatingBinding = shortcutMapRef.current?.floatingPanelToggle;
+            const floatingBinding = getPlatformCapabilities().supportsGlobalF10MiniPanel
+              ? shortcutMapRef.current?.floatingPanelToggle
+              : undefined;
             const playPauseBinding = shortcutMapRef.current?.playerPlayPause;
             const muteBinding = shortcutMapRef.current?.playerMuteToggle;
 

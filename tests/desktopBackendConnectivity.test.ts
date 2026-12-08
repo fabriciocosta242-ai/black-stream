@@ -332,6 +332,7 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
     );
     assert.deepEqual(okCb, {
       code: 'pkce_code_123',
+      flowId: '',
       error: '',
       errorDescription: '',
     });
@@ -341,6 +342,7 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
     );
     assert.deepEqual(errCb, {
       code: '',
+      flowId: '',
       error: 'access_denied',
       errorDescription: 'Cancelled',
     });

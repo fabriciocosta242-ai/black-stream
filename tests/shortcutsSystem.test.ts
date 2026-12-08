@@ -245,20 +245,43 @@ test('persistence saves unified map and syncs legacy overlay/mini-black storage 
   assert.equal(getStoredMiniBlackHotkey().label, 'I');
 });
 
-test('desktop global shortcut list only exports enabled global-capable shortcuts and matches keyboard dispatch', () => {
+test('desktop global shortcut list only exports safe global-capable shortcuts (never bare typing keys I/P/M) and matches keyboard dispatch', () => {
   let map = createDefaultShortcutMap();
   const globals = getEnabledDesktopGlobalShortcuts(map);
 
-  // Floating panel, Mini Black, Broadcast controls support desktop global hotkeys
+  // Safe global shortcuts (F-keys and Ctrl/Alt combos) are exported to Electron
   const globalIds = new Set(globals.map((g) => g.id));
   assert.ok(globalIds.has('floatingPanelToggle'));
-  assert.ok(globalIds.has('miniBlackToggle'));
-  assert.ok(globalIds.has('miniBlackReturn'));
+  assert.ok(globalIds.has('broadcastPanelToggle'));
   assert.ok(globalIds.has('broadcastAudioToggle'));
   assert.ok(globalIds.has('broadcastStopRequest'));
+  assert.ok(globalIds.has('broadcastSwitchSource'));
+
+  // Plain typing keys (I, Shift+I, P, M) MUST NOT be exported as OS-level global shortcuts
+  assert.equal(globalIds.has('miniBlackToggle'), false);
+  assert.equal(globalIds.has('miniBlackReturn'), false);
+  assert.equal(globalIds.has('playerPlayPause'), false);
+  assert.equal(globalIds.has('playerMuteToggle'), false);
+
   // Navigation & UI density stay app-scoped
   assert.equal(globalIds.has('navHome'), false);
   assert.equal(globalIds.has('uiDensityToggle'), false);
+
+  // Rebinding miniBlackToggle to a safe modifier combo (Alt+I) enables OS-level global export
+  const altI = buildShortcutBindingFromEvent(
+    makeKeyboardEvent({ code: 'KeyI', key: 'i', altKey: true }),
+  );
+  assert.equal(altI.ok, true);
+  if (altI.ok) {
+    const rebound = updateShortcutInMap(map, 'miniBlackToggle', altI.binding);
+    assert.equal(rebound.ok, true);
+    const reboundGlobals = getEnabledDesktopGlobalShortcuts(rebound.map);
+    assert.ok(
+      reboundGlobals.some(
+        (g) => g.id === 'miniBlackToggle' && g.accelerator === 'Alt+I',
+      ),
+    );
+  }
 
   // Disabling floatingPanelToggle removes it from Electron global registration payload
   map = setShortcutEnabledInMap(map, 'floatingPanelToggle', false).map;
@@ -268,7 +291,7 @@ test('desktop global shortcut list only exports enabled global-capable shortcuts
     false,
   );
 
-  // Matching event ignores repeat presses and respects modifiers
+  // Matching event inside BLACK STREAM still matches M/I/P locally, ignores repeat presses and respects modifiers
   const matches = findMatchingShortcutsInMap(
     makeKeyboardEvent({ code: 'KeyM', key: 'm' }),
     map,

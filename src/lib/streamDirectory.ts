@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   type ConfigStatus,
   type JoinStreamResponse,
@@ -8,6 +8,98 @@ import {
 import { apiFetch } from './apiBase';
 import { buildAuthHeaders, syncSupabaseBackendSession } from './authClient';
 import { isSupabaseConfigured } from './supabaseClient';
+
+const GUEST_STREAM_TOKEN_STORAGE_KEY = 'bs_guest_stream_token_v1';
+let inMemoryGuestStreamToken: string | null = null;
+
+/**
+ * Extracts and normalizes an invite/access code from raw mobile/desktop input,
+ * including pasted full invite URLs (/?invite=XXXX-XXXX-XXXX), lowercase,
+ * spaces, Unicode dashes, and zero-width copy-paste characters.
+ */
+export function normalizeStreamAccessCodeInput(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  let candidate = raw
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .trim();
+
+  const urlMatch = candidate.match(/https?:\/\/[^\s"'<>]+/i);
+  if (urlMatch) {
+    try {
+      const parsed = new URL(urlMatch[0]);
+      const fromUrl =
+        parsed.searchParams.get('invite') ||
+        parsed.searchParams.get('code') ||
+        '';
+      if (fromUrl.trim()) {
+        candidate = fromUrl.trim();
+      }
+    } catch {
+      // Ignore malformed URL and fall back to pattern extraction
+    }
+  } else {
+    const queryMatch = candidate.match(
+      /(?:^|[?&])(?:invite|code)=([A-Za-z0-9\-\s]{4,40})/i,
+    );
+    if (queryMatch?.[1]) {
+      candidate = queryMatch[1];
+    }
+  }
+
+  return candidate
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/\s+/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '');
+}
+
+export function getStoredGuestStreamSessionToken(): string | null {
+  if (inMemoryGuestStreamToken) return inMemoryGuestStreamToken;
+  if (typeof window === 'undefined') return null;
+  for (const storageKind of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const raw = window[storageKind].getItem(GUEST_STREAM_TOKEN_STORAGE_KEY);
+      if (raw && raw.trim()) {
+        inMemoryGuestStreamToken = raw.trim();
+        return inMemoryGuestStreamToken;
+      }
+    } catch {
+      // Ignore restricted storage on mobile in-app browsers
+    }
+  }
+  return null;
+}
+
+export function setStoredGuestStreamSessionToken(token: string | null | undefined): void {
+  const clean = typeof token === 'string' && token.trim() ? token.trim() : null;
+  inMemoryGuestStreamToken = clean;
+  if (typeof window === 'undefined') return;
+  for (const storageKind of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      if (clean) {
+        window[storageKind].setItem(GUEST_STREAM_TOKEN_STORAGE_KEY, clean);
+      } else {
+        window[storageKind].removeItem(GUEST_STREAM_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore restricted storage on mobile in-app browsers
+    }
+  }
+}
+
+function attachGuestSessionHeader(
+  headers: Record<string, string>,
+): Record<string, string> {
+  const guestToken = getStoredGuestStreamSessionToken();
+  if (guestToken && !headers['X-Guest-Stream-Session']) {
+    return {
+      ...headers,
+      'X-Guest-Stream-Session': guestToken,
+    };
+  }
+  return headers;
+}
 
 function extractTokenFromHeaders(headers: Record<string, string>): string | null {
   const direct = headers['X-BlackStream-Auth'];
@@ -39,7 +131,7 @@ export async function fetchWithAuthRetry(
     signal,
     retryOn401 = true,
   } = options;
-  const headers = await buildAuthHeaders(extraHeaders);
+  const headers = attachGuestSessionHeader(await buildAuthHeaders(extraHeaders));
   let res = await apiFetch(url, {
     method,
     credentials: 'include',
@@ -54,9 +146,11 @@ export async function fetchWithAuthRetry(
     isSupabaseConfigured() &&
     !signal?.aborted
   ) {
-    const refreshedHeaders = await buildAuthHeaders(extraHeaders, {
-      forceRefresh: true,
-    });
+    const refreshedHeaders = attachGuestSessionHeader(
+      await buildAuthHeaders(extraHeaders, {
+        forceRefresh: true,
+      }),
+    );
     const freshToken = extractTokenFromHeaders(refreshedHeaders);
     if (freshToken) {
       await syncSupabaseBackendSession(freshToken, { forceRefresh: true }).catch(
@@ -107,12 +201,15 @@ export class JoinStreamError extends Error {
 export async function joinGuestStreamByInvite(
   inviteCode: string,
 ): Promise<JoinStreamResponse> {
-  const headers = await buildAuthHeaders({ 'Content-Type': 'application/json' });
+  const normalizedInput = normalizeStreamAccessCodeInput(inviteCode);
+  const headers = attachGuestSessionHeader(
+    await buildAuthHeaders({ 'Content-Type': 'application/json' }),
+  );
   const res = await apiFetch('/api/guest/streams/join-by-invite', {
     method: 'POST',
     credentials: 'include',
     headers,
-    body: JSON.stringify({ inviteCode }),
+    body: JSON.stringify({ inviteCode: normalizedInput || inviteCode.trim() }),
   });
   const data = (await res.json()) as JoinStreamResponse & {
     error?: string;
@@ -129,16 +226,20 @@ export async function joinGuestStreamByInvite(
       },
     );
   }
+  if (data.guestSessionToken) {
+    setStoredGuestStreamSessionToken(data.guestSessionToken);
+  }
   return data;
 }
 
 export async function joinStreamByCode(
   accessCode: string,
 ): Promise<JoinStreamResponse> {
+  const normalizedInput = normalizeStreamAccessCodeInput(accessCode).replace(/-/g, '');
   const res = await fetchWithAuthRetry('/api/streams/join-by-code', {
     method: 'POST',
     extraHeaders: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ accessCode }),
+    body: JSON.stringify({ accessCode: normalizedInput || accessCode.trim() }),
   });
   const data = (await res.json()) as JoinStreamResponse & {
     error?: string;
@@ -305,6 +406,7 @@ export function useLiveStreams(
   enabled = true,
   authKey: string | null = null,
   guestSessionVersion = 0,
+  refreshTrigger = 0,
 ): {
   streams: PublicStream[];
   loading: boolean;
@@ -313,6 +415,7 @@ export function useLiveStreams(
   const [streams, setStreams] = useState<PublicStream[]>([]);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(false);
+  const resyncRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const commitStreams = (next: PublicStream[]) => {
@@ -328,19 +431,35 @@ export function useLiveStreams(
 
     let active = true;
     let sub: StreamEventSubscription | null = null;
+    let sseAuthRecoveryAttempts = 0;
     setLoading(true);
 
     const openEvents = () => {
       if (!active || sub) return;
       sub = subscribeStreamEvents({
         onStatusChange: (isConnected) => {
-          if (active) setConnected(isConnected);
+          if (active) {
+            if (isConnected) sseAuthRecoveryAttempts = 0;
+            setConnected(isConnected);
+          }
         },
         onUnauthorized: () => {
-          if (active) {
-            commitStreams([]);
-            setLoading(false);
+          if (!active) return;
+          if (authKey && isSupabaseConfigured() && sseAuthRecoveryAttempts < 2) {
+            sseAuthRecoveryAttempts += 1;
+            sub?.close();
+            sub = null;
+            void syncSupabaseBackendSession(undefined, { forceRefresh: true })
+              .catch(() => false)
+              .then(() => {
+                if (!active) return;
+                openEvents();
+                void loadStreamsSnapshot(false);
+              });
+            return;
           }
+          commitStreams([]);
+          setLoading(false);
         },
         onEvent: (event) => {
           if (!active) return;
@@ -377,11 +496,35 @@ export function useLiveStreams(
       });
     };
 
-    async function loadInitial() {
+    async function loadStreamsSnapshot(isInitial = false) {
       try {
-        const res = await fetchWithAuthRetry('/api/streams');
+        let res = await fetchWithAuthRetry('/api/streams');
         if (res.ok && active) {
-          const data = (await res.json()) as { streams: PublicStream[] };
+          let data = (await res.json()) as {
+            streams: PublicStream[];
+            authenticated?: boolean;
+          };
+          // If the user is authenticated locally on mobile/web, but the backend returned
+          // `authenticated: false` (e.g., proxy stripped headers before bs_auth_bridge synced
+          // or JWT needed refresh), force-sync the backend session and re-fetch immediately.
+          if (
+            authKey &&
+            data.authenticated === false &&
+            isSupabaseConfigured()
+          ) {
+            const synced = await syncSupabaseBackendSession(undefined, {
+              forceRefresh: true,
+            }).catch(() => false);
+            if (synced && active) {
+              res = await fetchWithAuthRetry('/api/streams');
+              if (res.ok && active) {
+                data = (await res.json()) as {
+                  streams: PublicStream[];
+                  authenticated?: boolean;
+                };
+              }
+            }
+          }
           const list = data.streams || [];
           commitStreams(list);
           // Open SSE immediately for authenticated users, or for guests who hold an active guest live/invite
@@ -396,20 +539,81 @@ export function useLiveStreams(
           openEvents();
         }
       } finally {
-        if (active) setLoading(false);
+        if (active && isInitial) setLoading(false);
       }
     }
 
     if (authKey || guestSessionVersion > 0) {
       openEvents();
     }
-    void loadInitial();
+    resyncRef.current = () => {
+      if (!active) return;
+      void loadStreamsSnapshot(false);
+    };
+    void loadStreamsSnapshot(true);
+
+    // Keep Desktop <-> Site stream directory synchronized even across idle proxies,
+    // backgrounded tabs, or JWT rotation windows (zero extra renders when unchanged).
+    const handleFocusOrVisible = () => {
+      if (!active) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      void loadStreamsSnapshot(false);
+    };
+
+    const resyncTimer = window.setInterval(() => {
+      if (!active) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      if (authKey || guestSessionVersion > 0) {
+        void loadStreamsSnapshot(false);
+      }
+    }, 15_000);
+
+    // Rotate long-lived SSE connections before Supabase JWT 1h expiry so server-side
+    // friendship authorization on SSE pushes always holds a fresh verified token.
+    const sseRotateTimer = authKey
+      ? window.setInterval(() => {
+          if (!active) return;
+          sub?.close();
+          sub = null;
+          openEvents();
+        }, 40 * 60_000)
+      : null;
+
+    window.addEventListener('focus', handleFocusOrVisible);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleFocusOrVisible);
+    }
 
     return () => {
       active = false;
+      window.clearInterval(resyncTimer);
+      if (sseRotateTimer !== null) {
+        window.clearInterval(sseRotateTimer);
+      }
+      window.removeEventListener('focus', handleFocusOrVisible);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleFocusOrVisible);
+      }
+      resyncRef.current = null;
       sub?.close();
     };
   }, [enabled, authKey, guestSessionVersion]);
+
+  useEffect(() => {
+    if (refreshTrigger > 0 && enabled) {
+      resyncRef.current?.();
+    }
+  }, [refreshTrigger, enabled]);
 
   return { streams, loading, connected };
 }

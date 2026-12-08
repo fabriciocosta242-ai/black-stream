@@ -1002,10 +1002,12 @@ export function inferActiveLayerLabel(
 ): string | null {
   if (!receivedHeight || receivedHeight <= 0) return null;
   if (!pubCaps.hasSimulcast && pubCaps.layers.length <= 1) {
+    if (receivedHeight >= 2000) return `4K (${receivedHeight}p · camada única)`;
     return receivedHeight >= 1260
       ? `2K (${receivedHeight}p · camada única)`
       : `${receivedHeight}p (camada única)`;
   }
+  if (receivedHeight >= 2000) return '4K (2160p · máxima)';
   if (receivedHeight >= 1260) return '2K (1440p · máxima)';
   if (receivedHeight >= 940) return '1080p (alta)';
   if (receivedHeight >= 640) return '720p (média)';

@@ -1,3 +1,5 @@
+import { isElectronDesktopEnvironment } from './platform';
+
 export interface DocumentPiPWindowLike extends Window {
   document: Document;
   closed: boolean;
@@ -47,6 +49,7 @@ export function getDocumentPiPApi(): {
 
 export function detectBrowserOverlayCapabilities(): BrowserOverlayCapabilities {
   const isElectronDesktop =
+    isElectronDesktopEnvironment() &&
     typeof window !== 'undefined' &&
     Boolean(window.blackStreamDesktop?.toggleElectronMiniBlack);
 
@@ -79,7 +82,7 @@ export function detectBrowserOverlayCapabilities(): BrowserOverlayCapabilities {
       preferredMiniBlackTier: 'document-pip',
       supportsFloatingControlsOutsideTab: true,
       capabilitySummary:
-        'Chrome Document Picture-in-Picture ativo: janela flutuante com controles personalizados sobre outros apps e jogos em modo janela ou janela sem bordas. No navegador, F10 funciona com a aba ou o Mini Black em foco.',
+        'Chrome Document Picture-in-Picture ativo: janela compacta do player com controles personalizados enquanto você navega em outras abas.',
       unavailableDetails: null,
     };
   }

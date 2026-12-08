@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 export const GUEST_STREAM_COOKIE_NAME = 'bs_guest_stream_session';
+export const GUEST_STREAM_HEADER_NAME = 'x-guest-stream-session';
 
 const GUEST_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const INVITE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -41,11 +42,38 @@ export function generateHighEntropyInviteCode(
 }
 
 /**
- * Normalizes a user-supplied invite code (strips dashes, spaces, non-alphanumeric chars).
+ * Normalizes a user-supplied invite code or pasted invite URL
+ * (extracts ?invite= / ?code=, strips invisible Unicode chars, dashes, spaces).
  */
 export function normalizeInviteCode(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  return raw
+  let candidate = raw
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+    .trim();
+
+  // Extract invite/code query parameter if the user pasted a full invite link or share text
+  const urlMatch = candidate.match(/https?:\/\/[^\s"'<>]+/i);
+  if (urlMatch) {
+    try {
+      const parsed = new URL(urlMatch[0]);
+      const fromUrl =
+        parsed.searchParams.get('invite') ||
+        parsed.searchParams.get('code') ||
+        '';
+      if (fromUrl.trim()) {
+        candidate = fromUrl.trim();
+      }
+    } catch {
+      // Fall through to query-string regex extraction
+    }
+  } else {
+    const queryMatch = candidate.match(/(?:^|[?&])(?:invite|code)=([A-Za-z0-9\-\s]{6,40})/i);
+    if (queryMatch?.[1]) {
+      candidate = queryMatch[1];
+    }
+  }
+
+  return candidate
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '')
@@ -165,6 +193,11 @@ export class GuestStreamSessionManager {
 
   hasSession(guestSessionId: string): boolean {
     return this.sessions.has(guestSessionId);
+  }
+
+  signExistingSession(guestSessionId: string): string | null {
+    if (!this.sessions.has(guestSessionId)) return null;
+    return this.sign(guestSessionId);
   }
 
   buildSetCookieHeader(signedToken: string): string {

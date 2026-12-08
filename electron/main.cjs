@@ -8,15 +8,20 @@
 const {
   app,
   BrowserWindow,
+  clipboard,
   desktopCapturer,
   globalShortcut,
   ipcMain,
+  Menu,
+  nativeImage,
   protocol,
   screen,
   session,
   shell,
+  Tray,
 } = require('electron');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const {
   extractProcessHint,
@@ -32,6 +37,7 @@ const {
   buildWindowUrl,
   isAllowedNavigationUrl,
   isAllowedOAuthExternalUrl,
+  isDesktopFocusProtocolUrl,
   isOAuthProviderUrl,
   isSafeExternalUrl,
   parseDesktopOAuthCallbackUrl,
@@ -40,6 +46,39 @@ const {
   resolveWindowIconPath,
 } = require('./runtimeConfig.cjs');
 const { createDesktopUpdaterController } = require('./updater.cjs');
+const {
+  DEFAULT_DESKTOP_SETTINGS,
+  applyDesktopLoginItemSettings,
+  loadDesktopSettings,
+  resolveDesktopSettingsPath,
+  sanitizeDesktopSettings,
+  saveDesktopSettings,
+  shouldHideToTrayOnClose,
+  shouldLaunchHiddenToTray,
+} = require('./desktopSettings.cjs');
+const { buildTrayMenuTemplate, getTrayTooltip } = require('./trayController.cjs');
+const {
+  DEFAULT_DESKTOP_PERFORMANCE_CONFIG,
+  buildWindowsCaptureFeatureFlags,
+  loadDesktopPerformanceConfig,
+  parseGpuTelemetry,
+  resolveDesktopPerformanceConfigPath,
+  saveDesktopPerformanceConfig,
+  summarizeAppMetrics,
+  summarizeDisplays,
+} = require('./performanceTelemetry.cjs');
+const { validateDesktopGlobalAccelerator } = require('./globalShortcutGuard.cjs');
+const { createDesktopOAuthLoopbackController } = require('./desktopOAuthServer.cjs');
+const { createDesktopApiProxy } = require('./desktopApiProxy.cjs');
+const {
+  createDesktopDiagnosticsLogger,
+  extractSafeHostname,
+} = require('./desktopDiagnostics.cjs');
+const {
+  createDesktopProtocolLifecycle,
+  createWindowForegroundController,
+  registerDesktopProtocolClient,
+} = require('./desktopWindowFocus.cjs');
 
 const DEFAULT_ACCELERATOR = 'F10';
 const FAST_ENUM_TIMEOUT_MS = 2500;
@@ -69,6 +108,15 @@ if (process.platform === 'win32') {
   app.setAppUserModelId(APP_USER_MODEL_ID);
 }
 
+// Enforce single desktop instance immediately (unless running an isolated smoke
+// test) so a rejected second instance NEVER registers protocol/IPC handlers,
+// touches disk/logs, parses argv, or creates any BrowserWindow.
+const hasSingleInstanceLock = IS_SMOKE_TEST ? true : app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+  return;
+}
+
 const runtimeConfig = resolveDesktopRuntimeConfig({
   isPackaged: app.isPackaged,
   env: process.env,
@@ -80,18 +128,41 @@ const PRELOAD_ADDITIONAL_ARGS = runtimeConfig.apiBaseUrl
   ? [`--blackstream-api-url=${runtimeConfig.apiBaseUrl}`]
   : [];
 
-if (app.isPackaged && !IS_SMOKE_TEST) {
-  try {
-    app.setAsDefaultProtocolClient(LOCAL_APP_SCHEME);
-  } catch {
-    // Ignore protocol registration restriction on non-standard launch
-  }
-}
+const desktopDiagnostics = createDesktopDiagnosticsLogger({
+  apiBaseUrl: runtimeConfig.apiBaseUrl,
+});
 
-// Enforce single desktop instance unless running an isolated smoke test.
-const hasSingleInstanceLock = IS_SMOKE_TEST ? true : app.requestSingleInstanceLock();
-if (!hasSingleInstanceLock) {
-  app.quit();
+const protocolRegistrationResult = registerDesktopProtocolClient(app, {
+  scheme: LOCAL_APP_SCHEME,
+  isPackaged: app.isPackaged,
+  isSmokeTest: IS_SMOKE_TEST,
+  platform: process.platform,
+  execPath: process.execPath,
+});
+desktopDiagnostics.setProtocolRegistered(protocolRegistrationResult.registered);
+desktopDiagnostics.record('runtime', 'startup-config', {
+  mode: runtimeConfig.mode,
+  isPackaged: app.isPackaged,
+  platform: process.platform,
+  apiHost: extractSafeHostname(runtimeConfig.apiBaseUrl),
+  apiConfigured: Boolean(runtimeConfig.apiBaseUrl),
+  protocolRegistered: protocolRegistrationResult.registered,
+  protocolReason: protocolRegistrationResult.reason,
+});
+
+let desktopPerformanceConfigPath = null;
+let desktopPerformanceConfig = { ...DEFAULT_DESKTOP_PERFORMANCE_CONFIG };
+let launchedCaptureFlags = buildWindowsCaptureFeatureFlags('wgc');
+
+try {
+  desktopPerformanceConfigPath = resolveDesktopPerformanceConfigPath(
+    app.getPath('userData'),
+  );
+  desktopPerformanceConfig = loadDesktopPerformanceConfig(
+    desktopPerformanceConfigPath,
+  );
+} catch {
+  desktopPerformanceConfig = { ...DEFAULT_DESKTOP_PERFORMANCE_CONFIG };
 }
 
 // Prevent Chromium/Electron from throttling screen capture, WebRTC pacing, and
@@ -100,17 +171,31 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 if (process.platform === 'win32') {
-  // Enable zero-copy Windows MediaFoundation D3D11 video capture without forcing
-  // discrete GPU affinity (which can break DXGI capture on Optimus dual-GPU laptops).
-  app.commandLine.appendSwitch('enable-features', 'MediaFoundationD3D11VideoCapture');
+  launchedCaptureFlags = buildWindowsCaptureFeatureFlags(
+    desktopPerformanceConfig.captureEngine,
+  );
+  if (launchedCaptureFlags.enableFeatures.length > 0) {
+    app.commandLine.appendSwitch(
+      'enable-features',
+      launchedCaptureFlags.enableFeatures.join(','),
+    );
+  }
+  if (launchedCaptureFlags.disableFeatures.length > 0) {
+    app.commandLine.appendSwitch(
+      'disable-features',
+      launchedCaptureFlags.disableFeatures.join(','),
+    );
+  }
 }
 
 let mainWindow = null;
 let overlayWindow = null;
 let miniBlackWindow = null;
+let tray = null;
 let activeAccelerator = null; // Legacy single-shortcut compat
 const registeredAccelerators = new Map(); // actionId -> accelerator
 let isQuitting = false;
+let isBroadcastLive = false;
 let overlayVisible = false;
 let miniBlackVisible = false;
 let latestOverlayState = null;
@@ -118,6 +203,21 @@ let latestMiniBlackState = null;
 let pendingDesktopSourceSelection = null;
 let pendingOAuthCallbackPayload = null;
 let desktopUpdater = null;
+let desktopSettingsPath = null;
+let desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS };
+let cachedGpuTelemetry = null;
+let cachedGpuTelemetryAt = 0;
+
+const windowFocusController = createWindowForegroundController({
+  platform: process.platform,
+});
+
+const desktopApiProxy = createDesktopApiProxy({
+  onDiagnostic: (category, eventName, details) => {
+    desktopDiagnostics.record(category, eventName, details);
+  },
+});
+let desktopOAuthLoopback = null;
 
 function broadcastUpdaterState(updaterState) {
   try {
@@ -129,8 +229,149 @@ function broadcastUpdaterState(updaterState) {
   }
 }
 
+function sendShellCommandToMain(command) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('blackstream:shell-command', command);
+    }
+  } catch {
+    // Ignore send failure during teardown
+  }
+}
+
+function showAndFocusMainWindow(targetView, reason = 'shell') {
+  if (!app.isReady()) {
+    protocolLifecycle.markPendingFocus(reason);
+    return {
+      ok: false,
+      reason,
+      deferred: true,
+      wasMinimized: false,
+      wasHidden: false,
+      usedTopPulse: false,
+      focused: false,
+    };
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow({ forceShow: true });
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const focusResult = windowFocusController.bringToForeground(mainWindow, app, {
+      reason,
+    });
+    if (typeof targetView === 'string' && targetView.trim()) {
+      sendShellCommandToMain({ type: 'navigate', view: targetView.trim() });
+    }
+    return focusResult;
+  }
+  return {
+    ok: false,
+    reason,
+    deferred: false,
+    wasMinimized: false,
+    wasHidden: false,
+    usedTopPulse: false,
+    focused: false,
+  };
+}
+
+function destroyTraySafely() {
+  if (tray && !tray.isDestroyed()) {
+    try {
+      tray.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  tray = null;
+}
+
+function resolveTrayIconImage() {
+  if (WINDOW_ICON_PATH && fs.existsSync(WINDOW_ICON_PATH)) {
+    const img = nativeImage.createFromPath(WINDOW_ICON_PATH);
+    if (!img.isEmpty()) {
+      return process.platform === 'win32'
+        ? img.resize({ width: 16, height: 16 })
+        : img;
+    }
+  }
+  const pngFallback = path.join(__dirname, '..', 'build', 'icon.png');
+  if (fs.existsSync(pngFallback)) {
+    const img = nativeImage.createFromPath(pngFallback);
+    if (!img.isEmpty()) {
+      return img.resize({ width: 16, height: 16 });
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function refreshTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const hotkeyLabel =
+    (latestOverlayState && typeof latestOverlayState.hotkeyLabel === 'string'
+      ? latestOverlayState.hotkeyLabel
+      : registeredAccelerators.get('floatingPanelToggle')) || DEFAULT_ACCELERATOR;
+
+  tray.setToolTip(getTrayTooltip(isBroadcastLive));
+  const template = buildTrayMenuTemplate({
+    isLive: isBroadcastLive,
+    overlayVisible,
+    hotkeyLabel,
+    handlers: {
+      onOpenApp: () => showAndFocusMainWindow(),
+      onToggleOverlay: () => {
+        if (overlayVisible) {
+          hideOverlayWindow();
+        } else {
+          showOverlayWindow();
+        }
+      },
+      onStartStream: () => {
+        showAndFocusMainWindow('broadcast');
+        sendShellCommandToMain({ type: 'start-stream' });
+      },
+      onStopStream: () => {
+        sendShellCommandToMain({ type: 'stop-stream' });
+      },
+      onOpenSettings: () => {
+        showAndFocusMainWindow('settings');
+      },
+      onQuit: () => {
+        isQuitting = true;
+        destroyTraySafely();
+        app.quit();
+      },
+    },
+  });
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+}
+
+function ensureSystemTray() {
+  if (IS_SMOKE_TEST) return null;
+  if (tray && !tray.isDestroyed()) {
+    refreshTrayMenu();
+    return tray;
+  }
+  try {
+    tray = new Tray(resolveTrayIconImage());
+    tray.setToolTip(getTrayTooltip(isBroadcastLive));
+    tray.on('click', () => {
+      showAndFocusMainWindow();
+    });
+    tray.on('double-click', () => {
+      showAndFocusMainWindow();
+    });
+    refreshTrayMenu();
+  } catch (err) {
+    console.warn('[BLACK STREAM] Não foi possível inicializar o ícone da bandeja:', err);
+    tray = null;
+  }
+  return tray;
+}
+
 function prepareAppForUpdateRestart() {
   isQuitting = true;
+  destroyTraySafely();
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     overlayWindow.removeAllListeners('close');
     overlayWindow.destroy();
@@ -158,36 +399,114 @@ function ensureDesktopUpdater() {
   return desktopUpdater;
 }
 
+const recentOAuthCallbackCodes = new Map();
+const OAUTH_CODE_DEDUP_TTL_MS = 2 * 60 * 1000;
+
+function isDuplicateOAuthCode(code) {
+  if (!code) return false;
+  const now = Date.now();
+  for (const [seenCode, seenAt] of recentOAuthCallbackCodes.entries()) {
+    if (now - seenAt > OAUTH_CODE_DEDUP_TTL_MS) {
+      recentOAuthCallbackCodes.delete(seenCode);
+    }
+  }
+  if (recentOAuthCallbackCodes.has(code)) {
+    return true;
+  }
+  recentOAuthCallbackCodes.set(code, now);
+  return false;
+}
+
 function dispatchDesktopOAuthCallback(payload) {
   if (!payload) return;
+  if (payload.code && isDuplicateOAuthCode(payload.code)) {
+    const focusRes = showAndFocusMainWindow(undefined, 'oauth-callback-duplicate');
+    desktopDiagnostics.record('oauth', 'window-focus', {
+      source: payload.source || 'protocol',
+      result: focusRes.focused ? 'focused' : 'shown',
+      duplicate: true,
+      wasMinimized: focusRes.wasMinimized,
+      wasHidden: focusRes.wasHidden,
+      usedTopPulse: focusRes.usedTopPulse,
+    });
+    return;
+  }
+  // Keep payload queued until renderer explicitly consumes or acknowledges it
+  // so cold-start / mounting race conditions never drop the Google OAuth code.
+  pendingOAuthCallbackPayload = payload;
+  desktopDiagnostics.record('oauth', 'callback-dispatched', {
+    source: payload.source || 'protocol',
+    hasCode: Boolean(payload.code),
+    hasError: Boolean(payload.error),
+    errorCode: payload.error || null,
+  });
+
+  const focusRes = showAndFocusMainWindow(undefined, 'oauth-callback');
+  desktopDiagnostics.record('oauth', 'window-focus', {
+    source: payload.source || 'protocol',
+    result: focusRes.focused ? 'focused' : 'shown',
+    wasMinimized: focusRes.wasMinimized,
+    wasHidden: focusRes.wasHidden,
+    usedTopPulse: focusRes.usedTopPulse,
+  });
+
   if (
     mainWindow &&
     !mainWindow.isDestroyed() &&
     !mainWindow.webContents.isLoading()
   ) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
     mainWindow.webContents.send('blackstream:oauth-callback', payload);
-    return;
   }
-  pendingOAuthCallbackPayload = payload;
 }
+
+desktopOAuthLoopback = createDesktopOAuthLoopbackController({
+  onCallback: (payload) => {
+    dispatchDesktopOAuthCallback(payload);
+  },
+  onFocusRequest: (meta) => {
+    const source = (meta && meta.source) || 'loopback-focus';
+    const focusRes = showAndFocusMainWindow(undefined, source);
+    desktopDiagnostics.record('oauth', 'window-focus', {
+      source,
+      result: focusRes.focused ? 'focused' : 'shown',
+      wasMinimized: focusRes.wasMinimized,
+      wasHidden: focusRes.wasHidden,
+      usedTopPulse: focusRes.usedTopPulse,
+    });
+  },
+  onDiagnostic: (eventName, details) => {
+    desktopDiagnostics.record('oauth', eventName, details);
+  },
+});
+
+const protocolLifecycle = createDesktopProtocolLifecycle({
+  parseOAuthCallbackUrl: parseDesktopOAuthCallbackUrl,
+  isFocusProtocolUrl: isDesktopFocusProtocolUrl,
+  isAppReady: () => app.isReady(),
+  hasSingleInstanceLock: () => hasSingleInstanceLock,
+  onDispatchOAuthCallback: (payload) => {
+    dispatchDesktopOAuthCallback(payload);
+  },
+  onFocusWindow: (reason) => {
+    const focusRes = showAndFocusMainWindow(undefined, reason);
+    desktopDiagnostics.record('oauth', 'window-focus', {
+      source: reason,
+      result: focusRes.focused ? 'focused' : 'shown',
+      deferred: Boolean(focusRes.deferred),
+      wasMinimized: focusRes.wasMinimized,
+      wasHidden: focusRes.wasHidden,
+      usedTopPulse: focusRes.usedTopPulse,
+    });
+  },
+});
 
 function handleIncomingProtocolUrl(rawUrl) {
-  const parsedCallback = parseDesktopOAuthCallbackUrl(rawUrl);
-  if (parsedCallback) {
-    dispatchDesktopOAuthCallback(parsedCallback);
-    return true;
-  }
-  return false;
+  return protocolLifecycle.handleProtocolUrl(rawUrl).handled;
 }
 
-for (const arg of process.argv) {
-  if (handleIncomingProtocolUrl(arg)) {
-    break;
-  }
-}
+// Capture any blackstream:// URL supplied on cold start without creating a
+// BrowserWindow before app.whenReady(). Pending actions flush once ready.
+protocolLifecycle.handleArgv(process.argv);
 
 function buildAppUrl(queryKey, queryValue) {
   return buildWindowUrl(runtimeConfig.appUrl, queryKey, queryValue);
@@ -232,61 +551,10 @@ function setupLocalDistProtocol() {
     const resolved = resolveLocalDistFile(runtimeConfig.distDir, parsedUrl.pathname);
 
     if (resolved.kind === 'api') {
-      if (runtimeConfig.apiBaseUrl) {
-        try {
-          const targetUrl = `${runtimeConfig.apiBaseUrl}${parsedUrl.pathname}${parsedUrl.search}`;
-          const forwardedHeaders = new Headers();
-          for (const [key, value] of request.headers.entries()) {
-            const lower = key.toLowerCase();
-            if (lower === 'host' || lower === 'origin' || lower === 'referer') continue;
-            forwardedHeaders.set(key, value);
-          }
-          forwardedHeaders.set('origin', LOCAL_APP_ORIGIN);
-          const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
-          const bodyBuffer = hasBody ? Buffer.from(await request.arrayBuffer()) : undefined;
-          const upstream = await fetch(targetUrl, {
-            method: request.method,
-            headers: forwardedHeaders,
-            body: bodyBuffer,
-            signal: request.signal,
-          });
-          const respHeaders = buildProxyResponseHeaders(upstream.headers);
-          const isSse = (upstream.headers.get('content-type') || '')
-            .toLowerCase()
-            .includes('text/event-stream');
-          if (isSse) {
-            respHeaders.set('cache-control', 'no-cache, no-transform');
-          }
-          // Stream upstream.body directly instead of buffering so SSE (/api/streams/events)
-          // and large responses never hang in the Electron desktop shell.
-          return new Response(upstream.body, {
-            status: upstream.status,
-            statusText: upstream.statusText,
-            headers: respHeaders,
-          });
-        } catch (err) {
-          return new Response(
-            JSON.stringify({
-              error: 'Falha ao conectar ao backend remoto do BLACK STREAM.',
-              detail: err instanceof Error ? err.message : String(err),
-            }),
-            {
-              status: 502,
-              headers: { 'content-type': 'application/json; charset=utf-8' },
-            },
-          );
-        }
-      }
-
-      return new Response(
-        JSON.stringify({
-          error: 'Backend HTTP não configurado no modo desktop local.',
-          standaloneDesktop: true,
-        }),
-        {
-          status: 503,
-          headers: { 'content-type': 'application/json; charset=utf-8' },
-        },
+      return desktopApiProxy.handleProtocolApiRequest(
+        runtimeConfig.apiBaseUrl,
+        request,
+        parsedUrl,
       );
     }
 
@@ -339,10 +607,10 @@ function positionOverlayOnRight(win) {
   if (!win || win.isDestroyed()) return;
   const display = screen.getPrimaryDisplay();
   const { x, y, width, height } = display.workArea;
-  const panelWidth = 318;
-  const panelHeight = 496;
+  const panelWidth = 336;
+  const panelHeight = 560;
   const posX = Math.round(x + width - panelWidth - 16);
-  const posY = Math.round(y + Math.max(24, (height - panelHeight) / 2));
+  const posY = Math.round(y + Math.max(20, (height - panelHeight) / 2));
   win.setBounds({ x: posX, y: posY, width: panelWidth, height: panelHeight });
 }
 
@@ -360,7 +628,15 @@ function positionMiniBlackCorner(win) {
   }
 }
 
-function createMainWindow() {
+function createMainWindow(options = {}) {
+  if (!app.isReady()) {
+    return null;
+  }
+  const launchHidden =
+    !options.forceShow &&
+    !IS_SMOKE_TEST &&
+    shouldLaunchHiddenToTray(process.argv, desktopSettings);
+
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -370,7 +646,7 @@ function createMainWindow() {
     ...(WINDOW_ICON_PATH ? { icon: WINDOW_ICON_PATH } : {}),
     backgroundColor: '#060608',
     autoHideMenuBar: true,
-    show: !IS_SMOKE_TEST,
+    show: !IS_SMOKE_TEST && !launchHidden,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       additionalArguments: PRELOAD_ADDITIONAL_ARGS,
@@ -382,9 +658,12 @@ function createMainWindow() {
 
   mainWindow.webContents.on('did-finish-load', () => {
     if (pendingOAuthCallbackPayload && mainWindow && !mainWindow.isDestroyed()) {
-      const payload = pendingOAuthCallbackPayload;
-      pendingOAuthCallbackPayload = null;
-      mainWindow.webContents.send('blackstream:oauth-callback', payload);
+      // Do NOT clear pendingOAuthCallbackPayload here; renderer clears it via
+      // consumePendingDesktopOAuthCallback() or ackDesktopOAuthCallback() once mounted.
+      mainWindow.webContents.send(
+        'blackstream:oauth-callback',
+        pendingOAuthCallbackPayload,
+      );
     }
     if (desktopUpdater && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('blackstream:updater-state', desktopUpdater.getState());
@@ -423,6 +702,40 @@ function createMainWindow() {
 
   mainWindow.loadURL(runtimeConfig.appUrl);
 
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.flashFrame === 'function') {
+      try {
+        mainWindow.flashFrame(false);
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  mainWindow.on('minimize', (event) => {
+    if (!isQuitting && desktopSettings.minimizeToTray && tray && !tray.isDestroyed()) {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
+
+  mainWindow.on('close', (event) => {
+    if (
+      tray &&
+      !tray.isDestroyed() &&
+      shouldHideToTrayOnClose({
+        isQuitting,
+        isBroadcastLive,
+        settings: desktopSettings,
+      })
+    ) {
+      event.preventDefault();
+      mainWindow.hide();
+      return;
+    }
+    isQuitting = true;
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
     if (overlayWindow && !overlayWindow.isDestroyed()) {
@@ -442,8 +755,8 @@ function ensureOverlayWindow() {
   }
 
   overlayWindow = new BrowserWindow({
-    width: 318,
-    height: 496,
+    width: 336,
+    height: 560,
     title: 'BLACK STREAM Overlay Control',
     frame: false,
     transparent: true,
@@ -539,6 +852,7 @@ function showOverlayWindow() {
   win.setAlwaysOnTop(true, 'screen-saver', 1);
   win.showInactive();
   overlayVisible = true;
+  refreshTrayMenu();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('blackstream:overlay-visibility', true);
   }
@@ -549,6 +863,7 @@ function hideOverlayWindow() {
     overlayWindow.hide();
   }
   overlayVisible = false;
+  refreshTrayMenu();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('blackstream:overlay-visibility', false);
   }
@@ -600,13 +915,19 @@ function unregisterAllManagedShortcuts() {
 }
 
 function handleManagedShortcutAction(actionId) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('blackstream:global-shortcut-triggered', actionId);
-  }
   if (actionId === 'floatingPanelToggle') {
+    if (overlayVisible) {
+      hideOverlayWindow();
+    } else {
+      showOverlayWindow();
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('blackstream:overlay-shortcut-triggered');
     }
+    return;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('blackstream:global-shortcut-triggered', actionId);
   }
 }
 
@@ -621,6 +942,21 @@ function syncGlobalShortcuts(items) {
     const accelerator =
       typeof item?.accelerator === 'string' ? item.accelerator.trim() : '';
     if (!id || !accelerator) continue;
+
+    // Enforce OS-level global shortcut safety guard: NEVER steal plain typing keys
+    // (I, P, M, A-Z, 0-9, etc.) or Shift+<printable> from Windows applications.
+    const safetyCheck = validateDesktopGlobalAccelerator(accelerator);
+    if (!safetyCheck.safe) {
+      results[id] = {
+        id,
+        ok: false,
+        accelerator,
+        error:
+          safetyCheck.reason ||
+          `Atalho "${accelerator}" não pode ser registrado globalmente no Windows.`,
+      };
+      continue;
+    }
 
     // Avoid duplicate accelerator registration inside our own map
     let duplicateOf = null;
@@ -677,6 +1013,17 @@ function registerDesktopShortcut(acceleratorRaw) {
       ? acceleratorRaw.trim()
       : DEFAULT_ACCELERATOR;
 
+  const safetyCheck = validateDesktopGlobalAccelerator(accelerator);
+  if (!safetyCheck.safe) {
+    return {
+      ok: false,
+      accelerator,
+      error:
+        safetyCheck.reason ||
+        `O atalho "${accelerator}" não pode ser registrado globalmente no Windows.`,
+    };
+  }
+
   if (activeAccelerator) {
     try {
       globalShortcut.unregister(activeAccelerator);
@@ -724,8 +1071,23 @@ ipcMain.handle('blackstream:get-runtime-info', () => {
     mode: runtimeConfig.mode,
     platform: process.platform,
     apiBaseUrl: runtimeConfig.apiBaseUrl,
+    apiHost: extractSafeHostname(runtimeConfig.apiBaseUrl),
+    protocolRegistered: protocolRegistrationResult.registered,
     isUpdaterSupported: Boolean(updaterState && updaterState.supported),
   };
+});
+
+ipcMain.handle('blackstream:get-desktop-diagnostics', () => {
+  return desktopDiagnostics.getSnapshot({
+    appVersion: app.getVersion(),
+    mode: runtimeConfig.mode,
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+    activeCookieNames: desktopApiProxy.getActiveCookieNames(runtimeConfig.apiBaseUrl),
+    oauthLoopbackActive: Boolean(
+      desktopOAuthLoopback && desktopOAuthLoopback.getActiveRedirectTo(),
+    ),
+  });
 });
 
 ipcMain.handle('blackstream:updater-get-state', () => {
@@ -746,6 +1108,67 @@ ipcMain.handle('blackstream:updater-defer', () => {
 
 ipcMain.handle('blackstream:updater-install', () => {
   return ensureDesktopUpdater().installAndRestart();
+});
+
+ipcMain.handle('blackstream:start-desktop-oauth-session', async () => {
+  try {
+    const loopback = await desktopOAuthLoopback.startSession();
+    if (loopback.ok && loopback.redirectTo) {
+      return {
+        ok: true,
+        redirectTo: loopback.redirectTo,
+        port: loopback.port,
+        mode: 'loopback',
+      };
+    }
+  } catch {
+    // Fall back to custom protocol redirect if loopback bind fails
+  }
+  return {
+    ok: true,
+    redirectTo: `${LOCAL_APP_ORIGIN}/auth/callback`,
+    port: null,
+    mode: 'protocol',
+  };
+});
+
+ipcMain.handle('blackstream:cancel-desktop-oauth-session', () => {
+  if (desktopOAuthLoopback) {
+    desktopOAuthLoopback.stopSession();
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('blackstream:ack-oauth-callback', (_event, ackCode) => {
+  if (pendingOAuthCallbackPayload) {
+    if (
+      !ackCode ||
+      typeof ackCode !== 'string' ||
+      !pendingOAuthCallbackPayload.code ||
+      pendingOAuthCallbackPayload.code === ackCode
+    ) {
+      pendingOAuthCallbackPayload = null;
+    }
+  }
+  const focusRes = showAndFocusMainWindow(undefined, 'oauth-renderer-ack');
+  desktopDiagnostics.record('oauth', 'renderer-ack', {
+    focused: focusRes.focused,
+    wasMinimized: focusRes.wasMinimized,
+    wasHidden: focusRes.wasHidden,
+  });
+  return { ok: true };
+});
+
+ipcMain.handle('blackstream:proxy-api-fetch', async (_event, payload) => {
+  return desktopApiProxy.invokeApiFetch(runtimeConfig.apiBaseUrl, payload);
+});
+
+ipcMain.handle('blackstream:clear-desktop-api-cookies', () => {
+  desktopApiProxy.cookieJar.clear();
+  desktopDiagnostics.record('api-proxy', 'cookies-cleared', {
+    apiHost: extractSafeHostname(runtimeConfig.apiBaseUrl),
+  });
+  return { ok: true };
 });
 
 ipcMain.handle('blackstream:open-oauth-external', async (_event, rawUrl) => {
@@ -792,6 +1215,157 @@ ipcMain.on('blackstream:unregister-shortcut', () => {
   }
 });
 
+ipcMain.handle('blackstream:get-desktop-settings', () => {
+  return {
+    settings: { ...desktopSettings },
+    supportsLoginItem: process.platform === 'win32' || process.platform === 'darwin',
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+  };
+});
+
+ipcMain.handle('blackstream:update-desktop-settings', (_event, patch) => {
+  const merged = sanitizeDesktopSettings(
+    { ...desktopSettings, ...(patch && typeof patch === 'object' ? patch : {}) },
+    desktopSettings,
+  );
+  desktopSettings = saveDesktopSettings(desktopSettingsPath, merged);
+  const loginResult = applyDesktopLoginItemSettings(app, desktopSettings, {
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+  });
+  refreshTrayMenu();
+  return {
+    ok: !loginResult.error,
+    settings: { ...desktopSettings },
+    supportsLoginItem: process.platform === 'win32' || process.platform === 'darwin',
+    isPackaged: app.isPackaged,
+    loginItemApplied: Boolean(loginResult.applied),
+    error: loginResult.error || null,
+  };
+});
+
+ipcMain.handle('blackstream:get-desktop-performance-telemetry', async () => {
+  const now = Date.now();
+  if (!cachedGpuTelemetry || now - cachedGpuTelemetryAt > 15_000) {
+    let rawGpuInfo = null;
+    try {
+      rawGpuInfo = await app.getGPUInfo('complete');
+    } catch {
+      try {
+        rawGpuInfo = await app.getGPUInfo('basic');
+      } catch {
+        rawGpuInfo = null;
+      }
+    }
+    let featureStatus = null;
+    try {
+      featureStatus = app.getGPUFeatureStatus();
+    } catch {
+      featureStatus = null;
+    }
+    cachedGpuTelemetry = parseGpuTelemetry(rawGpuInfo, featureStatus);
+    cachedGpuTelemetryAt = now;
+  }
+
+  let appMetricsSummary = summarizeAppMetrics([]);
+  try {
+    appMetricsSummary = summarizeAppMetrics(app.getAppMetrics());
+  } catch {
+    // ignore metrics error
+  }
+
+  let displaysSummary = summarizeDisplays([]);
+  try {
+    displaysSummary = summarizeDisplays(screen.getAllDisplays());
+  } catch {
+    // ignore display error
+  }
+
+  const cpuList = os.cpus() || [];
+  const totalMemoryGb = Math.round((os.totalmem() / (1024 ** 3)) * 10) / 10;
+  const freeMemoryGb = Math.round((os.freemem() / (1024 ** 3)) * 10) / 10;
+
+  return {
+    collectedAt: now,
+    platform: process.platform,
+    isWindowsDesktop: process.platform === 'win32',
+    electronVersion: process.versions.electron || null,
+    chromiumVersion: process.versions.chrome || null,
+    captureEngine: {
+      configured: desktopPerformanceConfig.captureEngine,
+      activeAtLaunch: launchedCaptureFlags.captureEngine,
+      activeBackendLabel: launchedCaptureFlags.activeBackendLabel,
+      requiresRestart:
+        desktopPerformanceConfig.captureEngine !== launchedCaptureFlags.captureEngine,
+    },
+    gpu: cachedGpuTelemetry,
+    displays: displaysSummary,
+    cpu: {
+      model: cpuList[0] ? String(cpuList[0].model || '').trim() : 'CPU desconhecida',
+      cores: cpuList.length || 1,
+      appCpuPercent: appMetricsSummary.appCpuPercent,
+      gpuProcessCpuPercent: appMetricsSummary.gpuProcessCpuPercent,
+      browserProcessCpuPercent: appMetricsSummary.browserProcessCpuPercent,
+      rendererProcessCpuPercent: appMetricsSummary.rendererProcessCpuPercent,
+      memoryWorkingSetMb: appMetricsSummary.memoryWorkingSetMb,
+      totalMemoryGb,
+      freeMemoryGb,
+    },
+  };
+});
+
+ipcMain.handle('blackstream:set-desktop-capture-engine', (_event, engine) => {
+  if (!desktopPerformanceConfigPath) {
+    desktopPerformanceConfigPath = resolveDesktopPerformanceConfigPath(
+      app.getPath('userData'),
+    );
+  }
+  desktopPerformanceConfig = saveDesktopPerformanceConfig(
+    desktopPerformanceConfigPath,
+    { captureEngine: engine },
+  );
+  return {
+    ok: true,
+    configured: desktopPerformanceConfig.captureEngine,
+    activeAtLaunch: launchedCaptureFlags.captureEngine,
+    activeBackendLabel: launchedCaptureFlags.activeBackendLabel,
+    requiresRestart:
+      desktopPerformanceConfig.captureEngine !== launchedCaptureFlags.captureEngine,
+  };
+});
+
+ipcMain.handle('blackstream:consume-pending-oauth-callback', () => {
+  const payload = pendingOAuthCallbackPayload;
+  pendingOAuthCallbackPayload = null;
+  return payload || null;
+});
+
+ipcMain.on('blackstream:open-main-window', (_event, targetView) => {
+  showAndFocusMainWindow(typeof targetView === 'string' ? targetView : undefined);
+});
+
+ipcMain.on('blackstream:set-live-state', (_event, liveFlag) => {
+  const nextLive = Boolean(liveFlag);
+  if (isBroadcastLive !== nextLive) {
+    isBroadcastLive = nextLive;
+    refreshTrayMenu();
+  }
+});
+
+ipcMain.handle('blackstream:copy-text', (_event, rawText) => {
+  if (typeof rawText !== 'string' || !rawText) {
+    return { ok: false };
+  }
+  try {
+    clipboard.writeText(rawText);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
 ipcMain.on('blackstream:toggle-overlay', (_event, visible) => {
   if (visible) {
     showOverlayWindow();
@@ -802,12 +1376,29 @@ ipcMain.on('blackstream:toggle-overlay', (_event, visible) => {
 
 ipcMain.on('blackstream:overlay-state', (_event, state) => {
   latestOverlayState = state || null;
+  if (state && typeof state.live === 'boolean' && state.live !== isBroadcastLive) {
+    isBroadcastLive = state.live;
+    refreshTrayMenu();
+  }
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     overlayWindow.webContents.send('blackstream:overlay-state', latestOverlayState);
   }
 });
 
 ipcMain.on('blackstream:overlay-command', (_event, cmd) => {
+  if (cmd && typeof cmd === 'object') {
+    if (cmd.type === 'close-overlay') {
+      hideOverlayWindow();
+    } else if (cmd.type === 'open-main-app') {
+      showAndFocusMainWindow();
+    } else if (cmd.type === 'open-settings') {
+      showAndFocusMainWindow('settings');
+    } else if (cmd.type === 'open-account') {
+      showAndFocusMainWindow('account');
+    } else if (cmd.type === 'start-stream') {
+      showAndFocusMainWindow('broadcast');
+    }
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('blackstream:overlay-command', cmd);
   }
@@ -1062,7 +1653,7 @@ function setupDisplayMediaHandler() {
 
         callback({
           video: chosen,
-          ...(isScreen && includeAudio ? { audio: 'loopback' } : {}),
+          ...(includeAudio ? { audio: 'loopback' } : {}),
         });
       } catch (err) {
         emitDesktopSelectionResolved({
@@ -1088,29 +1679,38 @@ function setupDisplayMediaHandler() {
 
 app.on('open-url', (event, rawUrl) => {
   event.preventDefault();
-  handleIncomingProtocolUrl(rawUrl);
+  protocolLifecycle.handleProtocolUrl(rawUrl);
 });
 
 app.on('second-instance', (_event, commandLine) => {
-  if (Array.isArray(commandLine)) {
-    for (const arg of commandLine) {
-      if (handleIncomingProtocolUrl(arg)) {
-        break;
-      }
-    }
-  }
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+  const result = protocolLifecycle.handleArgv(commandLine);
+  if (!result.handled) {
+    showAndFocusMainWindow(undefined, 'second-instance');
   }
 });
 
 if (hasSingleInstanceLock) {
   app.whenReady().then(() => {
+    try {
+      desktopDiagnostics.setLogFilePath(
+        path.join(app.getPath('userData'), 'logs', 'desktop-diagnostics.log'),
+      );
+    } catch {
+      // Keep in-memory diagnostics if userData path is unavailable
+    }
+
+    desktopSettingsPath = resolveDesktopSettingsPath(app.getPath('userData'));
+    desktopSettings = loadDesktopSettings(desktopSettingsPath);
+    applyDesktopLoginItemSettings(app, desktopSettings, {
+      platform: process.platform,
+      isPackaged: app.isPackaged,
+      execPath: process.execPath,
+    });
+
     setupLocalDistProtocol();
     setupDisplayMediaHandler();
-    createMainWindow();
+    ensureSystemTray();
+    createMainWindow({ forceShow: protocolLifecycle.hasPendingStartupAction() });
 
     if (IS_SMOKE_TEST && mainWindow) {
       const smokeTimeout = setTimeout(() => {
@@ -1142,32 +1742,43 @@ if (hasSingleInstanceLock) {
       return;
     }
 
+    protocolLifecycle.flushPendingOnReady();
+
     ensureOverlayWindow();
     ensureMiniBlackWindow();
     const updater = ensureDesktopUpdater();
     updater.startAutoCheckSchedule();
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createMainWindow();
-      }
+      showAndFocusMainWindow();
     });
   });
 }
 
 app.on('before-quit', () => {
   isQuitting = true;
+  windowFocusController.clearPendingPulse();
+  if (desktopOAuthLoopback) {
+    desktopOAuthLoopback.stopSession();
+  }
+  unregisterAllManagedShortcuts();
+  destroyTraySafely();
   if (desktopUpdater) {
     desktopUpdater.stopAutoCheckSchedule();
   }
 });
 
 app.on('will-quit', () => {
+  if (desktopOAuthLoopback) {
+    desktopOAuthLoopback.stopSession();
+  }
+  unregisterAllManagedShortcuts();
   globalShortcut.unregisterAll();
+  destroyTraySafely();
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && (isQuitting || !tray || tray.isDestroyed())) {
     app.quit();
   }
 });

@@ -10,9 +10,9 @@ import {
 } from 'lucide-react';
 import {
   SHORTCUT_CATEGORIES,
-  SHORTCUT_DEFINITIONS,
   SHORTCUT_DEFINITION_BY_ID,
   buildShortcutBindingFromEvent,
+  getVisibleShortcutDefinitions,
   resetSingleShortcutInMap,
   setShortcutEnabledInMap,
   updateShortcutInMap,
@@ -22,6 +22,7 @@ import {
   type ShortcutMap,
   type ShortcutRegistrationStatus,
 } from '../lib/shortcuts';
+import { getPlatformCapabilities } from '../lib/platform';
 
 interface ShortcutsSettingsPanelProps {
   shortcutMap: ShortcutMap;
@@ -52,9 +53,8 @@ export function ShortcutsSettingsPanel({
     message: string;
   } | null>(null);
 
-  const isElectronDesktop =
-    typeof window !== 'undefined' &&
-    Boolean(window.blackStreamDesktop?.isDesktopOverlaySupported);
+  const platformCaps = getPlatformCapabilities();
+  const isElectronDesktop = platformCaps.supportsGlobalF10MiniPanel;
 
   useEffect(() => {
     if (!capturingId) return undefined;
@@ -216,10 +216,10 @@ export function ShortcutsSettingsPanel({
             <Globe className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
             <div className="space-y-0.5 text-[#D4D4D8]">
               <p className="font-semibold text-white">
-                Execução no navegador (escopo limitado à aba ou janela PiP em foco)
+                Atalhos do navegador (ativos com a aba em foco)
               </p>
               <p className="text-[11px] text-[#A1A1AA]">
-                Por restrição real de segurança dos navegadores, atalhos web respondem apenas quando a aba do BLACK STREAM (ou janela PiP aberta) está em foco. Para atalhos globais do Windows dentro de jogos, utilize o aplicativo Desktop (Electron).
+                Os atalhos abaixo funcionam enquanto a aba do BLACK STREAM ou o player estiver em foco no navegador.
               </p>
             </div>
           </>
@@ -299,9 +299,10 @@ export function ShortcutsSettingsPanel({
       {/* Categories List */}
       <div className="space-y-5">
         {visibleCategories.map((cat) => {
-          const items = SHORTCUT_DEFINITIONS.filter(
-            (d) => d.category === cat.id,
-          );
+          const items = getVisibleShortcutDefinitions(cat.id, {
+            isDesktop: isElectronDesktop,
+          });
+          if (items.length === 0) return null;
           return (
             <div key={cat.id} className="space-y-2.5">
               <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-white/[0.06] pb-1.5">
@@ -361,7 +362,7 @@ export function ShortcutsSettingsPanel({
                         <p className="text-xs text-[#A1A1AA] leading-relaxed">
                           {def.description}
                         </p>
-                        {desktopReg && !desktopReg.ok && binding.enabled && (
+                        {isElectronDesktop && desktopReg && !desktopReg.ok && binding.enabled && (
                           <p className="text-[11px] text-amber-300">
                             {desktopReg.error}
                           </p>

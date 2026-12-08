@@ -130,10 +130,103 @@ export function resolveApiUrl(pathOrUrl: string): string {
   return `${base}${pathOrUrl}`;
 }
 
-export function apiFetch(
+function serializeFetchHeaders(
+  headersInit?: HeadersInit,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headersInit) return out;
+  if (headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headersInit)) {
+    for (const [key, value] of headersInit) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(headersInit)) {
+    if (typeof value === 'string') {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export async function apiFetch(
   input: string,
   init?: RequestInit,
 ): Promise<Response> {
+  const isRelativeApiPath = input === '/api' || input.startsWith('/api/');
+  const isPackagedDesktopScheme =
+    typeof window !== 'undefined' &&
+    window.location?.protocol === 'blackstream:';
+
+  if (isPackagedDesktopScheme && isRelativeApiPath) {
+    if (init?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const serializedHeaders = serializeFetchHeaders(init?.headers);
+    const acceptHeader = Object.entries(serializedHeaders).find(
+      ([k]) => k.toLowerCase() === 'accept',
+    )?.[1];
+    const isSseStream =
+      typeof acceptHeader === 'string' &&
+      acceptHeader.toLowerCase().includes('text/event-stream');
+    const isStringOrEmptyBody =
+      init?.body === undefined ||
+      init?.body === null ||
+      typeof init.body === 'string';
+
+    const desktopBridge = window.blackStreamDesktop;
+    if (
+      !isSseStream &&
+      isStringOrEmptyBody &&
+      typeof desktopBridge?.proxyDesktopApiFetch === 'function'
+    ) {
+      const proxied = await desktopBridge.proxyDesktopApiFetch({
+        path: input,
+        method: init?.method || 'GET',
+        headers: serializedHeaders,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      if (init?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const respHeaders = new Headers();
+      if (Array.isArray(proxied.headers)) {
+        for (const [k, v] of proxied.headers) {
+          try {
+            respHeaders.append(k, v);
+          } catch {
+            // ignore invalid header name
+          }
+        }
+      }
+      const status =
+        typeof proxied.status === 'number' && proxied.status >= 200
+          ? proxied.status
+          : 502;
+      const responseBody =
+        status === 204 || status === 205 || status === 304
+          ? null
+          : proxied.bodyText ?? '';
+      return new Response(responseBody, {
+        status,
+        statusText: proxied.statusText || '',
+        headers: respHeaders,
+      });
+    }
+
+    // For SSE streams (/api/streams/events) and binary uploads on blackstream://app,
+    // use same-origin relative URL so Electron's streaming protocol.handle('blackstream')
+    // forwards requests with the Electron Desktop cookie jar without CHIPS drops.
+    return fetch(input, init);
+  }
+
   return fetch(resolveApiUrl(input), init);
 }
 

@@ -21,6 +21,8 @@ import {
   isSupabaseKeepSignedIn,
 } from './supabaseClient';
 import {
+  isDesktopInteractiveOAuthInFlight,
+  supabaseCompleteDesktopOAuthPayload,
   supabaseCompleteOAuthCallbackFromUrl,
   supabaseDeleteProfileMedia,
   supabaseFetchChatMessages,
@@ -141,6 +143,13 @@ export async function syncSupabaseBackendSession(
 export async function clearSupabaseBackendSession(): Promise<void> {
   lastSyncedSupabaseToken = null;
   inFlightBridgeSync = null;
+  if (typeof window !== 'undefined' && window.blackStreamDesktop?.clearDesktopApiCookies) {
+    try {
+      await window.blackStreamDesktop.clearDesktopApiCookies();
+    } catch {
+      // Ignore bridge cleanup errors
+    }
+  }
   if (!isBackendApiAvailable()) return;
   try {
     await apiFetch('/api/auth/logout', {
@@ -170,15 +179,22 @@ async function parseErrorMessage(
 
 export async function fetchCurrentUser(): Promise<PublicUser | null> {
   if (isSupabaseConfigured()) {
-    try {
-      const user = await supabaseFetchCurrentUser();
-      if (user) {
-        void syncSupabaseBackendSession();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const user = await supabaseFetchCurrentUser();
+        if (user) {
+          await syncSupabaseBackendSession().catch(() => false);
+        }
+        return user;
+      } catch {
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 650));
+          continue;
+        }
+        return null;
       }
-      return user;
-    } catch {
-      return null;
     }
+    return null;
   }
   const res = await apiFetch('/api/auth/me', {
     credentials: 'include',
@@ -200,8 +216,11 @@ export async function registerAccount(
 ): Promise<PublicUser> {
   assertSupabaseConfigHealthy();
   if (isSupabaseConfigured()) {
+    await clearSupabaseBackendSession();
     const user = await supabaseRegisterAccount(payload);
-    void syncSupabaseBackendSession();
+    await syncSupabaseBackendSession(undefined, { forceRefresh: true }).catch(
+      () => false,
+    );
     return user;
   }
   const res = await apiFetch('/api/auth/register', {
@@ -222,8 +241,11 @@ export async function registerAccount(
 export async function loginAccount(payload: LoginRequest): Promise<PublicUser> {
   assertSupabaseConfigHealthy();
   if (isSupabaseConfigured()) {
+    await clearSupabaseBackendSession();
     const user = await supabaseLoginAccount(payload);
-    void syncSupabaseBackendSession();
+    await syncSupabaseBackendSession(undefined, { forceRefresh: true }).catch(
+      () => false,
+    );
     return user;
   }
   const res = await apiFetch('/api/auth/login', {
@@ -251,9 +273,16 @@ export async function loginWithGoogle(options?: {
       'O login com Google requer a integração Supabase configurada.',
     );
   }
-  return supabaseSignInWithGoogle(options?.keepSignedIn ?? true, {
+  void clearSupabaseBackendSession();
+  const result = await supabaseSignInWithGoogle(options?.keepSignedIn ?? true, {
     importPreferences: options?.importPreferences,
   });
+  if (result.mode === 'popup' && result.user) {
+    await syncSupabaseBackendSession(undefined, { forceRefresh: true }).catch(
+      () => false,
+    );
+  }
+  return result;
 }
 
 export async function completeOAuthCallbackFromUrl(): Promise<{
@@ -266,7 +295,31 @@ export async function completeOAuthCallbackFromUrl(): Promise<{
   }
   const result = await supabaseCompleteOAuthCallbackFromUrl();
   if (result.user) {
-    void syncSupabaseBackendSession();
+    await syncSupabaseBackendSession(undefined, { forceRefresh: true }).catch(
+      () => false,
+    );
+  }
+  return result;
+}
+
+export async function completeDesktopOAuthPayload(payload: {
+  code?: string;
+  flowId?: string;
+  error?: string;
+  errorDescription?: string;
+}): Promise<{
+  handled: boolean;
+  user: PublicUser | null;
+  error: string | null;
+}> {
+  if (!isSupabaseConfigured() || isDesktopInteractiveOAuthInFlight()) {
+    return { handled: false, user: null, error: null };
+  }
+  const result = await supabaseCompleteDesktopOAuthPayload(payload);
+  if (result.user) {
+    await syncSupabaseBackendSession(undefined, { forceRefresh: true }).catch(
+      () => false,
+    );
   }
   return result;
 }

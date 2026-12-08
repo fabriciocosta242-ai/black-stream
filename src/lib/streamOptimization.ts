@@ -25,6 +25,8 @@ import {
 } from './audioOptimization';
 import type { ScreenCaptureResult } from './streamClient';
 import {
+  isAmdAmfGpu,
+  isAmdRdna3Av1Gpu,
   isNvidiaH264PrimaryGpu,
   type EncoderExecutionMode,
   type HardwareCapabilitiesReport,
@@ -39,6 +41,7 @@ import {
   type AdaptiveEncoderSwitchEvent,
   type BlackBoostConfig,
   type BlackBoostTelemetry,
+  type DesktopCodecPreference,
   type HardwareAccelerationMode,
   type OriginBottleneck,
   type QualityPresetConfig,
@@ -149,6 +152,7 @@ export function buildScreenShareLayerPlan(params: {
   nativeWidth: number | null;
   nativeHeight: number | null;
   manualBitrateMbps?: number | null;
+  maxManualBitrateMbps?: number;
   /** Optional cap on extra simulcast layers (e.g. 1 on constrained 6 GB NVENC GPUs to avoid 3x concurrent NVENC sessions) */
   maxExtraSimulcastLayers?: number;
 }): ScreenShareLayerPlan {
@@ -158,10 +162,16 @@ export function buildScreenShareLayerPlan(params: {
     nativeWidth,
     nativeHeight,
     manualBitrateMbps,
+    maxManualBitrateMbps = MAX_MANUAL_BITRATE_MBPS,
     maxExtraSimulcastLayers,
   } = params;
   const targetPreset = QUALITY_PRESETS[quality];
-  const maxBitrate = resolveTargetBitrateBps(quality, fps, manualBitrateMbps);
+  const maxBitrate = resolveTargetBitrateBps(
+    quality,
+    fps,
+    manualBitrateMbps,
+    maxManualBitrateMbps,
+  );
 
   const boundedWidth = nativeWidth
     ? Math.min(nativeWidth, targetPreset.width)
@@ -178,7 +188,37 @@ export function buildScreenShareLayerPlan(params: {
   const p720 = QUALITY_PRESETS['720p'];
   const p1080 = QUALITY_PRESETS['1080p'];
 
-  if (quality === '1440p') {
+  if (quality === '2160p') {
+    if (boundedHeight >= 560) {
+      simulcastLayers.push(
+        new VideoPreset(
+          p480.width,
+          p480.height,
+          getSimulcastExtraLayerBitrate('480p', maxBitrate),
+          lowLayerFps,
+        ),
+      );
+    }
+    if (boundedHeight >= 1150) {
+      simulcastLayers.push(
+        new VideoPreset(
+          p1080.width,
+          p1080.height,
+          getSimulcastExtraLayerBitrate('1080p', maxBitrate),
+          midLayerFps,
+        ),
+      );
+    } else if (boundedHeight >= 800) {
+      simulcastLayers.push(
+        new VideoPreset(
+          p720.width,
+          p720.height,
+          getSimulcastExtraLayerBitrate('720p', maxBitrate),
+          midLayerFps,
+        ),
+      );
+    }
+  } else if (quality === '1440p') {
     if (boundedHeight >= 560) {
       simulcastLayers.push(
         new VideoPreset(
@@ -374,7 +414,8 @@ export function resolveLayerQualityForEncoding(params: {
   if (total <= 1) {
     return topQuality;
   }
-  const midTier: StreamQuality = topQuality === '1440p' ? '1080p' : '720p';
+  const midTier: StreamQuality =
+    topQuality === '1440p' || topQuality === '2160p' ? '1080p' : '720p';
   if (rid === 'q') {
     return '480p';
   }
@@ -399,8 +440,8 @@ export function resolveLayerFpsForEncoding(
   if (layerQuality === topQuality) {
     return requestedFps;
   }
-  // Keep 1080p mid-tier layer inside 2K (1440p) streams smooth up to 60 FPS
-  if (topQuality === '1440p' && layerQuality === '1080p') {
+  // Keep 1080p mid-tier layer inside 2K (1440p) or 4K (2160p) streams smooth up to 60 FPS
+  if ((topQuality === '1440p' || topQuality === '2160p') && layerQuality === '1080p') {
     return Math.min(requestedFps, 60) as StreamFps;
   }
   // Extra simulcast layers (720p inside 1080p, 480p inside 1080p/720p) are capped at 30 FPS
@@ -412,6 +453,8 @@ export function resolveBroadcastDegradationPreference(
   fps: StreamFps,
   options?: {
     preserveResolutionAt60Fps?: boolean;
+    /** True when Desktop user explicitly locked quality in Manual mode */
+    manualResolutionLock?: boolean;
     /** True when real network telemetry confirms severe bandwidth starvation */
     networkConstrained?: boolean;
     /** True when confirmed single-layer HW NVENC/AMF/QSV has headroom to lock 60 FPS gaming */
@@ -420,6 +463,11 @@ export function resolveBroadcastDegradationPreference(
 ): RTCDegradationPreference {
   // For 30 FPS desktop/content sharing, prioritize sharp resolution.
   if (fps < 60) {
+    return 'maintain-resolution';
+  }
+  // When Desktop user explicitly chose Manual quality mode and network is not severely
+  // starved, prevent Chromium WebRTC from silently downscaling below selected resolution.
+  if (options?.manualResolutionLock && !options?.networkConstrained) {
     return 'maintain-resolution';
   }
   // When severe network bandwidth congestion is measured, avoid collapsing resolution to
@@ -457,11 +505,13 @@ export async function enforceSenderEncodingPreset(
     nativeHeight: number | null;
     bitrateScale?: number;
     manualBitrateMbps?: number | null;
+    maxManualBitrateMbps?: number;
     scalabilityMode?: ScalabilityMode;
     performanceScaleStep?: PerformanceProtectionStep;
     disableExtraSimulcastLayers?: boolean;
     restoreExtraSimulcastLayers?: boolean;
     preserveResolutionAt60Fps?: boolean;
+    manualResolutionLock?: boolean;
     networkConstrained?: boolean;
     singleLayerConfirmedHardware?: boolean;
   },
@@ -473,11 +523,13 @@ export async function enforceSenderEncodingPreset(
     nativeHeight,
     bitrateScale = 1,
     manualBitrateMbps = null,
+    maxManualBitrateMbps = MAX_MANUAL_BITRATE_MBPS,
     scalabilityMode,
     performanceScaleStep = 1,
     disableExtraSimulcastLayers = false,
     restoreExtraSimulcastLayers = false,
     preserveResolutionAt60Fps = false,
+    manualResolutionLock = false,
     networkConstrained = false,
     singleLayerConfirmedHardware = false,
   } = params;
@@ -527,15 +579,18 @@ export async function enforceSenderEncodingPreset(
     nativeWidth: resolvedNativeWidth,
     nativeHeight: resolvedNativeHeight,
     manualBitrateMbps,
+    maxManualBitrateMbps,
   });
   const baseHeight = resolvedNativeHeight ?? plan.targetPreset.height;
   const targetDegradation = resolveBroadcastDegradationPreference(quality, fps, {
     preserveResolutionAt60Fps,
+    manualResolutionLock,
     networkConstrained,
     singleLayerConfirmedHardware,
   });
   const safePerfStep =
-    performanceScaleStep === 1.5 || performanceScaleStep === 2
+    !manualResolutionLock &&
+    (performanceScaleStep === 1.5 || performanceScaleStep === 2)
       ? performanceScaleStep
       : 1;
 
@@ -991,6 +1046,7 @@ export function buildAdaptiveCodecQueue(params: {
   roomEnabledCodecs?: Array<{ mime?: string }>;
   avoidCodecs?: ReadonlySet<VideoCodec>;
   localSupportOverride?: (codec: VideoCodec) => boolean;
+  preferredCodec?: DesktopCodecPreference;
 }): AdaptiveCodecCandidate[] {
   const {
     hwMode,
@@ -998,6 +1054,7 @@ export function buildAdaptiveCodecQueue(params: {
     roomEnabledCodecs,
     avoidCodecs,
     localSupportOverride,
+    preferredCodec = 'auto',
   } = params;
 
   const roomAllowed = new Set<VideoCodec>();
@@ -1039,6 +1096,31 @@ export function buildAdaptiveCodecQueue(params: {
 
   const isSoftwareGpu = caps?.gpu.isSoftwareRenderer ?? false;
 
+  // If the Desktop user explicitly selected a supported codec (and it is eligible),
+  // place it at the front of the queue while preserving automatic fallbacks behind it.
+  if (preferredCodec && preferredCodec !== 'auto' && isEligible(preferredCodec)) {
+    const prefDetail = getDetail(preferredCodec);
+    const prefConfirmedHw = Boolean(
+      hwMode !== 'disabled' &&
+        !isSoftwareGpu &&
+        prefDetail &&
+        prefDetail.senderSupported &&
+        prefDetail.encodeSupported === true &&
+        prefDetail.encodePowerEfficient === true,
+    );
+    pushCandidate({
+      codec: preferredCodec,
+      scalabilityMode: getPreferredSvcScalabilityMode(preferredCodec, caps),
+      expectedHardware: prefConfirmedHw,
+      reason:
+        hwMode === 'disabled' || isSoftwareGpu
+          ? 'software-safe'
+          : prefConfirmedHw
+            ? 'confirmed-hw'
+            : 'probe-hw',
+    });
+  }
+
   if (hwMode === 'disabled' || isSoftwareGpu) {
     pushCandidate({
       codec: 'vp8',
@@ -1057,7 +1139,7 @@ export function buildAdaptiveCodecQueue(params: {
   }
 
   // 1. Confirmed power-efficient HW codecs (smooth first, then non-smooth)
-  const hwPool: VideoCodec[] = ['h264', 'vp9', 'av1', 'vp8'];
+  const hwPool: VideoCodec[] = ['h264', 'vp9', 'av1', 'h265', 'vp8'];
   const confirmedHw = hwPool.filter((codec) => {
     const d = getDetail(codec);
     return (
@@ -1094,8 +1176,12 @@ export function buildAdaptiveCodecQueue(params: {
   // WITHOUT discarding them merely because MediaCapabilities returned powerEfficient: false.
   // Codecs reporting BOTH powerEfficient: false AND smooth: false (e.g. heavy CPU libaom)
   // defer to Step 4 behind multi-threaded VP8 software-safe.
-  const preferH264ProbeFirst = isNvidiaH264PrimaryGpu(caps?.gpu);
-  const baseProbeOrder: VideoCodec[] = ['h264', 'vp9', 'av1'];
+  const preferH264ProbeFirst =
+    isNvidiaH264PrimaryGpu(caps?.gpu) ||
+    (isAmdAmfGpu(caps?.gpu) && !isAmdRdna3Av1Gpu(caps?.gpu));
+  const baseProbeOrder: VideoCodec[] = isAmdRdna3Av1Gpu(caps?.gpu)
+    ? ['h264', 'av1', 'vp9']
+    : ['h264', 'vp9', 'av1'];
   const rankedProbe = [...baseProbeOrder]
     .filter((codec) => {
       const detail = getDetail(codec);
@@ -1109,9 +1195,9 @@ export function buildAdaptiveCodecQueue(params: {
       return true;
     })
     .sort((a, b) => {
-      // On NVIDIA GPUs whose NVENC accelerates H.264 (not VP9/AV1), probe H.264 first
-      // via real WebRTC getStats() without forcing it — AdaptiveEncoderSessionManager
-      // still demotes to VP8 software-safe if the browser actually runs slow OpenH264.
+      // On NVIDIA GPUs whose NVENC accelerates H.264 (not VP9/AV1), or AMD pre-RDNA3,
+      // probe H.264 first via real WebRTC getStats() without forcing it —
+      // AdaptiveEncoderSessionManager still demotes to VP8 software-safe if slow OpenH264 runs.
       if (preferH264ProbeFirst && (a === 'h264' || b === 'h264')) {
         return a === 'h264' ? -1 : 1;
       }
@@ -1145,7 +1231,7 @@ export function buildAdaptiveCodecQueue(params: {
   });
 
   // 4. Remaining eligible codecs if queue still has room-allowed alternatives (last-resort fallback)
-  for (const codec of ['h264', 'vp9', 'av1'] as VideoCodec[]) {
+  for (const codec of ['h264', 'vp9', 'av1', 'h265'] as VideoCodec[]) {
     pushCandidate({
       codec,
       scalabilityMode: getPreferredSvcScalabilityMode(codec, caps),
@@ -1185,8 +1271,15 @@ export function optimizePublishCodecPlan(params: {
   serverVersion?: string;
   avoidCodecs?: ReadonlySet<VideoCodec>;
   localSupportOverride?: (codec: VideoCodec) => boolean;
+  preferredCodec?: DesktopCodecPreference;
+  enableViewerBackupCodec?: boolean;
 }): PublishCodecPlan {
-  const { hwMode, caps } = params;
+  const {
+    hwMode,
+    caps,
+    preferredCodec = 'auto',
+    enableViewerBackupCodec = false,
+  } = params;
   const queue = buildAdaptiveCodecQueue(params);
   const chosen = queue[0] ?? {
     codec: 'vp8' as VideoCodec,
@@ -1194,14 +1287,28 @@ export function optimizePublishCodecPlan(params: {
     reason: 'software-safe' as const,
   };
 
+  // When Desktop publishes AV1, H.265/HEVC, or VP9 and backup codec is enabled,
+  // provide H.264/VP8 fallback via LiveKit backupCodec so Web/legacy viewers always decode cleanly.
+  const backupCodec: false | { codec: BackupVideoCodec } =
+    enableViewerBackupCodec &&
+    (chosen.codec === 'av1' || chosen.codec === 'h265' || chosen.codec === 'vp9')
+      ? { codec: 'h264' }
+      : false;
+
+  const preferredMissedNotice =
+    preferredCodec !== 'auto' && chosen.codec !== preferredCodec
+      ? `Codec ${preferredCodec.toUpperCase()} não está disponível neste ambiente/sala; usando ${chosen.codec.toUpperCase()}.`
+      : null;
+
   if (hwMode === 'disabled') {
     return {
       primaryCodec: chosen.codec,
-      backupCodec: false,
+      backupCodec,
       scalabilityMode: chosen.scalabilityMode,
       expectedHardware: false,
       fallbackToSoftware: false,
       notice:
+        preferredMissedNotice ??
         'Aceleração de hardware desativada nas configurações — usando codificação por software (VP8).',
     };
   }
@@ -1209,22 +1316,23 @@ export function optimizePublishCodecPlan(params: {
   if (chosen.reason === 'confirmed-hw') {
     return {
       primaryCodec: chosen.codec,
-      backupCodec: false,
+      backupCodec,
       scalabilityMode: chosen.scalabilityMode,
       expectedHardware: true,
       fallbackToSoftware: false,
-      notice: null,
+      notice: preferredMissedNotice,
     };
   }
 
   if (chosen.reason === 'probe-hw') {
     return {
       primaryCodec: chosen.codec,
-      backupCodec: false,
+      backupCodec,
       scalabilityMode: chosen.scalabilityMode,
       expectedHardware: false,
       fallbackToSoftware: false,
       notice:
+        preferredMissedNotice ??
         'Aceleração de hardware sem pré-confirmação definitiva; testando codificador real via WebRTC.',
     };
   }
@@ -1237,11 +1345,11 @@ export function optimizePublishCodecPlan(params: {
 
   return {
     primaryCodec: chosen.codec,
-    backupCodec: false,
+    backupCodec,
     scalabilityMode: chosen.scalabilityMode,
     expectedHardware: false,
     fallbackToSoftware: true,
-    notice: reason,
+    notice: preferredMissedNotice ?? reason,
   };
 }
 
@@ -2285,6 +2393,12 @@ export function getVisualUtilityCeilingBps(
   quality: StreamQuality,
   fps: StreamFps,
 ): number {
+  if (quality === '2160p') {
+    if (fps >= 120) return 72_000_000;
+    if (fps >= 90) return 56_000_000;
+    if (fps >= 60) return 42_000_000;
+    return 24_000_000;
+  }
   if (quality === '1440p') {
     if (fps >= 90) return 34_000_000;
     if (fps >= 60) return 26_000_000;
@@ -2328,6 +2442,8 @@ export class BroadcasterBitrateController {
   private lastEstimatedUploadBps: number | null = null;
   private lastSafeHeadroomBps: number | null = null;
 
+  private maxCustomBitrateMbps: number;
+
   constructor(
     private baseMaxBitrate: number,
     options?: {
@@ -2335,11 +2451,14 @@ export class BroadcasterBitrateController {
       fps?: StreamFps;
       manualBitrateMbps?: number | null;
       blackBoostConfig?: BlackBoostConfig;
+      maxCustomBitrateMbps?: number;
     },
   ) {
     this.quality = options?.quality ?? '1080p';
     this.fps = options?.fps ?? 60;
     this.manualBitrateMbps = options?.manualBitrateMbps ?? null;
+    this.maxCustomBitrateMbps =
+      options?.maxCustomBitrateMbps ?? MAX_MANUAL_BITRATE_MBPS;
     this.blackBoostConfig = options?.blackBoostConfig
       ? { ...options.blackBoostConfig }
       : { mode: 'balanced', customMaxMbps: 20 };
@@ -2493,7 +2612,7 @@ export class BroadcasterBitrateController {
     let modeCapBps: number;
     if (mode === 'custom') {
       const customMbps = Math.min(
-        MAX_MANUAL_BITRATE_MBPS,
+        this.maxCustomBitrateMbps,
         Math.max(3, Math.round(this.blackBoostConfig.customMaxMbps)),
       );
       modeCapBps = customMbps * 1_000_000;

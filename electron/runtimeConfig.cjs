@@ -355,28 +355,36 @@ function isAllowedOAuthExternalUrl(rawUrl) {
 /**
  * Extracts validated PKCE callback parameters from a Windows/macOS deep link:
  *   blackstream://app/auth/callback?code=...
+ *   blackstream://auth/callback?code=...
+ *   blackstream://app/?code=...
  */
 function parseDesktopOAuthCallbackUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
-  const trimmed = rawUrl.trim();
+  let trimmed = rawUrl.trim().replace(/^["']|["']$/g, '').trim();
+  if (trimmed.toLowerCase().startsWith('--url=')) {
+    trimmed = trimmed.slice('--url='.length).trim().replace(/^["']|["']$/g, '').trim();
+  }
   if (!trimmed.toLowerCase().startsWith(`${LOCAL_APP_SCHEME}://`)) {
     return null;
   }
   try {
     const parsed = new URL(trimmed);
-    if (
-      parsed.protocol.toLowerCase() !== `${LOCAL_APP_SCHEME}:` ||
-      parsed.host.toLowerCase() !== LOCAL_APP_HOST
-    ) {
+    if (parsed.protocol.toLowerCase() !== `${LOCAL_APP_SCHEME}:`) {
       return null;
     }
+    const host = parsed.host.toLowerCase();
     const cleanPath = parsed.pathname.replace(/\/+$/, '') || '/';
-    if (cleanPath !== '/auth/callback') {
+    const isValidCallbackTarget =
+      (host === LOCAL_APP_HOST &&
+        (cleanPath === '/auth/callback' || cleanPath === '/')) ||
+      (host === 'auth' && cleanPath === '/callback');
+    if (!isValidCallbackTarget) {
       return null;
     }
     const hashRaw = parsed.hash ? parsed.hash.replace(/^#/, '') : '';
     const hashParams = new URLSearchParams(hashRaw);
     const code = (parsed.searchParams.get('code') || '').trim();
+    const flowId = (parsed.searchParams.get('sb_flow_id') || '').trim();
     const error = (
       parsed.searchParams.get('error') ||
       hashParams.get('error') ||
@@ -390,9 +398,47 @@ function parseDesktopOAuthCallbackUrl(rawUrl) {
     if (!code && !error) {
       return null;
     }
-    return { code, error, errorDescription };
+    return { code, flowId, error, errorDescription };
   } catch {
     return null;
+  }
+}
+
+const DESKTOP_OAUTH_FOCUS_URL = `${LOCAL_APP_ORIGIN}/auth/focus`;
+
+/**
+ * Validates whether a Windows/macOS deep-link URL is an authorized focus/return
+ * link for BLACK STREAM Desktop (e.g. `blackstream://app/auth/focus`).
+ */
+function isDesktopFocusProtocolUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  let trimmed = rawUrl.trim().replace(/^["']|["']$/g, '').trim();
+  if (trimmed.toLowerCase().startsWith('--url=')) {
+    trimmed = trimmed.slice('--url='.length).trim().replace(/^["']|["']$/g, '').trim();
+  }
+  if (!trimmed.toLowerCase().startsWith(`${LOCAL_APP_SCHEME}://`)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol.toLowerCase() !== `${LOCAL_APP_SCHEME}:`) {
+      return false;
+    }
+    const host = parsed.host.toLowerCase();
+    const cleanPath = parsed.pathname.replace(/\/+$/, '') || '/';
+    if (host === LOCAL_APP_HOST) {
+      return (
+        cleanPath === '/auth/focus' ||
+        cleanPath === '/focus' ||
+        cleanPath === '/'
+      );
+    }
+    if (host === 'auth') {
+      return cleanPath === '/focus';
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -428,6 +474,7 @@ module.exports = {
   APP_NAME,
   APP_USER_MODEL_ID,
   DEFAULT_DEV_URL,
+  DESKTOP_OAUTH_FOCUS_URL,
   DESKTOP_RUNTIME_MANIFEST_FILENAME,
   LOCAL_APP_SCHEME,
   LOCAL_APP_HOST,
@@ -439,6 +486,7 @@ module.exports = {
   getMimeType,
   isAllowedNavigationUrl,
   isAllowedOAuthExternalUrl,
+  isDesktopFocusProtocolUrl,
   isOAuthProviderUrl,
   isSafeExternalUrl,
   parseDesktopOAuthCallbackUrl,

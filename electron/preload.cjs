@@ -33,9 +33,14 @@ function readPreloadApiBaseUrl() {
 }
 
 contextBridge.exposeInMainWorld('blackStreamDesktop', {
+  isElectronDesktop: true,
+  platform: process.platform,
+  isWindowsDesktop: process.platform === 'win32',
   isDesktopOverlaySupported: true,
   isDesktopOAuthSupported: true,
   isDesktopUpdaterSupported: true,
+  isDesktopTraySupported: true,
+  isDesktopPerformanceEngineSupported: process.platform === 'win32',
   apiBaseUrl: readPreloadApiBaseUrl(),
   registerOverlayShortcut: async (accelerator, onTrigger) => {
     ipcRenderer.removeAllListeners('blackstream:overlay-shortcut-triggered');
@@ -157,6 +162,18 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
   },
   getDesktopRuntimeInfo: () =>
     ipcRenderer.invoke('blackstream:get-runtime-info'),
+  getDesktopDiagnostics: () =>
+    ipcRenderer.invoke('blackstream:get-desktop-diagnostics'),
+  startDesktopOAuthSession: () =>
+    ipcRenderer.invoke('blackstream:start-desktop-oauth-session'),
+  cancelDesktopOAuthSession: () =>
+    ipcRenderer.invoke('blackstream:cancel-desktop-oauth-session'),
+  ackDesktopOAuthCallback: (code) =>
+    ipcRenderer.invoke('blackstream:ack-oauth-callback', code),
+  proxyDesktopApiFetch: (payload) =>
+    ipcRenderer.invoke('blackstream:proxy-api-fetch', payload),
+  clearDesktopApiCookies: () =>
+    ipcRenderer.invoke('blackstream:clear-desktop-api-cookies'),
   openExternalOAuthUrl: (url) =>
     ipcRenderer.invoke('blackstream:open-oauth-external', url),
   onDesktopOAuthCallback: (cb) => {
@@ -170,6 +187,8 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
       ipcRenderer.removeListener('blackstream:oauth-callback', listener);
     };
   },
+  consumePendingDesktopOAuthCallback: () =>
+    ipcRenderer.invoke('blackstream:consume-pending-oauth-callback'),
   getUpdaterState: () =>
     ipcRenderer.invoke('blackstream:updater-get-state'),
   checkForDesktopUpdates: () =>
@@ -189,6 +208,33 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
     ipcRenderer.on('blackstream:updater-state', listener);
     return () => {
       ipcRenderer.removeListener('blackstream:updater-state', listener);
+    };
+  },
+  getDesktopSettings: () =>
+    ipcRenderer.invoke('blackstream:get-desktop-settings'),
+  updateDesktopSettings: (patch) =>
+    ipcRenderer.invoke('blackstream:update-desktop-settings', patch),
+  getDesktopPerformanceTelemetry: () =>
+    ipcRenderer.invoke('blackstream:get-desktop-performance-telemetry'),
+  setDesktopCaptureEngine: (captureEngine) =>
+    ipcRenderer.invoke('blackstream:set-desktop-capture-engine', captureEngine),
+  openMainWindow: (targetView) => {
+    ipcRenderer.send('blackstream:open-main-window', targetView);
+  },
+  setDesktopLiveState: (isLive) => {
+    ipcRenderer.send('blackstream:set-live-state', Boolean(isLive));
+  },
+  copyTextToClipboard: (text) =>
+    ipcRenderer.invoke('blackstream:copy-text', text),
+  onDesktopShellCommand: (cb) => {
+    const listener = (_event, cmd) => {
+      if (typeof cb === 'function' && cmd && typeof cmd === 'object') {
+        cb(cmd);
+      }
+    };
+    ipcRenderer.on('blackstream:shell-command', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:shell-command', listener);
     };
   },
 });

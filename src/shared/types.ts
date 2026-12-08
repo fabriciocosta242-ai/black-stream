@@ -1,7 +1,21 @@
-export type StreamQuality = '480p' | '720p' | '1080p' | '1440p';
+export type StreamQuality = '480p' | '720p' | '1080p' | '1440p' | '2160p';
 export type StreamFps = 30 | 60 | 90 | 120;
 export type HardwareAccelerationMode = 'auto' | 'enabled' | 'disabled';
-export type SupportedVideoCodec = 'h264' | 'vp8' | 'vp9' | 'av1';
+export type SupportedVideoCodec = 'h264' | 'h265' | 'vp8' | 'vp9' | 'av1';
+export type DesktopCaptureEngine = 'wgc' | 'dxgi';
+export type DesktopPerformanceMode = 'auto' | 'manual';
+export type DesktopCodecPreference = 'auto' | 'h264' | 'h265' | 'vp9' | 'av1';
+
+export interface DesktopPerformanceProfile {
+  mode: DesktopPerformanceMode;
+  captureEngine: DesktopCaptureEngine;
+  preferredCodec: DesktopCodecPreference;
+  quality: StreamQuality;
+  fps: StreamFps;
+  bitrateMode: 'auto' | 'manual';
+  manualBitrateMbps: number;
+  hardwareAcceleration: HardwareAccelerationMode;
+}
 
 export interface QualityPresetConfig {
   label: StreamQuality;
@@ -15,6 +29,7 @@ export interface QualityPresetConfig {
 
 export const MIN_MANUAL_BITRATE_MBPS = 3;
 export const MAX_MANUAL_BITRATE_MBPS = 40;
+export const MAX_DESKTOP_MANUAL_BITRATE_MBPS = 80;
 
 export const QUALITY_PRESETS: Record<StreamQuality, QualityPresetConfig> = {
   '480p': {
@@ -53,10 +68,21 @@ export const QUALITY_PRESETS: Record<StreamQuality, QualityPresetConfig> = {
     bitrate90: 18_500_000,
     bitrate120: 24_000_000,
   },
+  '2160p': {
+    label: '2160p',
+    width: 3840,
+    height: 2160,
+    bitrate30: 16_000_000,
+    bitrate60: 28_000_000,
+    bitrate90: 38_000_000,
+    bitrate120: 50_000_000,
+  },
 };
 
 export function formatStreamQualityLabel(quality: StreamQuality): string {
-  return quality === '1440p' ? '2K' : quality;
+  if (quality === '2160p') return '4K';
+  if (quality === '1440p') return '2K';
+  return quality;
 }
 
 export type BlackBoostMode = 'economic' | 'balanced' | 'high' | 'custom';
@@ -112,13 +138,15 @@ export function resolveTargetBitrateBps(
   quality: StreamQuality,
   fps: StreamFps,
   manualBitrateMbps?: number | null,
+  maxManualBitrateMbps: number = MAX_MANUAL_BITRATE_MBPS,
 ): number {
   if (
     typeof manualBitrateMbps === 'number' &&
     Number.isFinite(manualBitrateMbps)
   ) {
+    const safeCap = Math.max(MIN_MANUAL_BITRATE_MBPS, Math.round(maxManualBitrateMbps));
     const clampedMbps = Math.min(
-      MAX_MANUAL_BITRATE_MBPS,
+      safeCap,
       Math.max(MIN_MANUAL_BITRATE_MBPS, Math.round(manualBitrateMbps)),
     );
     return clampedMbps * 1_000_000;
@@ -302,6 +330,14 @@ export interface ConfigStatus {
   hasTurnTls443?: boolean;
   turnSource?: TurnConfigSource;
   livekitStatus?: 'ok' | 'bandwidth-exceeded' | 'unavailable' | 'unconfigured' | 'unknown';
+  hasSupabaseAuthConfig?: boolean;
+}
+
+export interface DesktopAppSettings {
+  launchAtLogin: boolean;
+  startMinimized: boolean;
+  closeToTray: boolean;
+  minimizeToTray: boolean;
 }
 
 export interface StartStreamRequest {
@@ -329,6 +365,7 @@ export interface StartStreamResponse {
   accessCode?: string;
   inviteCode?: string;
   inviteExpiresAt?: number | null;
+  guestSessionToken?: string;
   transport?: StreamTransport;
   transportReason?: StreamTransportReason;
   p2p?: P2PSignalingBootstrap;
@@ -418,6 +455,7 @@ export interface JoinStreamResponse {
   wsUrl: string;
   token: string;
   viewerIdentity: string;
+  guestSessionToken?: string;
   transport?: StreamTransport;
   transportReason?: StreamTransportReason;
   p2p?: P2PSignalingBootstrap;

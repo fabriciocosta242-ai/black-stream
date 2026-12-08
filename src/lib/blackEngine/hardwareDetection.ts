@@ -82,6 +82,7 @@ const MATRIX_CODECS: SupportedVideoCodec[] = ['h264', 'vp9', 'av1', 'vp8'];
 
 const CODEC_MIME_PROBES: Record<SupportedVideoCodec, string> = {
   h264: 'video/mp4; codecs="avc1.640032"',
+  h265: 'video/mp4; codecs="hvc1.1.6.L120.B0"',
   vp9: 'video/webm; codecs="vp09.00.41.08"',
   av1: 'video/mp4; codecs="av01.0.08M.08"',
   vp8: 'video/webm; codecs="vp8"',
@@ -89,6 +90,7 @@ const CODEC_MIME_PROBES: Record<SupportedVideoCodec, string> = {
 
 const CODEC_WEBRTC_MIME: Record<SupportedVideoCodec, string> = {
   h264: 'video/H264',
+  h265: 'video/H265',
   vp9: 'video/VP9',
   av1: 'video/AV1',
   vp8: 'video/VP8',

@@ -61,13 +61,72 @@ function isSafeUuidOrId(value: string): boolean {
   return /^[a-zA-Z0-9_-]{4,128}$/.test(value);
 }
 
+interface PairLookupResult {
+  ok: boolean;
+  allowed: boolean;
+}
+
+interface FriendListLookupResult {
+  ok: boolean;
+  friendIds: Set<string>;
+}
+
+async function querySupabaseFriendshipPairWithToken(
+  cfg: { url: string; apiKey: string },
+  low: string,
+  high: string,
+  token: string,
+): Promise<PairLookupResult> {
+  const endpoint =
+    `${cfg.url}/rest/v1/friendships` +
+    `?select=user_a,user_b` +
+    `&user_a=eq.${encodeURIComponent(low)}` +
+    `&user_b=eq.${encodeURIComponent(high)}` +
+    `&limit=1`;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      let res: Response;
+      try {
+        res = await fetch(endpoint, {
+          method: 'GET',
+          headers: {
+            apikey: cfg.apiKey,
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (res.ok) {
+        const rows = (await res.json()) as unknown;
+        return { ok: true, allowed: Array.isArray(rows) && rows.length > 0 };
+      }
+      if ((res.status >= 500 || res.status === 429) && attempt === 0) {
+        continue;
+      }
+      return { ok: false, allowed: false };
+    } catch {
+      if (attempt === 0) continue;
+      return { ok: false, allowed: false };
+    }
+  }
+  return { ok: false, allowed: false };
+}
+
 async function querySupabaseFriendshipPair(
   userIdA: string,
   userIdB: string,
   callerSupabaseToken?: string,
-): Promise<boolean> {
+  fallbackSupabaseToken?: string,
+): Promise<PairLookupResult> {
   if (!isSafeUuidOrId(userIdA) || !isSafeUuidOrId(userIdB)) {
-    return false;
+    return { ok: true, allowed: false };
   }
   const [low, high] = userIdA < userIdB ? [userIdA, userIdB] : [userIdB, userIdA];
 
@@ -82,61 +141,51 @@ async function querySupabaseFriendshipPair(
         .eq('user_b', high)
         .limit(1);
       if (error) {
-        return false;
+        return { ok: false, allowed: false };
       }
-      return Array.isArray(data) && data.length > 0;
+      return { ok: true, allowed: Array.isArray(data) && data.length > 0 };
     } catch {
-      return false;
+      return { ok: false, allowed: false };
     }
   }
 
   // Fallback path when privileged service client is absent:
-  // Query PostgREST using the caller's already-verified Supabase Bearer JWT.
+  // Query PostgREST using the caller's (or active stream host's) already-verified Supabase Bearer JWT.
   // Existing RLS policy `friendships_select_participant` allows auth.uid() = user_a or user_b.
   const cfg = getSupabaseRestConfig();
-  if (!cfg || !callerSupabaseToken) {
-    return false;
+  if (!cfg) {
+    return { ok: false, allowed: false };
   }
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    let res: Response;
-    try {
-      const endpoint =
-        `${cfg.url}/rest/v1/friendships` +
-        `?select=user_a,user_b` +
-        `&user_a=eq.${encodeURIComponent(low)}` +
-        `&user_b=eq.${encodeURIComponent(high)}` +
-        `&limit=1`;
-      res = await fetch(endpoint, {
-        method: 'GET',
-        headers: {
-          apikey: cfg.apiKey,
-          Authorization: `Bearer ${callerSupabaseToken}`,
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
+  const candidateTokens: string[] = [];
+  if (callerSupabaseToken && callerSupabaseToken.trim()) {
+    candidateTokens.push(callerSupabaseToken.trim());
+  }
+  if (
+    fallbackSupabaseToken &&
+    fallbackSupabaseToken.trim() &&
+    fallbackSupabaseToken.trim() !== callerSupabaseToken?.trim()
+  ) {
+    candidateTokens.push(fallbackSupabaseToken.trim());
+  }
+
+  for (const token of candidateTokens) {
+    const res = await querySupabaseFriendshipPairWithToken(cfg, low, high, token);
+    if (res.ok) {
+      return res;
     }
-
-    if (!res.ok) return false;
-    const rows = (await res.json()) as unknown;
-    return Array.isArray(rows) && rows.length > 0;
-  } catch {
-    return false;
   }
+
+  return { ok: false, allowed: false };
 }
 
 async function querySupabaseFriendIds(
   userId: string,
   callerSupabaseToken?: string,
-): Promise<Set<string>> {
+): Promise<FriendListLookupResult> {
   const result = new Set<string>();
   if (!isSafeUuidOrId(userId)) {
-    return result;
+    return { ok: true, friendIds: result };
   }
 
   const svc = getSupabaseServiceClient();
@@ -147,7 +196,7 @@ async function querySupabaseFriendIds(
         .select('user_a, user_b')
         .or(`user_a.eq.${userId},user_b.eq.${userId}`);
       if (error || !Array.isArray(data)) {
-        return result;
+        return { ok: false, friendIds: result };
       }
       for (const row of data as Array<{ user_a?: string; user_b?: string }>) {
         if (row.user_a === userId && typeof row.user_b === 'string') {
@@ -156,51 +205,61 @@ async function querySupabaseFriendIds(
           result.add(row.user_a);
         }
       }
-      return result;
+      return { ok: true, friendIds: result };
     } catch {
-      return result;
+      return { ok: false, friendIds: result };
     }
   }
 
   const cfg = getSupabaseRestConfig();
   if (!cfg || !callerSupabaseToken) {
-    return result;
+    return { ok: false, friendIds: result };
   }
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    let res: Response;
+  const orExpr = encodeURIComponent(`(user_a.eq.${userId},user_b.eq.${userId})`);
+  const endpoint = `${cfg.url}/rest/v1/friendships?select=user_a,user_b&or=${orExpr}`;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const orExpr = encodeURIComponent(`(user_a.eq.${userId},user_b.eq.${userId})`);
-      const endpoint = `${cfg.url}/rest/v1/friendships?select=user_a,user_b&or=${orExpr}`;
-      res = await fetch(endpoint, {
-        method: 'GET',
-        headers: {
-          apikey: cfg.apiKey,
-          Authorization: `Bearer ${callerSupabaseToken}`,
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (!res.ok) return result;
-    const rows = (await res.json()) as unknown;
-    if (!Array.isArray(rows)) return result;
-    for (const row of rows as Array<{ user_a?: string; user_b?: string }>) {
-      if (row.user_a === userId && typeof row.user_b === 'string') {
-        result.add(row.user_b);
-      } else if (row.user_b === userId && typeof row.user_a === 'string') {
-        result.add(row.user_a);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      let res: Response;
+      try {
+        res = await fetch(endpoint, {
+          method: 'GET',
+          headers: {
+            apikey: cfg.apiKey,
+            Authorization: `Bearer ${callerSupabaseToken}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
       }
+
+      if (res.ok) {
+        const rows = (await res.json()) as unknown;
+        if (!Array.isArray(rows)) return { ok: false, friendIds: result };
+        for (const row of rows as Array<{ user_a?: string; user_b?: string }>) {
+          if (row.user_a === userId && typeof row.user_b === 'string') {
+            result.add(row.user_b);
+          } else if (row.user_b === userId && typeof row.user_a === 'string') {
+            result.add(row.user_a);
+          }
+        }
+        return { ok: true, friendIds: result };
+      }
+      if ((res.status >= 500 || res.status === 429) && attempt === 0) {
+        continue;
+      }
+      return { ok: false, friendIds: result };
+    } catch {
+      if (attempt === 0) continue;
+      return { ok: false, friendIds: result };
     }
-    return result;
-  } catch {
-    return result;
   }
+  return { ok: false, friendIds: result };
 }
 
 /**
@@ -212,7 +271,7 @@ export async function canUserAccessHostStream(
   viewerAuth: RequestAuthContext,
   hostUserId: string,
   accountStore: AccountStore,
-  options?: { bypassCache?: boolean },
+  options?: { bypassCache?: boolean; fallbackSupabaseToken?: string },
 ): Promise<boolean> {
   if (!viewerAuth?.userId || !hostUserId) return false;
   if (viewerAuth.userId === hostUserId) return true;
@@ -240,16 +299,20 @@ export async function canUserAccessHostStream(
     }
   }
 
-  const allowed = await querySupabaseFriendshipPair(
+  const lookup = await querySupabaseFriendshipPair(
     viewerAuth.userId,
     hostUserId,
     viewerAuth.supabaseToken,
+    options?.fallbackSupabaseToken,
   );
-  pairCache.set(pairKey, {
-    allowed,
-    expiresAt: Date.now() + PAIR_CACHE_TTL_MS,
-  });
-  return allowed;
+  // Only cache authoritative responses — never poison the cache with transient lookup failures.
+  if (lookup.ok) {
+    pairCache.set(pairKey, {
+      allowed: lookup.allowed,
+      expiresAt: Date.now() + PAIR_CACHE_TTL_MS,
+    });
+  }
+  return lookup.allowed;
 }
 
 /**
@@ -264,6 +327,7 @@ export async function areUsersAcceptedFriendsServerSide(
   options?: {
     bypassCache?: boolean;
     supabaseToken?: string;
+    fallbackSupabaseToken?: string;
   },
 ): Promise<boolean> {
   if (!userIdA || !userIdB) return false;
@@ -291,16 +355,45 @@ export async function areUsersAcceptedFriendsServerSide(
     }
   }
 
-  const allowed = await querySupabaseFriendshipPair(
+  const lookup = await querySupabaseFriendshipPair(
     userIdA,
     userIdB,
     options?.supabaseToken,
+    options?.fallbackSupabaseToken,
   );
-  pairCache.set(pairKey, {
-    allowed,
-    expiresAt: Date.now() + PAIR_CACHE_TTL_MS,
-  });
-  return allowed;
+  if (lookup.ok) {
+    pairCache.set(pairKey, {
+      allowed: lookup.allowed,
+      expiresAt: Date.now() + PAIR_CACHE_TTL_MS,
+    });
+  }
+  return lookup.allowed;
+}
+
+/**
+ * Returns the complete set of accepted friend userIds for `auth.userId` along
+ * with whether the authoritative lookup succeeded (`ok`).
+ */
+export async function getAcceptedFriendIdsForUserWithStatus(
+  auth: RequestAuthContext,
+  accountStore: AccountStore,
+): Promise<FriendListLookupResult> {
+  if (!auth?.userId) return { ok: true, friendIds: new Set<string>() };
+
+  if (friendListVerifierOverride) {
+    try {
+      const list = await friendListVerifierOverride(auth.userId);
+      return { ok: true, friendIds: new Set(Array.isArray(list) ? list : []) };
+    } catch {
+      return { ok: false, friendIds: new Set<string>() };
+    }
+  }
+
+  if (auth.source === 'local') {
+    return { ok: true, friendIds: new Set(accountStore.getFriendIds(auth.userId)) };
+  }
+
+  return querySupabaseFriendIds(auth.userId, auth.supabaseToken);
 }
 
 /**
@@ -311,20 +404,9 @@ export async function getAcceptedFriendIdsForUser(
   auth: RequestAuthContext,
   accountStore: AccountStore,
 ): Promise<Set<string>> {
-  if (!auth?.userId) return new Set<string>();
-
-  if (friendListVerifierOverride) {
-    try {
-      const list = await friendListVerifierOverride(auth.userId);
-      return new Set(Array.isArray(list) ? list : []);
-    } catch {
-      return new Set<string>();
-    }
-  }
-
-  if (auth.source === 'local') {
-    return new Set(accountStore.getFriendIds(auth.userId));
-  }
-
-  return querySupabaseFriendIds(auth.userId, auth.supabaseToken);
+  const { friendIds } = await getAcceptedFriendIdsForUserWithStatus(
+    auth,
+    accountStore,
+  );
+  return friendIds;
 }

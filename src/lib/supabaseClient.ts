@@ -193,12 +193,55 @@ export function isSupabaseKeepSignedIn(): boolean {
   }
 }
 
+export function isSupabasePkceStorageKey(key: string): boolean {
+  if (!key || !key.startsWith('sb-')) return false;
+  return (
+    key.endsWith('-code-verifier') ||
+    key.includes('-code-verifier-')
+  );
+}
+
+export function clearLocalSupabaseAuthTokens(options?: {
+  includePkceVerifiers?: boolean;
+}): void {
+  if (typeof window === 'undefined') return;
+  const includePkce = Boolean(options?.includePkceVerifiers);
+  const storages: Storage[] = [];
+  try {
+    storages.push(window.localStorage);
+  } catch {
+    // ignore
+  }
+  try {
+    storages.push(window.sessionStorage);
+  } catch {
+    // ignore
+  }
+  for (const storage of storages) {
+    try {
+      for (let i = storage.length - 1; i >= 0; i -= 1) {
+        const key = storage.key(i);
+        if (!key || !key.startsWith('sb-')) continue;
+        const isAuthToken = key.endsWith('-auth-token');
+        const isPkce = isSupabasePkceStorageKey(key);
+        if (isAuthToken || (includePkce && isPkce)) {
+          storage.removeItem(key);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
 export function setSupabaseSessionPersistence(keepSignedIn: boolean): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(KEEP_SIGNED_IN_KEY, keepSignedIn ? '1' : '0');
 
-    // Migrate existing sb-* auth token between sessionStorage and localStorage cleanly
+    // Migrate existing sb-* auth token between sessionStorage and localStorage cleanly.
+    // PKCE verifier keys ALWAYS stay in localStorage so OAuth redirects / Electron deep links
+    // never lose their verifier when keepSignedIn is toggled.
     const source = keepSignedIn ? window.sessionStorage : window.localStorage;
     const target = keepSignedIn ? window.localStorage : window.sessionStorage;
     for (let i = source.length - 1; i >= 0; i -= 1) {
@@ -221,6 +264,12 @@ function createDynamicAuthStorage() {
     getItem(key: string): string | null {
       if (typeof window === 'undefined') return null;
       try {
+        if (isSupabasePkceStorageKey(key)) {
+          return (
+            window.localStorage.getItem(key) ??
+            window.sessionStorage.getItem(key)
+          );
+        }
         const preferLocal = isSupabaseKeepSignedIn();
         const primary = preferLocal ? window.localStorage : window.sessionStorage;
         const secondary = preferLocal ? window.sessionStorage : window.localStorage;
@@ -232,6 +281,11 @@ function createDynamicAuthStorage() {
     setItem(key: string, value: string): void {
       if (typeof window === 'undefined') return;
       try {
+        if (isSupabasePkceStorageKey(key)) {
+          window.localStorage.setItem(key, value);
+          window.sessionStorage.removeItem(key);
+          return;
+        }
         const preferLocal = isSupabaseKeepSignedIn();
         const primary = preferLocal ? window.localStorage : window.sessionStorage;
         const secondary = preferLocal ? window.sessionStorage : window.localStorage;
@@ -251,6 +305,21 @@ function createDynamicAuthStorage() {
       }
     },
   };
+}
+
+function hasPendingOAuthCodeInCurrentUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const parsed = new URL(window.location.href);
+    const code = (parsed.searchParams.get('code') || '').trim();
+    const isRecovery =
+      parsed.searchParams.get('recovery') === '1' ||
+      new URLSearchParams((parsed.hash || '').replace(/^#/, '')).get('type') ===
+        'recovery';
+    return Boolean(code && !isRecovery);
+  } catch {
+    return false;
+  }
 }
 
 let cachedClient: SupabaseClient | null = null;
@@ -285,7 +354,10 @@ export function getSupabaseClient(): SupabaseClient | null {
     auth: {
       persistSession: true,
       autoRefreshToken: true,
-      detectSessionInUrl: true,
+      // Avoid racing GoTrueClient.initialize() against supabaseCompleteOAuthCallbackFromUrl()
+      // on PKCE ?code= redirects (which previously burned the verifier or kept an older ADM session).
+      // Keep detectSessionInUrl enabled for recovery hash links (#type=recovery).
+      detectSessionInUrl: !hasPendingOAuthCodeInCurrentUrl(),
       flowType: 'pkce',
       storage: createDynamicAuthStorage(),
     },
@@ -334,6 +406,16 @@ export async function ensureFreshSupabaseSession(
             refreshedResult = await client.auth.refreshSession({
               refresh_token: baseSession.refresh_token,
             });
+          }
+          // One brief retry for Desktop cold-start transient network readiness when token is expired
+          if (
+            (refreshedResult.error || !refreshedResult.data?.session) &&
+            baseSession.refresh_token &&
+            rawExpiresAt > 0 &&
+            rawExpiresAt <= nowSeconds
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            refreshedResult = await client.auth.refreshSession();
           }
           if (!refreshedResult.error && refreshedResult.data?.session) {
             return refreshedResult.data.session;

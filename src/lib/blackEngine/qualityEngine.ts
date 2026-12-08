@@ -69,6 +69,7 @@ export interface SmartBitrateRecommendation {
 
 const CODEC_EFFICIENCY_MULTIPLIER: Record<SupportedVideoCodec, number> = {
   av1: 0.78,
+  h265: 0.85,
   vp9: 0.88,
   h264: 1.0,
   vp8: 1.12,

@@ -57,6 +57,7 @@ export interface ShortcutActionDefinition {
   description: string;
   defaultBinding: ShortcutBinding;
   supportsGlobalDesktop: boolean;
+  desktopOnly?: boolean;
   desktopScopeNote: string;
   browserScopeNote: string;
 }
@@ -85,7 +86,7 @@ export const SHORTCUT_CATEGORIES: ShortcutCategoryMeta[] = [
     id: 'transmissao',
     label: 'Transmissão',
     description:
-      'Inicie, encerre com confirmação, troque fontes, silencie o áudio enviado e controle o painel flutuante.',
+      'Inicie, encerre com confirmação, troque fontes e silencie o áudio enviado durante a live.',
   },
   {
     id: 'navegacao',
@@ -202,7 +203,8 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
       'Alterna o player compacto flutuante sem interromper áudio ou conexão WebRTC.',
     defaultBinding: createDefaultBinding('KeyI', 'i'),
     supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop (funciona sobre jogos)',
+    desktopScopeNote:
+      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
     browserScopeNote: 'Somente com a aba/Mini Black em foco no navegador',
   },
   {
@@ -213,7 +215,8 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
       'Sai do Mini Black e restaura o player principal preservando a transmissão ao vivo.',
     defaultBinding: createDefaultBinding('KeyI', 'i', { shiftKey: true }),
     supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop (funciona sobre jogos)',
+    desktopScopeNote:
+      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
     browserScopeNote: 'Somente com a aba/Mini Black em foco no navegador',
   },
   {
@@ -224,7 +227,8 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
       'Pausa ou retoma a reprodução local do player sem desconectar da sala.',
     defaultBinding: createDefaultBinding('KeyP', 'p'),
     supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop (funciona em segundo plano)',
+    desktopScopeNote:
+      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
     browserScopeNote: 'Somente com a janela do navegador em foco',
   },
   {
@@ -235,7 +239,8 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
       'Silencia ou ativa o áudio local da transmissão assistida (e desbloqueia som se necessário).',
     defaultBinding: createDefaultBinding('KeyM', 'm'),
     supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop (funciona em segundo plano)',
+    desktopScopeNote:
+      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
     browserScopeNote: 'Somente com a aba em foco no navegador',
   },
   {
@@ -287,13 +292,14 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
   {
     id: 'floatingPanelToggle',
     category: 'transmissao',
-    label: 'Abrir ou fechar o painel flutuante',
+    label: 'Abrir ou fechar o Mini Painel flutuante (F10)',
     description:
-      'Abre ou fecha o painel flutuante rápido (sempre visível sobre jogos no modo Desktop).',
+      'Abre ou fecha o Mini Painel flutuante global sobre jogos e outros aplicativos no Windows.',
     defaultBinding: createDefaultBinding('F10', 'F10'),
     supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop (sobre jogos sem roubar foco)',
-    browserScopeNote: 'Aba ou PiP em foco no navegador',
+    desktopOnly: true,
+    desktopScopeNote: 'Global no Desktop Windows (sobre jogos sem roubar foco)',
+    browserScopeNote: 'Exclusivo do aplicativo Windows',
   },
   {
     id: 'broadcastPanelToggle',
@@ -1058,6 +1064,24 @@ export function resetSingleShortcutInMap(
   };
 }
 
+export function isSafeDesktopGlobalBinding(binding: ShortcutBinding): boolean {
+  if (!binding || !binding.enabled) return false;
+  if (isDangerousSystemShortcut(binding).dangerous) return false;
+
+  const isFnKey =
+    /^F([1-9]|1[0-9]|2[0-4])$/i.test(binding.code) ||
+    /^F([1-9]|1[0-9]|2[0-4])$/i.test(binding.key);
+  const hasPrimaryModifier = Boolean(binding.ctrlKey || binding.altKey);
+
+  // Never register bare printable keys (I, P, M, etc.) or Shift+<non-F-key>
+  // globally on Windows so system-wide typing is never hijacked.
+  if (!isFnKey && !hasPrimaryModifier) {
+    return false;
+  }
+
+  return true;
+}
+
 export function getEnabledDesktopGlobalShortcuts(
   map: ShortcutMap,
 ): Array<{ id: ShortcutActionId; accelerator: string; label: string }> {
@@ -1070,6 +1094,7 @@ export function getEnabledDesktopGlobalShortcuts(
     if (!def.supportsGlobalDesktop) continue;
     const binding = map[def.id];
     if (!binding || !binding.enabled) continue;
+    if (!isSafeDesktopGlobalBinding(binding)) continue;
     list.push({
       id: def.id,
       accelerator: toElectronAcceleratorFromBinding(binding),
@@ -1077,6 +1102,18 @@ export function getEnabledDesktopGlobalShortcuts(
     });
   }
   return list;
+}
+
+export function getVisibleShortcutDefinitions(
+  categoryId?: ShortcutCategoryId,
+  options?: { isDesktop?: boolean },
+): ShortcutActionDefinition[] {
+  const isDesktop = Boolean(options?.isDesktop);
+  return SHORTCUT_DEFINITIONS.filter((def) => {
+    if (categoryId && def.category !== categoryId) return false;
+    if (def.desktopOnly && !isDesktop) return false;
+    return true;
+  });
 }
 
 export function findMatchingShortcutsInMap(
@@ -1093,3 +1130,4 @@ export function findMatchingShortcutsInMap(
   }
   return matched;
 }
+

@@ -9,7 +9,9 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { AdminPanelSection } from '../components/AdminPanelSection';
+import { DesktopPerformancePanel } from '../components/DesktopPerformancePanel';
 import { DesktopUpdatesSettingsCard } from '../components/DesktopUpdatesSettingsCard';
+import { DesktopWindowsSettingsCard } from '../components/DesktopWindowsSettingsCard';
 import { ShortcutsSettingsPanel } from '../components/ShortcutsSettingsPanel';
 import {
   fetchUserSessions,
@@ -25,6 +27,7 @@ import {
   DEFAULT_MINI_BLACK_HOTKEY,
   type OverlayHotkeyConfig,
 } from '../lib/overlayHotkey';
+import { getPlatformCapabilities } from '../lib/platform';
 import { DEFAULT_BLACK_BOOST_CONFIG } from '../lib/preferences';
 import {
   createDefaultShortcutMap,
@@ -621,7 +624,22 @@ export function SettingsView({
         </section>
       )}
 
-      <DesktopUpdatesSettingsCard />
+      {getPlatformCapabilities().supportsDesktopPerformanceEngine && (
+        <DesktopPerformancePanel
+          hwCapabilities={capabilities}
+          hwMode={mode}
+          onChangeHardwareMode={onChangeMode}
+        />
+      )}
+
+      {(getPlatformCapabilities().supportsSystemTray ||
+        getPlatformCapabilities().supportsLaunchAtLogin) && (
+        <DesktopWindowsSettingsCard />
+      )}
+
+      {getPlatformCapabilities().supportsDesktopAutoUpdater && (
+        <DesktopUpdatesSettingsCard />
+      )}
 
       <AdminPanelSection
         user={user}

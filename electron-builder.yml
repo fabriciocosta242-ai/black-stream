@@ -41,6 +41,7 @@ files:
       - "**/*.cjs"
       - "assets/icon.ico"
       - "assets/icon.png"
+      - "!nsis/**/*"
       - "!**/*.test.*"
   - package.json
   - "!node_modules/**/*"
@@ -81,6 +82,7 @@ win:
   verifyUpdateCodeSignature: true
 
 nsis:
+  include: electron/nsis/installer.nsh
   oneClick: false
   perMachine: false
   allowElevation: true

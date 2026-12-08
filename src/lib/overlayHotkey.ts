@@ -16,6 +16,7 @@ export interface ShortcutRegistrationResult {
 
 export interface ElectronOverlaySyncState {
   live: boolean;
+  connecting?: boolean;
   title?: string;
   quality?: string;
   supportedQualities?: string[];
@@ -26,6 +27,14 @@ export interface ElectronOverlaySyncState {
   outgoingAudioVolume?: number;
   hotkeyLabel?: string;
   confirmingStop?: boolean;
+  isAuthenticated?: boolean;
+  userName?: string | null;
+  selectedMode?: 'friends' | 'guest-private';
+  activeMode?: 'friends' | 'guest-private';
+  inviteCode?: string | null;
+  viewerCount?: number;
+  audioNotice?: string | null;
+  statusMessage?: string | null;
 }
 
 export interface ElectronMiniBlackSyncState {
@@ -69,6 +78,9 @@ export interface DesktopThumbnailsBatchResult {
 }
 
 export interface BlackStreamDesktopBridge {
+  isElectronDesktop?: boolean;
+  platform?: string;
+  isWindowsDesktop?: boolean;
   isDesktopOverlaySupported?: boolean;
   registerOverlayShortcut?: (
     accelerator: string,
@@ -133,6 +145,8 @@ export interface BlackStreamDesktopBridge {
   ) => () => void;
   isDesktopOAuthSupported?: boolean;
   isDesktopUpdaterSupported?: boolean;
+  isDesktopTraySupported?: boolean;
+  isDesktopPerformanceEngineSupported?: boolean;
   apiBaseUrl?: string | null;
   getDesktopRuntimeInfo?: () => Promise<{
     appName: string;
@@ -143,16 +157,47 @@ export interface BlackStreamDesktopBridge {
     apiBaseUrl: string | null;
     isUpdaterSupported?: boolean;
   }>;
+  startDesktopOAuthSession?: () => Promise<{
+    ok: boolean;
+    redirectTo?: string;
+    port?: number | null;
+    mode?: 'loopback' | 'protocol';
+    error?: string;
+  }>;
+  cancelDesktopOAuthSession?: () => Promise<{ ok: boolean }>;
+  ackDesktopOAuthCallback?: (code?: string) => Promise<{ ok: boolean }>;
+  proxyDesktopApiFetch?: (payload: {
+    path: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+  }) => Promise<{
+    ok: boolean;
+    status: number;
+    statusText: string;
+    headers: Array<[string, string]>;
+    bodyText: string;
+  }>;
+  clearDesktopApiCookies?: () => Promise<{ ok: boolean }>;
   openExternalOAuthUrl?: (
     url: string,
   ) => Promise<{ ok: boolean; error?: string }>;
   onDesktopOAuthCallback?: (
     cb: (payload: {
       code?: string;
+      flowId?: string;
       error?: string;
       errorDescription?: string;
+      source?: string;
     }) => void,
   ) => () => void;
+  consumePendingDesktopOAuthCallback?: () => Promise<{
+    code?: string;
+    flowId?: string;
+    error?: string;
+    errorDescription?: string;
+    source?: string;
+  } | null>;
   getUpdaterState?: () => Promise<DesktopUpdaterState>;
   checkForDesktopUpdates?: () => Promise<DesktopUpdaterActionResult>;
   downloadDesktopUpdate?: () => Promise<DesktopUpdaterActionResult>;
@@ -160,6 +205,49 @@ export interface BlackStreamDesktopBridge {
   installDesktopUpdateAndRestart?: () => Promise<DesktopUpdaterActionResult>;
   onDesktopUpdaterState?: (
     cb: (state: DesktopUpdaterState) => void,
+  ) => () => void;
+  getDesktopSettings?: () => Promise<{
+    settings: {
+      launchAtLogin: boolean;
+      startMinimized: boolean;
+      closeToTray: boolean;
+      minimizeToTray: boolean;
+    };
+    supportsLoginItem: boolean;
+    isPackaged: boolean;
+    platform: string;
+  }>;
+  updateDesktopSettings?: (patch: {
+    launchAtLogin?: boolean;
+    startMinimized?: boolean;
+    closeToTray?: boolean;
+    minimizeToTray?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    settings: {
+      launchAtLogin: boolean;
+      startMinimized: boolean;
+      closeToTray: boolean;
+      minimizeToTray: boolean;
+    };
+    supportsLoginItem: boolean;
+    isPackaged: boolean;
+    loginItemApplied?: boolean;
+    error?: string | null;
+  }>;
+  getDesktopPerformanceTelemetry?: () => Promise<DesktopSystemTelemetryPayload>;
+  setDesktopCaptureEngine?: (captureEngine: 'wgc' | 'dxgi') => Promise<{
+    ok: boolean;
+    configured: 'wgc' | 'dxgi';
+    activeAtLaunch: 'wgc' | 'dxgi';
+    activeBackendLabel: string;
+    requiresRestart: boolean;
+  }>;
+  openMainWindow?: (targetView?: string) => void;
+  setDesktopLiveState?: (isLive: boolean) => void;
+  copyTextToClipboard?: (text: string) => Promise<{ ok: boolean }>;
+  onDesktopShellCommand?: (
+    cb: (cmd: { type: string; view?: string; payload?: unknown }) => void,
   ) => () => void;
 }
 
@@ -201,6 +289,58 @@ export interface DesktopUpdaterActionResult {
   ok: boolean;
   state: DesktopUpdaterState;
   error?: string;
+}
+
+export interface DesktopSystemTelemetryPayload {
+  collectedAt: number;
+  platform: string;
+  isWindowsDesktop: boolean;
+  electronVersion: string | null;
+  chromiumVersion: string | null;
+  captureEngine: {
+    configured: 'wgc' | 'dxgi';
+    activeAtLaunch: 'wgc' | 'dxgi';
+    activeBackendLabel: string;
+    requiresRestart: boolean;
+  };
+  gpu: {
+    vendor: 'amd' | 'nvidia' | 'intel' | 'apple' | 'unknown';
+    renderer: string;
+    driverVersion: string | null;
+    hardwareEncoderFamily: string;
+    videoEncodeStatus: string;
+    videoDecodeStatus: string;
+    hardwareEncodeAvailable: boolean;
+    supportsAv1HardwareHint: boolean;
+    supportsHevcHardwareHint: boolean;
+    gpuCount: number;
+  };
+  displays: {
+    count: number;
+    maxWidth: number;
+    maxHeight: number;
+    maxRefreshRateHz: number;
+    items: Array<{
+      id: string;
+      label: string;
+      width: number;
+      height: number;
+      scaleFactor: number;
+      refreshRateHz: number;
+      internal: boolean;
+    }>;
+  };
+  cpu: {
+    model: string;
+    cores: number;
+    appCpuPercent: number;
+    gpuProcessCpuPercent: number;
+    browserProcessCpuPercent: number;
+    rendererProcessCpuPercent: number;
+    memoryWorkingSetMb: number;
+    totalMemoryGb: number;
+    freeMemoryGb: number;
+  };
 }
 
 declare global {

@@ -130,10 +130,10 @@ export const StreamsView = memo(function StreamsView({
         <div className="flex items-center gap-2 sm:shrink-0">
           <input
             type="text"
-            maxLength={20}
+            maxLength={24}
             value={accessCode}
             onChange={(e) => {
-              setAccessCode(e.target.value.toUpperCase());
+              setAccessCode(e.target.value);
               if (errorMsg) setErrorMsg(null);
             }}
             placeholder="Código de convite"
