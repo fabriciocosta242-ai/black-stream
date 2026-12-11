@@ -179,7 +179,7 @@
 
           var stored = readStoredRecord();
           var src = stored.prefs;
-          var accentPreset =
+          var rawAccentPreset =
             src.accentPreset !== undefined
               ? src.accentPreset
               : typeof src.accent === 'string'
@@ -187,6 +187,10 @@
                 : typeof src.themePreset === 'string'
                   ? src.themePreset
                   : 'red';
+          var accentPreset =
+            rawAccentPreset === 'custom' || ACCENTS[rawAccentPreset]
+              ? rawAccentPreset
+              : 'red';
           var customAccentHex = normHex(
             src.customAccentHex !== undefined ? src.customAccentHex : src.accentColor,
             '#DC2626',
@@ -202,12 +206,16 @@
           }
           var accentRgb = hexToRgb(accentHex).join(', ');
 
-          var bgPreset =
+          var rawBgPreset =
             src.backgroundPreset !== undefined
               ? src.backgroundPreset
               : typeof src.background === 'string'
                 ? src.background
                 : 'black';
+          var bgPreset =
+            rawBgPreset === 'image' || BGS[rawBgPreset]
+              ? rawBgPreset
+              : 'black';
           var rawBgRef =
             src.backgroundImageDataUrl !== undefined
               ? src.backgroundImageDataUrl
@@ -215,9 +223,14 @@
                 ? src.backgroundImage
                 : src.backgroundImageUrl;
           var hasValidBgRef = typeof rawBgRef === 'string' && rawBgRef.trim().length > 0;
+          var effectiveBgPreset =
+            bgPreset === 'image' && !hasValidBgRef ? 'black' : bgPreset;
           var hasCustomBg =
-            (bgPreset === 'image' && hasValidBgRef) || stored.hasCustomBgFlag;
-          var bgSpec = bgPreset === 'image' ? BGS.black : BGS[bgPreset] || BGS.black;
+            (effectiveBgPreset === 'image' && hasValidBgRef) || stored.hasCustomBgFlag;
+          var bgSpec =
+            effectiveBgPreset === 'image'
+              ? BGS.black
+              : BGS[effectiveBgPreset] || BGS.black;
 
           var uiDensity = src.uiDensity === 'compact' ? 'compact' : 'comfortable';
 
@@ -315,13 +328,27 @@
           root.setAttribute('data-bs-motion', vtAnim ? vtMotion : 'off');
           root.setAttribute('data-bs-animations', vtAnim ? 'on' : 'off');
 
+          var hasNonDefaultVisualStyle = false;
           var targets = Object.keys(TARGET_ATTRS);
           for (var k = 0; k < targets.length; k++) {
             var tId = targets[k];
             var resolvedStyle =
               vtMode === 'unified' ? vtGlobal : safeStyle(vtEls[tId], 'default');
+            if (resolvedStyle !== 'default') {
+              hasNonDefaultVisualStyle = true;
+            }
             root.setAttribute(TARGET_ATTRS[tId], resolvedStyle);
           }
+
+          var hasVisualPersonalization =
+            hasCustomBg ||
+            effectiveBgPreset !== 'black' ||
+            accentPreset !== 'red' ||
+            hasNonDefaultVisualStyle;
+          root.setAttribute(
+            'data-bs-theme-personalized',
+            hasVisualPersonalization ? 'true' : 'false',
+          );
 
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) {

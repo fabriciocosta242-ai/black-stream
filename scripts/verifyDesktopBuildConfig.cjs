@@ -14,6 +14,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const MANIFEST_FILENAME = 'desktop-runtime.json';
+const OFFICIAL_PRODUCTION_API_URL = 'https://black-stream.ai.studio';
+const DEPRECATED_API_HOSTS = new Set(['black-stream.onrender.com']);
+
+function isDeprecatedApiHostname(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return DEPRECATED_API_HOSTS.has(host);
+}
 
 function isDisallowedLocalHostname(hostname) {
   const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -72,7 +79,7 @@ function validateDesktopRuntimeManifest(distDir, io = {}) {
       apiHost: null,
       code: 'api-url-missing',
       error:
-        'Empacotamento Desktop bloqueado: dist/desktop-runtime.json está com apiBaseUrl ausente ou nulo. Configure VITE_BLACK_STREAM_API_URL com a URL HTTPS do backend de produção (ex.: via .env.production.local ou variáveis do CI) antes de executar dist:win ou dist:win:dir.',
+        `Empacotamento Desktop bloqueado: dist/desktop-runtime.json está com apiBaseUrl ausente ou nulo. Configure VITE_BLACK_STREAM_API_URL=${OFFICIAL_PRODUCTION_API_URL} (ex.: via .env.production.local ou variáveis do CI) antes de executar dist:win ou dist:win:dir.`,
     };
   }
 
@@ -85,7 +92,7 @@ function validateDesktopRuntimeManifest(distDir, io = {}) {
       apiHost: null,
       code: 'api-url-invalid',
       error:
-        'Empacotamento Desktop bloqueado: apiBaseUrl em dist/desktop-runtime.json não é uma URL válida. Configure VITE_BLACK_STREAM_API_URL com a URL HTTPS do backend de produção.',
+        `Empacotamento Desktop bloqueado: apiBaseUrl em dist/desktop-runtime.json não é uma URL válida. Configure VITE_BLACK_STREAM_API_URL=${OFFICIAL_PRODUCTION_API_URL}.`,
     };
   }
 
@@ -95,7 +102,7 @@ function validateDesktopRuntimeManifest(distDir, io = {}) {
       apiHost: parsedUrl.host.toLowerCase(),
       code: 'api-url-not-https',
       error:
-        'Empacotamento Desktop bloqueado: apiBaseUrl deve utilizar protocolo HTTPS válido. Configure VITE_BLACK_STREAM_API_URL com o endereço HTTPS de produção.',
+        `Empacotamento Desktop bloqueado: apiBaseUrl deve utilizar protocolo HTTPS válido. Configure VITE_BLACK_STREAM_API_URL=${OFFICIAL_PRODUCTION_API_URL}.`,
     };
   }
 
@@ -105,7 +112,17 @@ function validateDesktopRuntimeManifest(distDir, io = {}) {
       apiHost: parsedUrl.host.toLowerCase(),
       code: 'api-url-localhost',
       error:
-        'Empacotamento Desktop bloqueado: apiBaseUrl não pode apontar para localhost/endereço local em um build empacotado. Configure VITE_BLACK_STREAM_API_URL com o backend HTTPS de produção.',
+        `Empacotamento Desktop bloqueado: apiBaseUrl não pode apontar para localhost/endereço local em um build empacotado. Configure VITE_BLACK_STREAM_API_URL=${OFFICIAL_PRODUCTION_API_URL}.`,
+    };
+  }
+
+  if (isDeprecatedApiHostname(parsedUrl.hostname)) {
+    return {
+      ok: false,
+      apiHost: parsedUrl.host.toLowerCase(),
+      code: 'api-url-deprecated-render',
+      error:
+        `Empacotamento Desktop bloqueado: o backend legado Render (${parsedUrl.hostname}) foi descontinuado em produção. Configure VITE_BLACK_STREAM_API_URL=${OFFICIAL_PRODUCTION_API_URL}.`,
     };
   }
 
@@ -130,7 +147,10 @@ if (require.main === module) {
 }
 
 module.exports = {
+  DEPRECATED_API_HOSTS,
   MANIFEST_FILENAME,
+  OFFICIAL_PRODUCTION_API_URL,
+  isDeprecatedApiHostname,
   isDisallowedLocalHostname,
   validateDesktopRuntimeManifest,
 };

@@ -45,68 +45,145 @@ export function normalizeApiBaseUrl(rawValue: unknown): string | null {
   }
 }
 
+function isHttpWebLocation(win: DesktopApiWindow | null): boolean {
+  const proto = String(win?.location?.protocol || '').toLowerCase();
+  if (proto === 'http:' || proto === 'https:') {
+    return true;
+  }
+  const origin = String(win?.location?.origin || '').toLowerCase();
+  return origin.startsWith('http://') || origin.startsWith('https://');
+}
+
+function collapseSameOriginForWeb(
+  candidate: string | null,
+  win: DesktopApiWindow | null,
+  isHttpWeb: boolean,
+): string | null {
+  if (!candidate) return null;
+  if (!isHttpWeb) return candidate;
+  const currentOrigin = win?.location?.origin;
+  if (typeof currentOrigin !== 'string' || !currentOrigin) {
+    return candidate;
+  }
+  try {
+    const parsedResolved = new URL(candidate);
+    if (
+      parsedResolved.origin === currentOrigin &&
+      (parsedResolved.pathname === '' || parsedResolved.pathname === '/')
+    ) {
+      return null;
+    }
+  } catch {
+    // keep candidate
+  }
+  return candidate;
+}
+
+const DEPRECATED_DESKTOP_API_HOSTS = new Set(['black-stream.onrender.com']);
+
+function isDeprecatedDesktopApiUrl(url: string): boolean {
+  try {
+    return DEPRECATED_DESKTOP_API_HOSTS.has(new URL(url).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function extractDesktopProxyApiPath(
+  input: string,
+  configuredBase: string | null,
+): string | null {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (
+    trimmed === '/api' ||
+    trimmed.startsWith('/api/') ||
+    trimmed.startsWith('/api?')
+  ) {
+    return trimmed;
+  }
+  if (!configuredBase) return null;
+  try {
+    const baseParsed = new URL(configuredBase);
+    const inputParsed = new URL(trimmed);
+    if (inputParsed.origin !== baseParsed.origin) return null;
+    const basePath = baseParsed.pathname.replace(/\/+$/, '');
+    const relativePath = basePath
+      ? inputParsed.pathname.startsWith(basePath)
+        ? inputParsed.pathname.slice(basePath.length)
+        : null
+      : inputParsed.pathname;
+    if (
+      relativePath &&
+      (relativePath === '/api' || relativePath.startsWith('/api/'))
+    ) {
+      return `${relativePath}${inputParsed.search}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function readConfiguredApiBaseUrl(): string | null {
   const win =
     typeof window !== 'undefined' ? (window as unknown as DesktopApiWindow) : null;
+  const isHttpWeb = isHttpWebLocation(win);
 
-  let resolved: string | null = null;
   if (apiBaseOverrideForTests !== undefined) {
-    resolved = normalizeApiBaseUrl(apiBaseOverrideForTests);
-  } else {
-    // Direct static accesses allow Vite's bundler & define plugin to inline
-    // VITE_BLACK_STREAM_API_URL reliably in production builds.
-    const staticViteApiUrl =
-      typeof import.meta !== 'undefined' && import.meta.env
-        ? import.meta.env.VITE_BLACK_STREAM_API_URL
-        : undefined;
-    const definedBuildApiUrl =
-      typeof __BLACK_STREAM_BUILD_API_URL__ === 'string'
-        ? __BLACK_STREAM_BUILD_API_URL__
-        : undefined;
-    const nodeEnv =
-      typeof process !== 'undefined' && process.env
-        ? (process.env as Record<string, string | undefined>)
-        : {};
+    return collapseSameOriginForWeb(
+      normalizeApiBaseUrl(apiBaseOverrideForTests),
+      win,
+      isHttpWeb,
+    );
+  }
 
-    const candidates: Array<unknown> = [
-      win?.__BLACK_STREAM_PUBLIC_CONFIG__?.apiBaseUrl,
-      win?.blackStreamDesktop?.apiBaseUrl,
-      staticViteApiUrl,
-      definedBuildApiUrl,
-      nodeEnv.VITE_BLACK_STREAM_API_URL,
-    ];
+  // On Web clients (http: / https:, including Site PC, Mobile Web, and local dev),
+  // default strictly to same-origin relative /api/* and ws(s)://<host>/api/ws so
+  // build-time VITE_BLACK_STREAM_API_URL (intended for packaged Electron Desktop)
+  // never redirects the Web app cross-origin (e.g. legacy Render).
+  // Explicit server-injected runtime config (__BLACK_STREAM_PUBLIC_CONFIG__.apiBaseUrl)
+  // is still respected if present and distinct from the current origin.
+  if (isHttpWeb) {
+    return collapseSameOriginForWeb(
+      normalizeApiBaseUrl(win?.__BLACK_STREAM_PUBLIC_CONFIG__?.apiBaseUrl),
+      win,
+      true,
+    );
+  }
 
-    for (const candidate of candidates) {
-      const normalized = normalizeApiBaseUrl(candidate);
-      if (normalized) {
-        resolved = normalized;
-        break;
-      }
+  // Packaged Electron Desktop (blackstream://app) or non-browser runtime:
+  // Direct static accesses allow Vite's bundler & define plugin to inline
+  // VITE_BLACK_STREAM_API_URL reliably in production builds.
+  const staticViteApiUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_BLACK_STREAM_API_URL
+      : undefined;
+  const definedBuildApiUrl =
+    typeof __BLACK_STREAM_BUILD_API_URL__ === 'string'
+      ? __BLACK_STREAM_BUILD_API_URL__
+      : undefined;
+  const nodeEnv =
+    typeof process !== 'undefined' && process.env
+      ? (process.env as Record<string, string | undefined>)
+      : {};
+
+  const candidates: Array<unknown> = [
+    win?.__BLACK_STREAM_PUBLIC_CONFIG__?.apiBaseUrl,
+    win?.blackStreamDesktop?.apiBaseUrl,
+    staticViteApiUrl,
+    definedBuildApiUrl,
+    nodeEnv.VITE_BLACK_STREAM_API_URL,
+  ];
+
+  for (const candidate of candidates) {
+    const normalized = normalizeApiBaseUrl(candidate);
+    if (normalized && !isDeprecatedDesktopApiUrl(normalized)) {
+      return normalized;
     }
   }
 
-  if (!resolved) return null;
-
-  // Preserve relative same-origin requests on Web when configured URL matches current origin
-  const currentOrigin = win?.location?.origin;
-  const isHttpWebOrigin =
-    typeof currentOrigin === 'string' &&
-    (currentOrigin.startsWith('http://') || currentOrigin.startsWith('https://'));
-  if (isHttpWebOrigin) {
-    try {
-      const parsedResolved = new URL(resolved);
-      if (
-        parsedResolved.origin === currentOrigin &&
-        (parsedResolved.pathname === '' || parsedResolved.pathname === '/')
-      ) {
-        return null;
-      }
-    } catch {
-      // keep resolved
-    }
-  }
-
-  return resolved;
+  return null;
 }
 
 export function isBackendApiAvailable(): boolean {
@@ -122,7 +199,11 @@ export function isBackendApiAvailable(): boolean {
 
 export function resolveApiUrl(pathOrUrl: string): string {
   if (typeof pathOrUrl !== 'string') return '';
-  if (pathOrUrl !== '/api' && !pathOrUrl.startsWith('/api/')) {
+  if (
+    pathOrUrl !== '/api' &&
+    !pathOrUrl.startsWith('/api/') &&
+    !pathOrUrl.startsWith('/api?')
+  ) {
     return pathOrUrl;
   }
   const base = readConfiguredApiBaseUrl();
@@ -159,12 +240,14 @@ export async function apiFetch(
   input: string,
   init?: RequestInit,
 ): Promise<Response> {
-  const isRelativeApiPath = input === '/api' || input.startsWith('/api/');
   const isPackagedDesktopScheme =
     typeof window !== 'undefined' &&
     window.location?.protocol === 'blackstream:';
+  const desktopApiPath = isPackagedDesktopScheme
+    ? extractDesktopProxyApiPath(input, readConfiguredApiBaseUrl())
+    : null;
 
-  if (isPackagedDesktopScheme && isRelativeApiPath) {
+  if (isPackagedDesktopScheme && desktopApiPath) {
     if (init?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
@@ -188,7 +271,7 @@ export async function apiFetch(
       typeof desktopBridge?.proxyDesktopApiFetch === 'function'
     ) {
       const proxied = await desktopBridge.proxyDesktopApiFetch({
-        path: input,
+        path: desktopApiPath,
         method: init?.method || 'GET',
         headers: serializedHeaders,
         body: typeof init?.body === 'string' ? init.body : undefined,
@@ -224,7 +307,7 @@ export async function apiFetch(
     // For SSE streams (/api/streams/events) and binary uploads on blackstream://app,
     // use same-origin relative URL so Electron's streaming protocol.handle('blackstream')
     // forwards requests with the Electron Desktop cookie jar without CHIPS drops.
-    return fetch(input, init);
+    return fetch(desktopApiPath, init);
   }
 
   return fetch(resolveApiUrl(input), init);
@@ -256,7 +339,15 @@ export function resolveApiWsUrl(pathAndQuery = '/api/ws'): string | null {
     window.location.protocol === 'http:'
   ) {
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${wsProto}//${window.location.host}${normalizedPath}`;
+    let host = window.location.host;
+    if (!host && window.location.origin) {
+      try {
+        host = new URL(window.location.origin).host;
+      } catch {
+        host = '';
+      }
+    }
+    return host ? `${wsProto}//${host}${normalizedPath}` : null;
   }
 
   // Packaged desktop on custom scheme (blackstream://app) without backend URL configured

@@ -16,6 +16,14 @@ import {
   type P2PSignalEnvelope,
   type P2PSignalingTransport,
 } from './p2pSignaling';
+import {
+  applyDesktopAudioBitrateToP2PSender,
+  isDesktopWindowsAudioEnhancedRuntime,
+  loadDesktopAudioBitrateKbps,
+  sanitizeDesktopAudioBitrateKbps,
+  tuneOpusSdpForDesktopAudio,
+  type DesktopAudioBitrateKbps,
+} from './audioOptimization';
 
 export type P2PIceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
 
@@ -1382,7 +1390,31 @@ export class P2PRoomSession {
     return needsNegotiation;
   }
 
+  private desktopAudioBitrateKbps: DesktopAudioBitrateKbps =
+    loadDesktopAudioBitrateKbps();
+
+  async applyDesktopAudioBitrate(
+    kbps: DesktopAudioBitrateKbps,
+  ): Promise<void> {
+    this.desktopAudioBitrateKbps = sanitizeDesktopAudioBitrateKbps(kbps);
+    if (!isDesktopWindowsAudioEnhancedRuntime()) return;
+    for (const link of this.peers.values()) {
+      if (link.audioSender) {
+        await applyDesktopAudioBitrateToP2PSender(
+          link.audioSender,
+          this.desktopAudioBitrateKbps,
+        );
+      }
+    }
+  }
+
   private async applyEncodingParametersToPeer(link: PeerLink): Promise<void> {
+    if (isDesktopWindowsAudioEnhancedRuntime() && link.audioSender) {
+      await applyDesktopAudioBitrateToP2PSender(
+        link.audioSender,
+        this.desktopAudioBitrateKbps,
+      );
+    }
     if (!this.localVideoTrack) return;
     const sender = link.videoSender;
     if (!sender || typeof sender.getParameters !== 'function') return;
@@ -1480,7 +1512,17 @@ export class P2PRoomSession {
       if (link.pc.signalingState !== 'stable' && !iceRestart) {
         return;
       }
-      await link.pc.setLocalDescription(offer);
+      const tunedOffer =
+        isDesktopWindowsAudioEnhancedRuntime() && offer.sdp
+          ? {
+              type: offer.type,
+              sdp: tuneOpusSdpForDesktopAudio(offer.sdp, {
+                targetBitrateKbps: this.desktopAudioBitrateKbps,
+                stereo: true,
+              }),
+            }
+          : offer;
+      await link.pc.setLocalDescription(tunedOffer);
       if (!link.pc.localDescription) return;
 
       link.offerSent = true;
@@ -1638,7 +1680,17 @@ export class P2PRoomSession {
         }
 
         const answer = await link.pc.createAnswer();
-        await link.pc.setLocalDescription(answer);
+        const tunedAnswer =
+          isDesktopWindowsAudioEnhancedRuntime() && answer.sdp
+            ? {
+                type: answer.type,
+                sdp: tuneOpusSdpForDesktopAudio(answer.sdp, {
+                  targetBitrateKbps: this.desktopAudioBitrateKbps,
+                  stereo: true,
+                }),
+              }
+            : answer;
+        await link.pc.setLocalDescription(tunedAnswer);
         if (link.pc.localDescription && this.transport) {
           link.answerSent = true;
           await this.transport.send({

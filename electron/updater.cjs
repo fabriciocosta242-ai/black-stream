@@ -19,6 +19,12 @@ const path = require('node:path');
 const INITIAL_STARTUP_CHECK_DELAY_MS = 12_000;
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 const MAX_RELEASE_NOTES_LENGTH = 2000;
+const OFFICIAL_GITHUB_UPDATE_REPO = Object.freeze({
+  owner: 'fabriciocosta242-ai',
+  repo: 'black-stream',
+  releaseType: 'release',
+  vPrefixedTagName: true,
+});
 
 function isBlockedPrivateHost(hostname) {
   const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -182,7 +188,13 @@ function formatUpdaterError(err) {
   ) {
     return 'A verificação da assinatura digital da atualização falhou. A instalação foi bloqueada por segurança.';
   }
-  if (lower.includes('404') || lower.includes('cannot find latest.yml') || lower.includes('no published versions')) {
+  if (
+    lower.includes('cannot find latest.yml') ||
+    (lower.includes('latest.yml') && lower.includes('404'))
+  ) {
+    return 'A versão publicada no GitHub Releases ainda não possui o arquivo latest.yml (metadados de atualização automática). Aguarde a conclusão da publicação oficial ou baixe o instalador no GitHub.';
+  }
+  if (lower.includes('404') || lower.includes('no published versions')) {
     return 'Nenhuma versão publicada foi encontrada no canal de atualizações ainda.';
   }
   if (lower.includes('403') || lower.includes('401') || lower.includes('rate limit')) {
@@ -201,6 +213,49 @@ function hasPackagedAppUpdateConfig(resourcesPath, existsSync = fs.existsSync) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Inspects a GitHub Release API payload to verify whether electron-updater
+ * will be able to detect and download it (requires latest.yml, .exe, .blockmap,
+ * and non-draft / non-prerelease flags on the stable channel).
+ */
+function inspectGithubReleaseUpdateArtifacts(releasePayload, expectedVersion) {
+  const issues = [];
+  if (!releasePayload || typeof releasePayload !== 'object') {
+    return {
+      ready: false,
+      issues: ['Payload de release inválido'],
+      hasLatestYml: false,
+      hasInstallerExe: false,
+      hasBlockmap: false,
+    };
+  }
+  const names = Array.isArray(releasePayload.assets)
+    ? releasePayload.assets.map((a) => String(a?.name || '')).filter(Boolean)
+    : [];
+  const hasLatestYml = names.some((n) => n.toLowerCase() === 'latest.yml');
+  const hasInstallerExe = names.some((n) => n.toLowerCase().endsWith('.exe'));
+  const hasBlockmap = names.some((n) => n.toLowerCase().endsWith('.exe.blockmap'));
+
+  if (releasePayload.draft) issues.push('release-is-draft');
+  if (releasePayload.prerelease) issues.push('release-is-prerelease');
+  if (!hasLatestYml) issues.push('missing-latest-yml');
+  if (!hasInstallerExe) issues.push('missing-installer-exe');
+  if (!hasBlockmap) issues.push('missing-blockmap');
+  if (expectedVersion) {
+    const tagVer = String(releasePayload.tag_name || '').replace(/^v/i, '');
+    const expVer = String(expectedVersion).replace(/^v/i, '');
+    if (tagVer && tagVer !== expVer) issues.push('tag-version-mismatch');
+  }
+
+  return {
+    ready: issues.length === 0,
+    issues,
+    hasLatestYml,
+    hasInstallerExe,
+    hasBlockmap,
+  };
 }
 
 /**
@@ -237,15 +292,20 @@ function createDesktopUpdaterController(options = {}) {
   let autoUpdater = options.autoUpdater || null;
   const hasAppUpdateYml = hasPackagedAppUpdateConfig(resourcesPath, existsSync);
   const canCheckPlatform = platform === 'win32' || platform === 'darwin' || platform === 'linux';
-  const hasConfiguredChannel = Boolean(customFeedUrl || hasAppUpdateYml);
+  const useOfficialGithubFallback = Boolean(
+    isPackaged && !customFeedUrl && !hasAppUpdateYml && options.disableGithubFallback !== true,
+  );
+  const hasConfiguredChannel = Boolean(
+    customFeedUrl || hasAppUpdateYml || useOfficialGithubFallback,
+  );
 
   let state = {
     supported: false,
     channelConfigured: hasConfiguredChannel,
     providerLabel: customFeedUrl
       ? 'Servidor HTTPS de atualizações'
-      : hasAppUpdateYml
-        ? 'GitHub Releases (oficial)'
+      : hasAppUpdateYml || useOfficialGithubFallback
+        ? `GitHub Releases (${OFFICIAL_GITHUB_UPDATE_REPO.owner}/${OFFICIAL_GITHUB_UPDATE_REPO.repo})`
         : 'Canal não configurado',
     status: 'unsupported',
     currentVersion,
@@ -344,12 +404,27 @@ function createDesktopUpdaterController(options = {}) {
     updater.autoRunAppAfterInstall = true;
     updater.allowDowngrade = false;
     updater.allowPrerelease = false;
+    updater.channel = 'latest';
+    updater.requestHeaders = {
+      ...(updater.requestHeaders && typeof updater.requestHeaders === 'object'
+        ? updater.requestHeaders
+        : {}),
+      'Cache-Control': 'no-cache, no-store, max-age=0',
+    };
     updater.logger = logger;
 
     if (customFeedUrl && typeof updater.setFeedURL === 'function') {
       updater.setFeedURL({
         provider: 'generic',
         url: customFeedUrl,
+      });
+    } else if (useOfficialGithubFallback && typeof updater.setFeedURL === 'function') {
+      updater.setFeedURL({
+        provider: 'github',
+        owner: OFFICIAL_GITHUB_UPDATE_REPO.owner,
+        repo: OFFICIAL_GITHUB_UPDATE_REPO.repo,
+        releaseType: OFFICIAL_GITHUB_UPDATE_REPO.releaseType,
+        vPrefixedTagName: OFFICIAL_GITHUB_UPDATE_REPO.vPrefixedTagName,
       });
     }
 
@@ -589,7 +664,43 @@ function createDesktopUpdaterController(options = {}) {
 
     checkInFlight = (async () => {
       try {
-        await autoUpdater.checkForUpdates();
+        const result = await autoUpdater.checkForUpdates();
+        // Deterministic semver reconciliation when checkForUpdates() resolves with updateInfo
+        // without emitting a terminal event (or before async listeners settle).
+        if (state.status === 'checking' && result && result.updateInfo) {
+          const info = result.updateInfo;
+          const nextVer =
+            typeof info.version === 'string' && info.version.trim()
+              ? info.version.trim()
+              : null;
+          if (nextVer && compareSemver(nextVer, currentVersion) > 0) {
+            emitState({
+              status:
+                downloadedVersion && compareSemver(downloadedVersion, nextVer) === 0
+                  ? 'downloaded'
+                  : 'available',
+              availableVersion: nextVer,
+              releaseDate:
+                typeof info.releaseDate === 'string' ? info.releaseDate : null,
+              releaseNotes: sanitizeReleaseNotes(info.releaseNotes),
+              progress: null,
+              deferred: currentCheckIsManual ? false : deferredVersion === nextVer,
+              lastCheckedAt: Date.now(),
+              error: null,
+            });
+          } else {
+            emitState({
+              status: 'not-available',
+              availableVersion: null,
+              releaseDate: null,
+              releaseNotes: null,
+              progress: null,
+              deferred: false,
+              lastCheckedAt: Date.now(),
+              error: null,
+            });
+          }
+        }
         return { ok: true, state: getState() };
       } catch (err) {
         const friendly = formatUpdaterError(err);
@@ -754,11 +865,13 @@ function createDesktopUpdaterController(options = {}) {
 
 module.exports = {
   INITIAL_STARTUP_CHECK_DELAY_MS,
+  OFFICIAL_GITHUB_UPDATE_REPO,
   PERIODIC_CHECK_INTERVAL_MS,
   compareSemver,
   createDesktopUpdaterController,
   formatUpdaterError,
   hasPackagedAppUpdateConfig,
+  inspectGithubReleaseUpdateArtifacts,
   normalizeSecureUpdateFeedUrl,
   sanitizeReleaseNotes,
 };

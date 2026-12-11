@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 
-export type MiniBlackQualityValue = 'auto' | '480p' | '720p' | '1080p' | '1440p';
+export type MiniBlackQualityValue = 'auto' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
 
 interface MiniBlackDocumentPipProps {
   videoTrack: RemoteTrack | null;
@@ -147,7 +147,11 @@ export function MiniBlackDocumentPip({
             <button
               type="button"
               onClick={onReturnToNormal}
-              title={`Voltar ao player normal (${hotkeyLabel})`}
+              title={
+                hotkeyLabel
+                  ? `Voltar ao player normal (${hotkeyLabel})`
+                  : 'Voltar ao player normal'
+              }
               className="h-7 px-2.5 rounded-md bg-[#DC2626] hover:bg-[#EF4444] text-[11px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <CornerUpLeft className="w-3 h-3" />

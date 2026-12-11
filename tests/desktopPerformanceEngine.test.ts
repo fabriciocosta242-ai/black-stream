@@ -725,10 +725,10 @@ test('Backend supports Desktop 4K (2160p) @ 120 FPS private stream and Web viewe
   }
 });
 
-test('Release guardrails: package.json version stays at 1.0.0 and electron/updater.cjs remains intact', () => {
+test('Release guardrails: package.json version stays at 1.0.3 and electron/updater.cjs remains intact', () => {
   const pkg = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'),
   ) as { version: string };
-  assert.equal(pkg.version, '1.0.0');
+  assert.equal(pkg.version, '1.0.3');
   assert.ok(fs.existsSync(path.resolve(process.cwd(), 'electron/updater.cjs')));
 });

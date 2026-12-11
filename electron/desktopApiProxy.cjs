@@ -17,8 +17,14 @@
  *    logging passwords, JWTs, cookie values, host secrets, or tokens.
  */
 
-const { LOCAL_APP_ORIGIN, buildProxyResponseHeaders } = require('./runtimeConfig.cjs');
+const {
+  LOCAL_APP_ORIGIN,
+  buildProxyResponseHeaders,
+  isDeprecatedApiHost,
+} = require('./runtimeConfig.cjs');
 const { extractSafeHostname, stripQueryAndHash } = require('./desktopDiagnostics.cjs');
+
+const DEFAULT_IPC_REQUEST_TIMEOUT_MS = 25_000;
 
 const ALLOWED_FORWARD_HEADERS = new Set([
   'accept',
@@ -235,8 +241,10 @@ function extractSafeErrorCodeFromBody(status, bodyText) {
   if (status === 401) return 'unauthorized';
   if (status === 403) return 'forbidden';
   if (status === 404) return 'not-found';
+  if (status === 500) return 'internal-server-error';
   if (status === 502) return 'bad-gateway';
   if (status === 503) return 'service-unavailable';
+  if (status === 504) return 'gateway-timeout';
   return `http-${status}`;
 }
 
@@ -244,10 +252,17 @@ function createDesktopApiProxy(options = {}) {
   const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
   const onDiagnostic =
     typeof options.onDiagnostic === 'function' ? options.onDiagnostic : () => {};
+  const requestTimeoutMs =
+    typeof options.requestTimeoutMs === 'number' && options.requestTimeoutMs > 0
+      ? options.requestTimeoutMs
+      : DEFAULT_IPC_REQUEST_TIMEOUT_MS;
   const cookieJar = createDesktopCookieJar();
 
   function resolveTarget(apiBaseUrl, apiPath) {
     if (typeof apiBaseUrl !== 'string' || !apiBaseUrl.trim()) {
+      return null;
+    }
+    if (isDeprecatedApiHost(apiBaseUrl)) {
       return null;
     }
     const normalizedPath = normalizeApiPath(apiPath);
@@ -342,6 +357,10 @@ function createDesktopApiProxy(options = {}) {
     const safePath = stripQueryAndHash(typeof payload.path === 'string' ? payload.path : '');
     const target = resolveTarget(apiBaseUrl, payload.path);
     if (!target) {
+      const isDeprecatedRender = isDeprecatedApiHost(apiBaseUrl);
+      const rejectCode = isDeprecatedRender
+        ? 'desktop-api-deprecated-render'
+        : 'desktop-api-unconfigured';
       onDiagnostic('api-proxy', 'request-rejected', {
         apiHost: extractSafeHostname(apiBaseUrl),
         method,
@@ -349,7 +368,7 @@ function createDesktopApiProxy(options = {}) {
         status: 503,
         ok: false,
         durationMs: Math.max(0, Date.now() - startedAt),
-        authErrorCode: 'desktop-api-unconfigured',
+        authErrorCode: rejectCode,
       });
       return {
         ok: false,
@@ -357,9 +376,11 @@ function createDesktopApiProxy(options = {}) {
         statusText: 'Service Unavailable',
         headers: [['content-type', 'application/json; charset=utf-8']],
         bodyText: JSON.stringify({
-          error: 'Backend HTTP não configurado ou caminho de API inválido no Desktop.',
-          code: 'desktop-api-unconfigured',
-          standaloneDesktop: true,
+          error: isDeprecatedRender
+            ? 'O backend legado Render foi descontinuado. Utilize https://black-stream.ai.studio.'
+            : 'Backend HTTP não configurado ou caminho de API inválido no Desktop.',
+          code: rejectCode,
+          standaloneDesktop: !isDeprecatedRender,
         }),
       };
     }
@@ -377,13 +398,47 @@ function createDesktopApiProxy(options = {}) {
 
     const { headers, meta } = buildForwardHeaders(payload.headers, target);
     const hasBody = method !== 'GET' && method !== 'HEAD' && typeof payload.body === 'string';
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        timeoutController.abort();
+      } catch {
+        // ignore abort error
+      }
+    }, requestTimeoutMs);
 
     try {
       const upstream = await fetchImpl(target.url, {
         method,
         headers,
         body: hasBody ? payload.body : undefined,
+        redirect: 'manual',
+        signal: timeoutController.signal,
       });
+
+      if (upstream.status >= 300 && upstream.status < 400) {
+        onDiagnostic('api-proxy', 'request-redirect-blocked', {
+          apiHost: target.host,
+          method,
+          pathname: target.pathname,
+          status: upstream.status,
+          ok: false,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          authErrorCode: 'unexpected-redirect',
+        });
+        return {
+          ok: false,
+          status: 502,
+          statusText: 'Bad Gateway',
+          headers: [['content-type', 'application/json; charset=utf-8']],
+          bodyText: JSON.stringify({
+            error: 'Redirecionamento inesperado bloqueado ao acessar o backend do BLACK STREAM.',
+            code: 'desktop-api-unexpected-redirect',
+          }),
+        };
+      }
 
       const cookieNamesReceived = cookieJar.ingestResponseHeaders(
         target.origin,
@@ -424,29 +479,36 @@ function createDesktopApiProxy(options = {}) {
       };
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      onDiagnostic('api-proxy', 'request-network-error', {
+      const isTimeout = timedOut || (err && err.name === 'AbortError');
+      const status = isTimeout ? 504 : 502;
+      const errorCode = isTimeout ? 'desktop-api-timeout' : 'desktop-api-network-error';
+      onDiagnostic('api-proxy', isTimeout ? 'request-timeout' : 'request-network-error', {
         apiHost: target.host,
         method,
         pathname: target.pathname,
-        status: 502,
+        status,
         ok: false,
         durationMs: Math.max(0, Date.now() - startedAt),
         hasAuthHeader: meta.hasAuthHeader,
         cookieNamesSent: meta.cookieNamesSent,
-        authErrorCode: 'network-error',
+        authErrorCode: isTimeout ? 'gateway-timeout' : 'network-error',
         networkError: errorMessage,
       });
       return {
         ok: false,
-        status: 502,
-        statusText: 'Bad Gateway',
+        status,
+        statusText: isTimeout ? 'Gateway Timeout' : 'Bad Gateway',
         headers: [['content-type', 'application/json; charset=utf-8']],
         bodyText: JSON.stringify({
-          error: 'Falha ao conectar ao backend remoto do BLACK STREAM.',
-          code: 'desktop-api-network-error',
+          error: isTimeout
+            ? 'Tempo limite excedido ao conectar ao backend do BLACK STREAM.'
+            : 'Falha ao conectar ao backend remoto do BLACK STREAM.',
+          code: errorCode,
           detail: errorMessage,
         }),
       };
+    } finally {
+      clearTimeout(timeoutTimer);
     }
   }
 
@@ -459,6 +521,10 @@ function createDesktopApiProxy(options = {}) {
     const apiPath = `${parsedUrl.pathname}${parsedUrl.search}`;
     const target = resolveTarget(apiBaseUrl, apiPath);
     if (!target) {
+      const isDeprecatedRender = isDeprecatedApiHost(apiBaseUrl);
+      const rejectCode = isDeprecatedRender
+        ? 'desktop-api-deprecated-render'
+        : 'desktop-api-unconfigured';
       onDiagnostic('api-protocol', 'request-rejected', {
         apiHost: extractSafeHostname(apiBaseUrl),
         method: request.method || 'GET',
@@ -466,13 +532,15 @@ function createDesktopApiProxy(options = {}) {
         status: 503,
         ok: false,
         durationMs: Math.max(0, Date.now() - startedAt),
-        authErrorCode: 'desktop-api-unconfigured',
+        authErrorCode: rejectCode,
       });
       return new Response(
         JSON.stringify({
-          error: 'Backend HTTP não configurado no modo desktop local.',
-          code: 'desktop-api-unconfigured',
-          standaloneDesktop: true,
+          error: isDeprecatedRender
+            ? 'O backend legado Render foi descontinuado. Utilize https://black-stream.ai.studio.'
+            : 'Backend HTTP não configurado no modo desktop local.',
+          code: rejectCode,
+          standaloneDesktop: !isDeprecatedRender,
         }),
         {
           status: 503,
@@ -493,8 +561,31 @@ function createDesktopApiProxy(options = {}) {
         method: request.method,
         headers: forwardedHeaders,
         body: bodyBuffer,
+        redirect: 'manual',
         signal: request.signal,
       });
+
+      if (upstream.status >= 300 && upstream.status < 400) {
+        onDiagnostic('api-protocol', 'request-redirect-blocked', {
+          apiHost: target.host,
+          method: String(request.method || 'GET').toUpperCase(),
+          pathname: target.pathname,
+          status: upstream.status,
+          ok: false,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          authErrorCode: 'unexpected-redirect',
+        });
+        return new Response(
+          JSON.stringify({
+            error: 'Redirecionamento inesperado bloqueado ao abrir conexão com o backend.',
+            code: 'desktop-api-unexpected-redirect',
+          }),
+          {
+            status: 502,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          },
+        );
+      }
 
       const cookieNamesReceived = cookieJar.ingestResponseHeaders(
         target.origin,
@@ -534,6 +625,21 @@ function createDesktopApiProxy(options = {}) {
         headers: respHeaders,
       });
     } catch (err) {
+      const isAborted =
+        Boolean(request.signal && request.signal.aborted) ||
+        Boolean(err && err.name === 'AbortError');
+      if (isAborted) {
+        onDiagnostic('api-protocol', 'request-aborted', {
+          apiHost: target.host,
+          method: String(request.method || 'GET').toUpperCase(),
+          pathname: target.pathname,
+          status: 499,
+          ok: false,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          authErrorCode: 'aborted',
+        });
+        return new Response(null, { status: 499, statusText: 'Client Closed Request' });
+      }
       const errorMessage = err instanceof Error ? err.message : String(err);
       onDiagnostic('api-protocol', 'request-network-error', {
         apiHost: target.host,

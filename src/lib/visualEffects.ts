@@ -140,7 +140,7 @@ export const VISUAL_ELEMENT_TARGETS: {
   { id: 'panels', label: 'Painéis e cartões', hint: 'Blocos e seções de conteúdo' },
   { id: 'borders', label: 'Bordas e contornos', hint: 'Perímetros e divisórias' },
   { id: 'player', label: 'Player de transmissão', hint: 'Palco de vídeo ao vivo' },
-  { id: 'floatingPanel', label: 'Painel flutuante', hint: 'Painel rápido (F10)' },
+  { id: 'floatingPanel', label: 'Painel flutuante', hint: 'Painel rápido sobreposto' },
   { id: 'miniPlayer', label: 'Mini Black', hint: 'Player compacto sobreposto' },
   { id: 'chat', label: 'Área de chat', hint: 'Mensagens e interações' },
   { id: 'dialogs', label: 'Janelas e diálogos', hint: 'Modais de configuração' },

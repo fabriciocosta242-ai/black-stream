@@ -669,9 +669,15 @@ export function getPublicationCapabilitiesSignature(
   return `${caps.hasSimulcast ? 1 : 0};${caps.sourceWidth ?? 0}x${caps.sourceHeight ?? 0};${caps.codecs.join(',')};${layerSig}`;
 }
 
-export type ViewerQualityChoiceValue = 'auto' | '480p' | '720p' | '1080p' | '1440p';
+export type ViewerQualityChoiceValue =
+  | 'auto'
+  | '480p'
+  | '720p'
+  | '1080p'
+  | '1440p'
+  | '2160p';
 export type ViewerFpsChoiceValue = 'auto' | 30 | 60 | 90 | 120;
-export type DeliveredQualityTier = '480p' | '720p' | '1080p' | '1440p';
+export type DeliveredQualityTier = '480p' | '720p' | '1080p' | '1440p' | '2160p';
 
 export function classifyHeightToQualityTier(
   height: number | null | undefined,
@@ -679,6 +685,7 @@ export function classifyHeightToQualityTier(
   if (typeof height !== 'number' || !Number.isFinite(height) || height <= 0) {
     return null;
   }
+  if (height >= 2000) return '2160p';
   if (height >= 1260) return '1440p';
   if (height >= 940) return '1080p';
   if (height >= 640) return '720p';
@@ -713,6 +720,20 @@ export function evaluateViewerQualityAvailability(params: {
   const hasKnownLayers = pubCaps.layers.length > 0;
   const deliveredTier = classifyHeightToQualityTier(receivedHeight);
   const originEncodedTier = classifyHeightToQualityTier(originEncodedHeight);
+
+  if (choice === '2160p') {
+    const confirmed4kDelivery =
+      deliveredTier === '2160p' || originEncodedTier === '2160p';
+    if (sourceMaxHeight > 0 && sourceMaxHeight < 2000 && !confirmed4kDelivery) {
+      return false;
+    }
+    if (hasKnownLayers) {
+      return (
+        pubCaps.layers.some((l) => l.height >= 2000) || confirmed4kDelivery
+      );
+    }
+    return sourceMaxHeight >= 2000 || confirmed4kDelivery;
+  }
 
   if (choice === '1440p') {
     if (sourceMaxHeight > 0 && sourceMaxHeight < 1260) return false;
@@ -811,7 +832,7 @@ export function evaluateViewerActiveDeliveryState(params: {
   const deliveredQualityTier = classifyHeightToQualityTier(receivedHeight);
 
   const formatTierLabel = (tier: DeliveredQualityTier | ViewerQualityChoiceValue): string =>
-    tier === '1440p' ? '2K' : tier;
+    tier === '2160p' ? '4K' : tier === '1440p' ? '2K' : tier;
 
   let isSelectedQualityDelivered = true;
   let qualityMismatchLabel: string | null = null;
@@ -849,7 +870,7 @@ export function evaluateViewerActiveDeliveryState(params: {
 }
 
 export function resolveLayerForQualityChoice(
-  choice: '480p' | '720p' | '1080p' | '1440p',
+  choice: '480p' | '720p' | '1080p' | '1440p' | '2160p',
   pubCaps: PublicationLayerCapabilities,
   options?: { sourceMaxHeight?: number | null },
 ): {
@@ -870,6 +891,14 @@ export function resolveLayerForQualityChoice(
 
     const srcH = pubCaps.sourceHeight;
     if (!pubCaps.hasSimulcast && srcH && srcH > 0) {
+      if (choice === '2160p' && srcH < 2000) {
+        return {
+          targetQuality: fallback,
+          matchedLayer: null,
+          exactMatch: false,
+          limitationReason: `A transmissão foi publicada em ${srcH}p — não há camada 4K (2160p) disponível.`,
+        };
+      }
       if (choice === '1440p' && srcH < 1260) {
         return {
           targetQuality: fallback,
@@ -922,8 +951,10 @@ export function resolveLayerForQualityChoice(
     l.height > 0 ? l.height >= 360 && l.height <= 560 : l.quality === VideoQuality.LOW;
   const is720Layer = (l: PublicationLayerInfo) =>
     l.height > 0 ? l.height >= 640 && l.height <= 820 : l.quality === VideoQuality.MEDIUM;
+  const is2160Layer = (l: PublicationLayerInfo) =>
+    l.height > 0 ? l.height >= 2000 : false;
   const is1440Layer = (l: PublicationLayerInfo) =>
-    l.height > 0 ? l.height >= 1260 : false;
+    l.height > 0 ? l.height >= 1260 && l.height < 2000 : false;
   const isSourceCappedTo1080 =
     sourceMaxHeight !== null &&
     sourceMaxHeight >= 940 &&
@@ -934,7 +965,9 @@ export function resolveLayerForQualityChoice(
         (isSourceCappedTo1080 &&
           l.height >= 1260 &&
           (l.quality === VideoQuality.HIGH || sortedByHeight.length === 1))
-      : l.quality === VideoQuality.HIGH && !sortedByHeight.some(is1440Layer);
+      : l.quality === VideoQuality.HIGH &&
+        !sortedByHeight.some(is1440Layer) &&
+        !sortedByHeight.some(is2160Layer);
 
   let chosen: PublicationLayerInfo;
   let exactMatch: boolean;
@@ -945,12 +978,19 @@ export function resolveLayerForQualityChoice(
       sortedByHeight.find((l) => l.quality === VideoQuality.LOW) ??
       lowest;
     exactMatch = is480Layer(chosen);
+  } else if (choice === '2160p') {
+    chosen =
+      sortedByHeight.find(is2160Layer) ??
+      sortedByHeight.find((l) => l.quality === VideoQuality.HIGH) ??
+      highest;
+    exactMatch = is2160Layer(chosen);
   } else if (choice === '1440p') {
     chosen =
       sortedByHeight.find(is1440Layer) ??
+      sortedByHeight.find((l) => l.height >= 1260) ??
       sortedByHeight.find((l) => l.quality === VideoQuality.HIGH) ??
       highest;
-    exactMatch = is1440Layer(chosen);
+    exactMatch = is1440Layer(chosen) || chosen.height >= 1260;
   } else if (choice === '1080p') {
     chosen =
       sortedByHeight.find(is1080Layer) ??
@@ -974,9 +1014,11 @@ export function resolveLayerForQualityChoice(
       highest.height > 0
         ? `camada máxima disponível: ${highest.height}p`
         : 'sem camada compatível publicada';
+    const choiceLabel =
+      choice === '2160p' ? '4K (2160p)' : choice === '1440p' ? '2K (1440p)' : choice;
     limitationReason = !pubCaps.hasSimulcast && layers.length <= 1
-      ? `A transmissão está em camada única (${onlyLayerLabel(chosen, pubCaps.sourceHeight)}); ${choice === '1440p' ? '2K' : choice} não está disponível.`
-      : `A camada ${choice === '1440p' ? '2K (1440p)' : choice} não foi publicada pelo transmissor (${availText}).`;
+      ? `A transmissão está em camada única (${onlyLayerLabel(chosen, pubCaps.sourceHeight)}); ${choiceLabel} não está disponível.`
+      : `A camada ${choiceLabel} não foi publicada pelo transmissor (${availText}).`;
   }
 
   return {
@@ -1023,7 +1065,7 @@ function formatOriginLimitationReason(reason: string | null): string | null {
 }
 
 export function diagnoseViewerPlaybackLimitation(params: {
-  selectedQuality: 'auto' | '480p' | '720p' | '1080p' | '1440p';
+  selectedQuality: ViewerQualityChoiceValue;
   selectedFps: 'auto' | 30 | 60 | 90 | 120;
   sourceMaxHeight: number;
   sourceMaxFps: number;
@@ -1047,6 +1089,9 @@ export function diagnoseViewerPlaybackLimitation(params: {
   const recvFps =
     telemetry?.renderedFps ?? telemetry?.decodedFps ?? telemetry?.receivedFps ?? null;
 
+  if (selectedQuality === '2160p' && sourceMaxHeight > 0 && sourceMaxHeight < 2000) {
+    return `O transmissor está enviando em até ${sourceMaxHeight}p — o player não consegue aumentar além da resolução de origem.`;
+  }
   if (selectedQuality === '1440p' && sourceMaxHeight > 0 && sourceMaxHeight < 1260) {
     return `O transmissor está enviando em até ${sourceMaxHeight}p — o player não consegue aumentar além da resolução de origem.`;
   }
@@ -1069,7 +1114,8 @@ export function diagnoseViewerPlaybackLimitation(params: {
         (selectedQuality === '480p' && activeH > 560) ||
         (selectedQuality === '720p' && (activeH < 640 || activeH > 820)) ||
         (selectedQuality === '1080p' && (activeH < 940 || activeH >= 1260)) ||
-        (selectedQuality === '1440p' && activeH < 1260)
+        (selectedQuality === '1440p' && (activeH < 1260 || activeH >= 2000)) ||
+        (selectedQuality === '2160p' && activeH < 2000)
       ) {
         return `A transmissão foi publicada em camada única (${activeH}p) sem simulcast; seleção de camada alternativa indisponível.`;
       }
@@ -1080,7 +1126,8 @@ export function diagnoseViewerPlaybackLimitation(params: {
   if (
     originDiagnostics?.encodedHeight &&
     originDiagnostics.encodedHeight > 0 &&
-    ((selectedQuality === '1440p' && originDiagnostics.encodedHeight < 1260) ||
+    ((selectedQuality === '2160p' && originDiagnostics.encodedHeight < 2000) ||
+      (selectedQuality === '1440p' && originDiagnostics.encodedHeight < 1260) ||
       (selectedQuality === '1080p' && originDiagnostics.encodedHeight < 940))
   ) {
     const originRes = `${originDiagnostics.encodedWidth ?? '?'}×${originDiagnostics.encodedHeight}`;

@@ -1,0 +1,10 @@
+{
+  "name": "blackstream-windows-video-accel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Optional Windows native DXGI/D3D11/Media Foundation hardware video acceleration probe for BLACK STREAM Desktop",
+  "main": "index.cjs",
+  "dependencies": {
+    "node-addon-api": "^8.3.0"
+  }
+}

@@ -731,12 +731,31 @@ export function hasCustomBackgroundActive(prefs: UserPreferences): boolean {
   return false;
 }
 
+export function hasActiveVisualPersonalization(prefs: UserPreferences): boolean {
+  if (hasCustomBackgroundActive(prefs)) {
+    return true;
+  }
+  if (prefs.backgroundPreset !== DEFAULT_USER_PREFERENCES.backgroundPreset) {
+    return true;
+  }
+  if (prefs.accentPreset !== DEFAULT_USER_PREFERENCES.accentPreset) {
+    return true;
+  }
+  for (const target of VISUAL_ELEMENT_TARGETS) {
+    if (resolveEffectiveElementStyle(prefs.visualTheme, target.id) !== 'default') {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function getPreferencesDocumentSignature(prefs: UserPreferences): string {
   return JSON.stringify({
     accentPreset: prefs.accentPreset,
     customAccentHex: prefs.customAccentHex,
     backgroundPreset: prefs.backgroundPreset,
     hasCustomBackground: hasCustomBackgroundActive(prefs),
+    hasVisualPersonalization: hasActiveVisualPersonalization(prefs),
     uiDensity: prefs.uiDensity,
     visualTheme: prefs.visualTheme,
   });
@@ -874,6 +893,11 @@ export function applyPreferencesToDocument(prefs: UserPreferences): void {
     root,
     'data-bs-custom-bg',
     hasCustomBackgroundActive(prefs) ? 'true' : 'false',
+  );
+  setAttrIfChanged(
+    root,
+    'data-bs-theme-personalized',
+    hasActiveVisualPersonalization(prefs) ? 'true' : 'false',
   );
 
   // Apply 15-style visual effect CSS variables & element attributes

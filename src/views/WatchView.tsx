@@ -38,7 +38,6 @@ import { MiniBlackDocumentPip } from '../components/MiniBlackDocumentPip';
 import { MiniPlayerOverlay } from '../components/MiniPlayerOverlay';
 import {
   copyStylesIntoPiPWindow,
-  detectBrowserOverlayCapabilities,
   getDocumentPiPApi,
   type DocumentPiPWindowLike,
 } from '../lib/browserCapabilities';
@@ -46,12 +45,7 @@ import {
   isMediaStreamTrackAttachedToElement,
   StableVideoStage,
 } from '../components/StableVideoStage';
-import {
-  DEFAULT_MINI_BLACK_HOTKEY,
-  isEditableKeyboardTarget,
-  matchesOverlayHotkey,
-  type OverlayHotkeyConfig,
-} from '../lib/overlayHotkey';
+import { isEditableKeyboardTarget } from '../lib/overlayHotkey';
 import { getPlatformCapabilities } from '../lib/platform';
 import {
   matchesShortcutBinding,
@@ -59,9 +53,18 @@ import {
   type ShortcutMap,
 } from '../lib/shortcuts';
 import {
+  encodeCanvasToBinaryAsync,
   encodeCanvasToDataUrlAsync,
   MiniBlackFrameScheduler,
+  type MiniBlackSchedulerStats,
+  type MiniBlackViewportHint,
 } from '../lib/miniBlackFrameScheduler';
+import {
+  computeMiniBlackFrameProfile,
+  type MiniBlackPlaybackSnapshot,
+  type MiniBlackWindowMode,
+} from '../lib/miniBlackState';
+import { identifyPipelineBottleneck } from '../lib/desktopSmartQualityEngine';
 import {
   AdvancedViewerAdaptiveController,
   applyReceiverHardwareCodecPreference,
@@ -138,16 +141,29 @@ interface WatchViewProps {
   authLoading?: boolean;
   authUserId?: string | null;
   defaultMuted?: boolean;
-  miniBlackHotkey?: OverlayHotkeyConfig;
   shortcutMap?: ShortcutMap;
   onRegisterShortcutHandlers?: (
     handlers: Partial<Record<ShortcutActionId, () => void>>,
   ) => void;
+  compactMode?: boolean;
+  isSimultaneousBroadcastActive?: boolean;
+  onStreamMetadataChange?: (info: {
+    roomName: string;
+    title: string | null;
+    hostName: string | null;
+    streamMode: StreamMode;
+  }) => void;
   onOpenAccount?: () => void;
   onBackHome: () => void;
+  externalMiniBlackActive?: boolean;
+  externalMiniBlackWindowMode?: MiniBlackWindowMode;
+  externalMiniBlackViewport?: MiniBlackViewportHint | null;
+  onRequestToggleDesktopMiniBlack?: () => void;
+  onRequestReturnFromDesktopMiniBlack?: () => void;
+  onMiniBlackPlaybackStateChange?: (snapshot: MiniBlackPlaybackSnapshot) => void;
 }
 
-type ViewerQualityChoice = 'auto' | '480p' | '720p' | '1080p' | '1440p';
+type ViewerQualityChoice = 'auto' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
 type ViewerFpsChoice = 'auto' | 30 | 60 | 90 | 120;
 
 interface ReceivedStats {
@@ -274,6 +290,7 @@ const QUALITY_OPTIONS: { value: ViewerQualityChoice; label: string }[] = [
   { value: '720p', label: '720p' },
   { value: '1080p', label: '1080p' },
   { value: '1440p', label: '2K' },
+  { value: '2160p', label: '4K' },
 ];
 
 const FPS_OPTIONS: { value: ViewerFpsChoice; label: string }[] = [
@@ -350,12 +367,31 @@ export function WatchView({
   authLoading = false,
   authUserId = null,
   defaultMuted = false,
-  miniBlackHotkey = DEFAULT_MINI_BLACK_HOTKEY,
   shortcutMap,
   onRegisterShortcutHandlers,
+  compactMode = false,
+  isSimultaneousBroadcastActive = false,
+  onStreamMetadataChange,
   onOpenAccount,
   onBackHome,
+  externalMiniBlackActive,
+  externalMiniBlackWindowMode = 'compact',
+  externalMiniBlackViewport = null,
+  onRequestToggleDesktopMiniBlack,
+  onRequestReturnFromDesktopMiniBlack,
+  onMiniBlackPlaybackStateChange,
 }: WatchViewProps) {
+  const canUseMiniBlack = getPlatformCapabilities().supportsMiniBlack;
+  const desktopOwnsMiniBlack =
+    canUseMiniBlack && externalMiniBlackActive !== undefined;
+  const externalMiniBlackActiveRef = useRef(Boolean(externalMiniBlackActive));
+  externalMiniBlackActiveRef.current = Boolean(externalMiniBlackActive);
+  const externalMiniBlackViewportRef = useRef<MiniBlackViewportHint | null>(
+    externalMiniBlackViewport,
+  );
+  externalMiniBlackViewportRef.current = externalMiniBlackViewport;
+  const [miniBlackPipelineStats, setMiniBlackPipelineStats] =
+    useState<MiniBlackSchedulerStats | null>(null);
   const resolvedStreamMode: StreamMode =
     streamMode ??
     initialJoinResponse?.stream.streamMode ??
@@ -363,6 +399,22 @@ export function WatchView({
   const [streamInfo, setStreamInfo] = useState<PublicStream | null>(
     initialJoinResponse?.stream ?? null,
   );
+  useEffect(() => {
+    if (!onStreamMetadataChange) return;
+    onStreamMetadataChange({
+      roomName,
+      title: streamInfo?.title ?? null,
+      hostName: streamInfo?.hostName ?? null,
+      streamMode: streamInfo?.streamMode ?? resolvedStreamMode,
+    });
+  }, [
+    onStreamMetadataChange,
+    roomName,
+    streamInfo?.title,
+    streamInfo?.hostName,
+    streamInfo?.streamMode,
+    resolvedStreamMode,
+  ]);
   const [videoTrack, setVideoTrack] = useState<RemoteTrack | null>(null);
   const [audioTrack, setAudioTrack] = useState<RemoteTrack | null>(null);
   const [videoPub, setVideoPub] = useState<RemoteTrackPublication | null>(null);
@@ -482,7 +534,6 @@ export function WatchView({
   const connectionStateRef = useRef<ConnectionState>(connectionState);
   const requiresCodePromptRef = useRef<boolean>(requiresCodePrompt);
   const endedReasonRef = useRef<string | null>(endedReason);
-  const miniBlackHotkeyRef = useRef<OverlayHotkeyConfig>(miniBlackHotkey);
   const shortcutMapRef = useRef<ShortcutMap | undefined>(shortcutMap);
   const videoRecoveryEventsRef = useRef<VideoRecoveryEvent[]>([]);
   const stalledSinceRef = useRef<number | null>(null);
@@ -511,7 +562,6 @@ export function WatchView({
   connectionStateRef.current = connectionState;
   requiresCodePromptRef.current = requiresCodePrompt;
   endedReasonRef.current = endedReason;
-  miniBlackHotkeyRef.current = miniBlackHotkey;
   shortcutMapRef.current = shortcutMap;
   isSourceVideoPausedRef.current = isSourceVideoPaused;
 
@@ -1971,6 +2021,22 @@ export function WatchView({
         leaveStreamSession(roomName, viewerIdentityRef.current, resolvedStreamMode);
         viewerIdentityRef.current = null;
       }
+      if (videoTrackRef.current) {
+        try {
+          videoTrackRef.current.detach();
+        } catch {
+          // ignore detach failure on teardown
+        }
+        videoTrackRef.current = null;
+      }
+      if (audioTrackRef.current) {
+        try {
+          audioTrackRef.current.detach();
+        } catch {
+          // ignore detach failure on teardown
+        }
+        audioTrackRef.current = null;
+      }
       if (p2pSessionRef.current) {
         void p2pSessionRef.current.disconnect(false);
         p2pSessionRef.current = null;
@@ -2100,9 +2166,11 @@ export function WatchView({
       const pub = videoPubRef.current;
       if (!pub || !pub.isSubscribed) return;
 
-      const inPiP =
-        isVideoTrackInPictureInPicture(videoElRef.current) ||
-        miniPlayerModeRef.current !== 'none';
+      const inPiP = canUseMiniBlack
+        ? isVideoTrackInPictureInPicture(videoElRef.current) ||
+          miniPlayerModeRef.current !== 'none' ||
+          externalMiniBlackActiveRef.current
+        : false;
       const shouldEnableVideo =
         document.visibilityState !== 'hidden' || inPiP;
 
@@ -2140,21 +2208,31 @@ export function WatchView({
 
     const el = videoElRef.current;
     document.addEventListener('visibilitychange', syncVisibilitySubscription);
-    el?.addEventListener('enterpictureinpicture', syncVisibilitySubscription);
-    el?.addEventListener('leavepictureinpicture', handleLeaveNativePiP);
+    if (canUseMiniBlack) {
+      el?.addEventListener('enterpictureinpicture', syncVisibilitySubscription);
+      el?.addEventListener('leavepictureinpicture', handleLeaveNativePiP);
+    }
 
     return () => {
       document.removeEventListener('visibilitychange', syncVisibilitySubscription);
-      el?.removeEventListener(
-        'enterpictureinpicture',
-        syncVisibilitySubscription,
-      );
-      el?.removeEventListener(
-        'leavepictureinpicture',
-        handleLeaveNativePiP,
-      );
+      if (canUseMiniBlack) {
+        el?.removeEventListener(
+          'enterpictureinpicture',
+          syncVisibilitySubscription,
+        );
+        el?.removeEventListener(
+          'leavepictureinpicture',
+          handleLeaveNativePiP,
+        );
+      }
     };
-  }, [videoPub, miniPlayerMode, applyPreferencesToPublication]);
+  }, [
+    videoPub,
+    miniPlayerMode,
+    externalMiniBlackActive,
+    canUseMiniBlack,
+    applyPreferencesToPublication,
+  ]);
 
   // Automatic silent black-screen / stalled-video watchdog & recovery (keeps audio & room live)
   useEffect(() => {
@@ -2185,7 +2263,8 @@ export function WatchView({
       const isHiddenTab =
         typeof document !== 'undefined' &&
         document.visibilityState === 'hidden' &&
-        miniPlayerModeRef.current !== 'document-pip';
+        miniPlayerModeRef.current !== 'document-pip' &&
+        !externalMiniBlackActiveRef.current;
       const isTrackMuted = Boolean(
         pub?.isMuted ||
           track?.isMuted ||
@@ -2376,36 +2455,103 @@ export function WatchView({
           // ignore
         }
       }
-      if (miniPlayerModeRef.current === 'electron-overlay') {
+      if (
+        !desktopOwnsMiniBlack &&
+        miniPlayerModeRef.current === 'electron-overlay'
+      ) {
         window.blackStreamDesktop?.toggleElectronMiniBlack?.({ active: false });
       }
     };
-  }, []);
+  }, [desktopOwnsMiniBlack]);
 
-  // Stream live video frames & audio state to focusless Electron Mini Black overlay window
-  // Uses async canvas.toBlob + single-flight backpressure + adaptive cadence so Mini Black
-  // never stalls main-thread WebRTC decoding, rendering, or broadcaster capture.
+  const isElectronMiniBlackActive =
+    canUseMiniBlack &&
+    (miniPlayerMode === 'electron-overlay' || Boolean(externalMiniBlackActive));
+  const isAnyMiniBlackActive =
+    canUseMiniBlack &&
+    (miniPlayerMode !== 'none' || Boolean(externalMiniBlackActive));
+
+  // Stream live high-resolution video frames to the independent Desktop Electron Mini Tela window.
+  // Uses zero-Base64 binary JPEG SIMD encoding + requestVideoFrameCallback synchronization
+  // + dynamic viewport-matched supersampling (960px compact / 1280px expanded / 1920px+ fullscreen)
+  // so Mini Tela maintains crisp clarity and 45-60 FPS fluidity even when main window is hidden.
+  const miniBlackSchedulerRef = useRef<MiniBlackFrameScheduler<Uint8Array | string> | null>(
+    null,
+  );
+
   useEffect(() => {
-    if (miniPlayerMode !== 'electron-overlay') return undefined;
+    const scheduler = miniBlackSchedulerRef.current;
+    if (!scheduler) return;
+    const updatedProfile = computeMiniBlackFrameProfile(
+      externalMiniBlackWindowMode,
+      externalMiniBlackViewport,
+    );
+    scheduler.updateOptions({
+      baseIntervalMs: updatedProfile.baseIntervalMs,
+      maxIntervalMs: updatedProfile.maxIntervalMs,
+      maxWidth: updatedProfile.maxWidth,
+      minHeight: updatedProfile.minHeight,
+      quality: updatedProfile.quality,
+      mimeType: updatedProfile.mimeType,
+    });
+  }, [
+    externalMiniBlackWindowMode,
+    externalMiniBlackViewport?.width,
+    externalMiniBlackViewport?.height,
+    externalMiniBlackViewport?.scaleFactor,
+  ]);
+
+  useEffect(() => {
+    if (!isElectronMiniBlackActive) {
+      miniBlackSchedulerRef.current = null;
+      setMiniBlackPipelineStats(null);
+      return undefined;
+    }
     const bridge = window.blackStreamDesktop;
-    if (!bridge?.sendElectronMiniBlackFrame) return undefined;
+    const useBinaryTransport = Boolean(bridge?.sendElectronMiniBlackFrameBinary);
+    if (!useBinaryTransport && !bridge?.sendElectronMiniBlackFrame) {
+      return undefined;
+    }
+
+    // Re-assert high-quality video subscription immediately when Mini Tela opens
+    if (videoPubRef.current && videoPubRef.current.isSubscribed) {
+      if (!videoPubRef.current.isEnabled) {
+        videoPubRef.current.setEnabled(true);
+      }
+      applyPreferencesToPublication(
+        videoPubRef.current,
+        selectedQualityRef.current,
+        selectedFpsRef.current,
+        true,
+      );
+    }
 
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return undefined;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
-    const scheduler = new MiniBlackFrameScheduler({
-      baseIntervalMs: 80,
-      maxIntervalMs: 200,
-      maxWidth: 360,
-      minHeight: 144,
-      quality: 0.62,
-      slowEncodeThresholdMs: 12,
-      fastEncodeThresholdMs: 8,
+    const frameProfile = computeMiniBlackFrameProfile(
+      externalMiniBlackWindowMode,
+      externalMiniBlackViewportRef.current,
+    );
+
+    const scheduler = new MiniBlackFrameScheduler<Uint8Array | string>({
+      baseIntervalMs: frameProfile.baseIntervalMs,
+      maxIntervalMs: frameProfile.maxIntervalMs,
+      maxWidth: frameProfile.maxWidth,
+      minHeight: frameProfile.minHeight,
+      quality: frameProfile.quality,
+      mimeType: frameProfile.mimeType,
+      slowEncodeThresholdMs: 18,
+      fastEncodeThresholdMs: 9,
     });
+    miniBlackSchedulerRef.current = scheduler;
 
     let active = true;
     let timerId: number | null = null;
+    let lastStatsPublishAt = 0;
 
     const runNextTick = async () => {
       if (!active) return;
@@ -2413,18 +2559,43 @@ export function WatchView({
       await scheduler.tick({
         video,
         localPaused: localPausedRef.current,
-        encodeFrame: async ({ width, height, quality }) => {
+        encodeFrame: async ({ width, height, quality, mimeType }) => {
           if (!active || !video) return null;
           if (canvas.width !== width || canvas.height !== height) {
             canvas.width = width;
             canvas.height = height;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
           }
           ctx.drawImage(video, 0, 0, width, height);
-          return encodeCanvasToDataUrlAsync(canvas, 'image/webp', quality);
+          if (useBinaryTransport) {
+            return encodeCanvasToBinaryAsync(canvas, mimeType, quality);
+          }
+          return encodeCanvasToDataUrlAsync(canvas, mimeType, quality);
         },
-        onFrame: (frameUrl) => {
-          if (active) {
-            bridge.sendElectronMiniBlackFrame?.(frameUrl);
+        onFrame: (frame, meta) => {
+          if (!active) return;
+          if (useBinaryTransport && frame instanceof Uint8Array) {
+            const statsSnap = scheduler.getStats();
+            bridge?.sendElectronMiniBlackFrameBinary?.({
+              bytes: frame,
+              mimeType: frameProfile.mimeType,
+              width: meta.width,
+              height: meta.height,
+              sourceWidth: meta.sourceWidth,
+              sourceHeight: meta.sourceHeight,
+              capturedAt: Date.now(),
+              encodeMs: meta.encodeMs,
+              targetFps: statsSnap.targetFps,
+              sequence: meta.sequence,
+            });
+          } else if (typeof frame === 'string') {
+            bridge?.sendElectronMiniBlackFrame?.(frame);
+          }
+          const now = Date.now();
+          if (now - lastStatsPublishAt >= 1000) {
+            lastStatsPublishAt = now;
+            setMiniBlackPipelineStats(scheduler.getStats());
           }
         },
       });
@@ -2438,30 +2609,31 @@ export function WatchView({
     return () => {
       active = false;
       scheduler.dispose();
+      if (miniBlackSchedulerRef.current === scheduler) {
+        miniBlackSchedulerRef.current = null;
+      }
       if (timerId !== null) {
         window.clearTimeout(timerId);
       }
     };
-  }, [miniPlayerMode]);
+  }, [isElectronMiniBlackActive, applyPreferencesToPublication]);
 
   useEffect(() => {
-    if (miniPlayerMode !== 'electron-overlay') return;
+    if (desktopOwnsMiniBlack) return;
+    if (!canUseMiniBlack || miniPlayerMode !== 'electron-overlay') return;
     window.blackStreamDesktop?.toggleElectronMiniBlack?.({
       active: true,
       title: streamInfo?.title || 'BLACK STREAM',
-      hotkeyLabel:
-        shortcutMap?.miniBlackToggle?.label || miniBlackHotkey.label,
-      returnHotkeyLabel:
-        shortcutMap?.miniBlackReturn?.label || 'Shift+I',
+      hotkeyLabel: shortcutMap?.miniBlackToggle?.label || 'F9',
       muted,
       volume,
     });
   }, [
+    desktopOwnsMiniBlack,
+    canUseMiniBlack,
     miniPlayerMode,
     streamInfo?.title,
     shortcutMap?.miniBlackToggle?.label,
-    shortcutMap?.miniBlackReturn?.label,
-    miniBlackHotkey.label,
     muted,
     volume,
   ]);
@@ -2558,13 +2730,19 @@ export function WatchView({
           // Black Viewer Layer Recovery: prevent getting stuck on 720p after startup BWE ramp-up
           // when viewer selected 1080p/2K (or Auto on large viewport) and network/decoder are healthy
           if (videoPubRef.current && videoPubRef.current.isSubscribed) {
+            const effectiveCssW = externalMiniBlackActiveRef.current
+              ? Math.max(stageSizeRef.current.width || 0, 1280)
+              : stageSizeRef.current.width || null;
+            const effectiveCssH = externalMiniBlackActiveRef.current
+              ? Math.max(stageSizeRef.current.height || 0, 720)
+              : stageSizeRef.current.height || null;
             const recoveryDecision = layerRecoveryControllerRef.current.evaluate({
               selectedQuality: selectedQualityRef.current,
               pubCaps: latestCaps,
               sourceMaxHeight: currentSourceMaxH,
               telemetry,
-              playerCssWidth: stageSizeRef.current.width || null,
-              playerCssHeight: stageSizeRef.current.height || null,
+              playerCssWidth: effectiveCssW,
+              playerCssHeight: effectiveCssH,
               now,
             });
             if (recoveryDecision.shouldReassert) {
@@ -2889,6 +3067,16 @@ export function WatchView({
 
   const handleToggleMiniPlayer = useCallback(
     async (options?: { preferElectronOverlay?: boolean }) => {
+      if (!getPlatformCapabilities().supportsMiniBlack) {
+        return;
+      }
+      if (onRequestToggleDesktopMiniBlack) {
+        if (miniPlayerModeRef.current !== 'none') {
+          await handleCloseMiniPlayer();
+        }
+        onRequestToggleDesktopMiniBlack();
+        return;
+      }
       if (miniPlayerModeRef.current !== 'none') {
         await handleCloseMiniPlayer();
         return;
@@ -2908,6 +3096,27 @@ export function WatchView({
       const canElectronMiniBlack = Boolean(
         window.blackStreamDesktop?.toggleElectronMiniBlack,
       );
+      // Desktop Electron single-window rule: NEVER spawn in-app MiniPlayerOverlay,
+      // Document PiP, or Video PiP duplicates when Electron's external Mini Tela exists.
+      if (canElectronMiniBlack) {
+        if (currentlyFullscreen && document.exitFullscreen) {
+          try {
+            await document.exitFullscreen();
+          } catch {
+            // Ignore fullscreen exit refusal
+          }
+        }
+        window.blackStreamDesktop?.toggleElectronMiniBlack?.({
+          active: true,
+          title: streamInfoRef.current?.title || 'BLACK STREAM',
+          hotkeyLabel: shortcutMapRef.current?.miniBlackToggle?.label || 'F9',
+          muted: mutedRef.current,
+          volume: volumeRef.current,
+        });
+        setMiniPlayerMode('electron-overlay');
+        return;
+      }
+
       const isHiddenOrBackground =
         typeof document !== 'undefined' && document.visibilityState === 'hidden';
       const shouldUseElectron =
@@ -2916,8 +3125,8 @@ export function WatchView({
 
       const docPipApi = !shouldUseElectron ? getDocumentPiPApi() : null;
 
-      // Tier 1 (Chrome / Edge): Call Document Picture-in-Picture synchronously BEFORE any await
-      // so Chrome preserves navigator.userActivation!
+      // Tier 1 (Desktop Document PiP): Call Document Picture-in-Picture synchronously BEFORE any await
+      // so Chromium preserves navigator.userActivation!
       if (docPipApi && track) {
         let pipWin: DocumentPiPWindowLike | null = null;
         try {
@@ -2928,7 +3137,7 @@ export function WatchView({
           pipWin = await pipPromise;
           docPipWindowRef.current = pipWin;
           const doc = pipWin.document;
-          doc.title = `${streamInfoRef.current?.title || 'BLACK STREAM'} — Mini Black`;
+          doc.title = `${streamInfoRef.current?.title || 'BLACK STREAM'} — Mini Tela`;
           copyStylesIntoPiPWindow(doc);
           doc.body.className =
             'bg-[#060608] text-[#F7F7F8] antialiased m-0 overflow-hidden select-none';
@@ -2940,19 +3149,11 @@ export function WatchView({
           doc.addEventListener('keydown', (ev: KeyboardEvent) => {
             if (isEditableKeyboardTarget(ev.target)) return;
             const toggleBinding = shortcutMapRef.current?.miniBlackToggle;
-            const returnBinding = shortcutMapRef.current?.miniBlackReturn;
-            const floatingBinding = getPlatformCapabilities().supportsGlobalF10MiniPanel
-              ? shortcutMapRef.current?.floatingPanelToggle
-              : undefined;
             const playPauseBinding = shortcutMapRef.current?.playerPlayPause;
             const muteBinding = shortcutMapRef.current?.playerMuteToggle;
 
             const matchesReturnOrClose =
-              (toggleBinding
-                ? matchesShortcutBinding(ev, toggleBinding)
-                : matchesOverlayHotkey(ev, miniBlackHotkeyRef.current)) ||
-              (returnBinding ? matchesShortcutBinding(ev, returnBinding) : false) ||
-              (floatingBinding ? matchesShortcutBinding(ev, floatingBinding) : false);
+              toggleBinding ? matchesShortcutBinding(ev, toggleBinding) : false;
 
             if (matchesReturnOrClose) {
               ev.preventDefault();
@@ -3009,16 +3210,12 @@ export function WatchView({
         }
       }
 
-      // Tier 2: Electron Mini Black fallback
+      // Tier 2: Electron Mini Tela fallback
       if (canElectronMiniBlack) {
         window.blackStreamDesktop?.toggleElectronMiniBlack?.({
           active: true,
           title: streamInfoRef.current?.title || 'BLACK STREAM',
-          hotkeyLabel:
-            shortcutMapRef.current?.miniBlackToggle?.label ||
-            miniBlackHotkeyRef.current.label,
-          returnHotkeyLabel:
-            shortcutMapRef.current?.miniBlackReturn?.label || 'Shift+I',
+          hotkeyLabel: shortcutMapRef.current?.miniBlackToggle?.label || 'F9',
           muted: mutedRef.current,
           volume: volumeRef.current,
         });
@@ -3044,26 +3241,64 @@ export function WatchView({
       // Tier 4: In-app draggable & resizable Mini Black
       setMiniPlayerMode('in-app');
     },
-    [handleCloseMiniPlayer],
+    [handleCloseMiniPlayer, onRequestToggleDesktopMiniBlack],
   );
 
-  // Listen for Electron Mini Black HUD control commands
+  const miniBlackCommandHandlersRef = useRef<{
+    togglePlayPause: () => void;
+    toggleMute: () => void;
+    unlockAudio: () => void;
+    selectQuality: (choice: ViewerQualityChoice) => void;
+    isQualityAvailable: (choice: ViewerQualityChoice) => boolean;
+    safeReconnect: () => void;
+  }>({
+    togglePlayPause: () => {},
+    toggleMute: () => {},
+    unlockAudio: () => {},
+    selectQuality: () => {},
+    isQualityAvailable: () => false,
+    safeReconnect: () => {},
+  });
+
+  // Listen for real Electron Mini Black window playback control commands
   useEffect(() => {
     const bridge = window.blackStreamDesktop;
     if (!bridge?.onElectronMiniBlackCommand) return undefined;
     return bridge.onElectronMiniBlackCommand((cmd) => {
       if (!cmd || typeof cmd.type !== 'string') return;
-      if (cmd.type === 'toggle-mute') {
-        setMuted((m) => !m);
+      if (cmd.type === 'toggle-play-pause') {
+        miniBlackCommandHandlersRef.current.togglePlayPause();
+      } else if (cmd.type === 'toggle-mute') {
+        miniBlackCommandHandlersRef.current.toggleMute();
       } else if (cmd.type === 'set-volume') {
         const nextVol = Math.max(0, Math.min(1, Number(cmd.payload ?? 1)));
         setVolume(nextVol);
         if (nextVol > 0) setMuted(false);
-      } else if (cmd.type === 'return-focus' || cmd.type === 'close') {
+      } else if (cmd.type === 'unlock-audio') {
+        miniBlackCommandHandlersRef.current.unlockAudio();
+      } else if (cmd.type === 'set-quality') {
+        const requested = String(cmd.payload ?? '') as ViewerQualityChoice;
+        if (
+          (requested === 'auto' ||
+            requested === '480p' ||
+            requested === '720p' ||
+            requested === '1080p' ||
+            requested === '1440p' ||
+            requested === '2160p') &&
+          miniBlackCommandHandlersRef.current.isQualityAvailable(requested)
+        ) {
+          miniBlackCommandHandlersRef.current.selectQuality(requested);
+        }
+      } else if (cmd.type === 'safe-reconnect') {
+        miniBlackCommandHandlersRef.current.safeReconnect();
+      } else if (
+        !desktopOwnsMiniBlack &&
+        (cmd.type === 'return-focus' || cmd.type === 'close')
+      ) {
         void handleCloseMiniPlayer();
       }
     });
-  }, [handleCloseMiniPlayer]);
+  }, [desktopOwnsMiniBlack, handleCloseMiniPlayer]);
 
   const handleUnlockAudio = useCallback(async () => {
     const room = roomRef.current;
@@ -3188,42 +3423,36 @@ export function WatchView({
   useEffect(() => {
     if (!onRegisterShortcutHandlers) return;
     onRegisterShortcutHandlers({
-      miniBlackToggle: () => {
-        if (requiresCodePromptRef.current || endedReasonRef.current) return;
-        if (!videoTrackRef.current && miniPlayerModeRef.current === 'none') return;
-        const isDesktop = Boolean(window.blackStreamDesktop?.toggleElectronMiniBlack);
-        void handleToggleMiniPlayer({ preferElectronOverlay: isDesktop });
-      },
-      miniBlackReturn: () => {
-        if (miniPlayerModeRef.current !== 'none') {
-          void handleCloseMiniPlayer();
-        }
-      },
+      ...(canUseMiniBlack
+        ? {
+            miniBlackToggle: () => {
+              if (requiresCodePromptRef.current || endedReasonRef.current) return;
+              if (!videoTrackRef.current && miniPlayerModeRef.current === 'none') return;
+              const isDesktop = Boolean(
+                window.blackStreamDesktop?.toggleElectronMiniBlack,
+              );
+              void handleToggleMiniPlayer({ preferElectronOverlay: isDesktop });
+            },
+          }
+        : {}),
       playerPlayPause: handleToggleLocalPlayPause,
       playerMuteToggle: handleToggleMuteAction,
-      playerTheaterToggle: handleToggleTheaterMode,
       playerFullscreenToggle: () => {
         if (requiresCodePromptRef.current || endedReasonRef.current) return;
         void handleToggleFullscreen();
       },
-      playerControlsToggle: handleToggleControlsVisibility,
-      playerReconnect: handleSafeReconnect,
-      playerScaleUp: () => handleAdjustPlayerScale('up'),
-      playerScaleDown: () => handleAdjustPlayerScale('down'),
-      playerViewReset: handleResetPlayerView,
     });
+    return () => {
+      onRegisterShortcutHandlers({});
+    };
   }, [
+    canUseMiniBlack,
     onRegisterShortcutHandlers,
     handleToggleMiniPlayer,
     handleCloseMiniPlayer,
     handleToggleLocalPlayPause,
     handleToggleMuteAction,
-    handleToggleTheaterMode,
     handleToggleFullscreen,
-    handleToggleControlsVisibility,
-    handleSafeReconnect,
-    handleAdjustPlayerScale,
-    handleResetPlayerView,
   ]);
 
   const sourceMaxHeight = getSourceMaxHeight(streamInfo, videoPub);
@@ -3265,21 +3494,99 @@ export function WatchView({
   const selectedQualityLabel =
     selectedQuality === 'auto'
       ? 'Automático'
-      : selectedQuality === '1440p'
-        ? '2K'
-        : selectedQuality;
+      : selectedQuality === '2160p'
+        ? '4K'
+        : selectedQuality === '1440p'
+          ? '2K'
+          : selectedQuality;
   const selectedFpsLabel =
     selectedFps === 'auto' ? 'Automático' : `${selectedFps} FPS`;
 
-  const browserOverlayCaps = useMemo(
-    () => detectBrowserOverlayCapabilities(),
-    [],
-  );
   const availablePiPQualities = QUALITY_OPTIONS.filter((opt) =>
     isQualityAvailable(opt.value),
   );
-  const activeMiniBlackLabel =
-    shortcutMap?.miniBlackToggle?.label || miniBlackHotkey.label;
+
+  miniBlackCommandHandlersRef.current = {
+    togglePlayPause: handleToggleLocalPlayPause,
+    toggleMute: handleToggleMuteAction,
+    unlockAudio: () => {
+      void handleUnlockAudio();
+    },
+    selectQuality: handleSelectQuality,
+    isQualityAvailable,
+    safeReconnect: handleSafeReconnect,
+  };
+
+  const availablePiPQualitiesSignature = availablePiPQualities
+    .map((opt) => `${opt.value}:${opt.label}`)
+    .join('|');
+  const miniBlackResolutionText =
+    receivedStats.width && receivedStats.height
+      ? `${receivedStats.width}×${receivedStats.height}`
+      : streamInfo?.actualHeight
+        ? `${streamInfo.actualHeight}p`
+        : '--';
+  const miniBlackFpsText =
+    receivedStats.fps && receivedStats.fps > 0
+      ? `${Math.round(receivedStats.fps)} FPS`
+      : streamInfo?.actualFps
+        ? `${Math.round(streamInfo.actualFps)} FPS`
+        : '--';
+  const miniBlackIsReconnecting =
+    connectionState === ConnectionState.Reconnecting ||
+    isRecoveringVideo ||
+    hostTemporarilyOffline ||
+    Boolean(p2pReconnectNotice);
+  const miniBlackConnectionState: MiniBlackPlaybackSnapshot['connectionState'] =
+    endedReason
+      ? 'ended'
+      : miniBlackIsReconnecting
+        ? 'reconnecting'
+        : connectionState === ConnectionState.Connected
+          ? 'connected'
+          : connectionState === ConnectionState.Connecting
+            ? 'connecting'
+            : 'disconnected';
+
+  useEffect(() => {
+    if (!onMiniBlackPlaybackStateChange) return;
+    onMiniBlackPlaybackStateChange({
+      roomName,
+      title: streamInfo?.title || 'BLACK STREAM',
+      hostName: streamInfo?.hostName || null,
+      muted,
+      volume,
+      localPaused,
+      canPlaybackAudio,
+      hasAudioTrack: Boolean(audioTrack),
+      selectedQuality,
+      availableQualities: availablePiPQualities,
+      resolutionText: miniBlackResolutionText,
+      fpsText: miniBlackFpsText,
+      connectionState: miniBlackConnectionState,
+      connectionLabel: connStatus.label,
+      isReconnecting: miniBlackIsReconnecting,
+      endedReason,
+    });
+  }, [
+    onMiniBlackPlaybackStateChange,
+    roomName,
+    streamInfo?.title,
+    streamInfo?.hostName,
+    muted,
+    volume,
+    localPaused,
+    canPlaybackAudio,
+    audioTrack,
+    selectedQuality,
+    availablePiPQualitiesSignature,
+    miniBlackResolutionText,
+    miniBlackFpsText,
+    miniBlackConnectionState,
+    connStatus.label,
+    miniBlackIsReconnecting,
+    endedReason,
+  ]);
   const stageContainerStyle =
     !theaterMode && !isFullscreen && playerScalePercent !== 100
       ? {
@@ -3315,7 +3622,11 @@ export function WatchView({
     (!hasActiveContinuityInterruption || continuityDisplay.keepFrozenFrameVisible);
 
   return (
-    <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+    <div
+      className={`${
+        compactMode ? 'min-h-0 h-full' : 'min-h-screen'
+      } bg-[#060608] text-[#F7F7F8] flex flex-col`}
+    >
       {/* Top bar */}
       {!controlsHidden && (
         <header className="border-b border-white/[0.08] bg-[#080607]">
@@ -3324,10 +3635,17 @@ export function WatchView({
               <button
                 type="button"
                 onClick={onBackHome}
+                title={
+                  isSimultaneousBroadcastActive
+                    ? 'Fechar apenas esta visualização — sua transmissão continua ao vivo'
+                    : 'Voltar'
+                }
                 className="min-h-[44px] min-w-[44px] px-2 -ml-2 rounded-lg text-sm text-[#A1A1AA] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
               >
                 <ArrowLeft className="w-4 h-4" />
-                <span className="hidden sm:inline">Voltar</span>
+                <span className="hidden sm:inline">
+                  {isSimultaneousBroadcastActive ? 'Fechar visualização' : 'Voltar'}
+                </span>
               </button>
 
               <div className="min-w-0">
@@ -3410,7 +3728,7 @@ export function WatchView({
               className="absolute top-3 right-3 z-30 min-h-[34px] px-3 rounded-lg border border-white/15 bg-black/75 hover:bg-black/90 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer backdrop-blur-sm"
             >
               <Eye className="w-3.5 h-3.5 text-[#EF4444]" />
-              Mostrar controles ({shortcutMap?.playerControlsToggle?.label || 'H'})
+              Mostrar controles
             </button>
           )}
           {requiresCodePrompt ? (
@@ -3490,7 +3808,9 @@ export function WatchView({
                       : 'bg-[#DC2626] hover:bg-[#EF4444] text-white'
                   }`}
                 >
-                  Voltar para Transmissões
+                  {isSimultaneousBroadcastActive
+                    ? 'Fechar visualização'
+                    : 'Voltar para Transmissões'}
                 </button>
               </div>
             </div>
@@ -3549,15 +3869,21 @@ export function WatchView({
                 </div>
               )}
 
-              {miniPlayerMode !== 'none' && (
+              {isAnyMiniBlackActive && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090607]/92 text-center px-4 gap-3 z-10">
                   <PictureInPicture2 className="w-8 h-8 text-[#EF4444]" />
                   <p className="text-sm font-semibold text-white">
-                    Reproduzindo no Mini Black
+                    Reproduzindo no Mini Tela
                   </p>
                   <button
                     type="button"
-                    onClick={() => void handleCloseMiniPlayer()}
+                    onClick={() => {
+                      if (onRequestReturnFromDesktopMiniBlack) {
+                        onRequestReturnFromDesktopMiniBlack();
+                      } else {
+                        void handleCloseMiniPlayer();
+                      }
+                    }}
                     className="min-h-[40px] px-4 py-2 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
                     <CornerUpLeft className="w-3.5 h-3.5" />
@@ -3676,7 +4002,7 @@ export function WatchView({
                   type="button"
                   disabled={playerScalePercent <= PLAYER_SCALE_STEPS[0]}
                   onClick={() => handleAdjustPlayerScale('down')}
-                  title={`Diminuir tamanho do player (${shortcutMap?.playerScaleDown?.label || 'Alt+Seta ↓'})`}
+                  title="Diminuir tamanho do player"
                   aria-label="Diminuir tamanho do player"
                   className="w-7 h-7 rounded text-[#D4D4D8] hover:text-white hover:bg-white/[0.08] inline-flex items-center justify-center cursor-pointer disabled:opacity-40"
                 >
@@ -3692,7 +4018,7 @@ export function WatchView({
                     PLAYER_SCALE_STEPS[PLAYER_SCALE_STEPS.length - 1]
                   }
                   onClick={() => handleAdjustPlayerScale('up')}
-                  title={`Aumentar tamanho do player (${shortcutMap?.playerScaleUp?.label || 'Alt+Seta ↑'})`}
+                  title="Aumentar tamanho do player"
                   aria-label="Aumentar tamanho do player"
                   className="w-7 h-7 rounded text-[#D4D4D8] hover:text-white hover:bg-white/[0.08] inline-flex items-center justify-center cursor-pointer disabled:opacity-40"
                 >
@@ -3704,7 +4030,7 @@ export function WatchView({
             <button
               type="button"
               onClick={handleToggleControlsVisibility}
-              title={`Ocultar controles (${shortcutMap?.playerControlsToggle?.label || 'H'})`}
+              title="Ocultar controles"
               aria-label="Ocultar controles do player"
               className="bs-fx-btn min-h-[44px] px-3 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -3715,7 +4041,7 @@ export function WatchView({
             <button
               type="button"
               onClick={handleToggleTheaterMode}
-              title={`Modo teatro (${shortcutMap?.playerTheaterToggle?.label || 'T'})`}
+              title="Modo teatro"
               aria-label={theaterMode ? 'Sair do modo teatro' : 'Ativar modo teatro'}
               className={`bs-fx-btn min-h-[44px] px-3 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
                 theaterMode
@@ -3731,7 +4057,7 @@ export function WatchView({
               <button
                 type="button"
                 onClick={handleResetPlayerView}
-                title={`Restaurar visualização (${shortcutMap?.playerViewReset?.label || 'Alt+0'})`}
+                title="Restaurar visualização"
                 aria-label="Restaurar visualização padrão do player"
                 className="bs-fx-btn min-h-[44px] px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-[#D4D4D8] hover:text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
               >
@@ -3739,35 +4065,52 @@ export function WatchView({
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={!videoTrack}
-              onClick={() => void handleToggleMiniPlayer()}
-              title={`Mini Black (${activeMiniBlackLabel})`}
-              aria-label={
-                miniPlayerMode !== 'none'
-                  ? 'Voltar ao player normal'
-                  : 'Abrir Mini Black'
-              }
-              className={`bs-fx-btn min-h-[44px] px-3 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                miniPlayerMode !== 'none'
-                  ? 'bg-[#DC2626] text-white'
-                  : 'bg-white/[0.05] hover:bg-white/[0.1] text-white'
-              }`}
-            >
-              <PictureInPicture2 className="w-4 h-4" />
-              <span className="hidden sm:inline">
-                {miniPlayerMode !== 'none' ? 'Voltar ao player' : 'Mini Black'}
-              </span>
-              <span className="hidden md:inline px-1.5 py-0.5 rounded bg-black/30 text-[10px] font-mono-tabular text-[#D4D4D8]">
-                {activeMiniBlackLabel}
-              </span>
-            </button>
+            {canUseMiniBlack && (
+              <button
+                type="button"
+                disabled={
+                  !videoTrack &&
+                  !isAnyMiniBlackActive &&
+                  !onRequestToggleDesktopMiniBlack
+                }
+                onClick={() => void handleToggleMiniPlayer()}
+                title={
+                  shortcutMap?.miniBlackToggle?.enabled && shortcutMap?.miniBlackToggle?.label
+                    ? `Mini Tela (${shortcutMap.miniBlackToggle.label})`
+                    : 'Mini Tela'
+                }
+                aria-label={
+                  isAnyMiniBlackActive
+                    ? 'Voltar ao player normal'
+                    : 'Abrir Mini Tela'
+                }
+                className={`bs-fx-btn min-h-[44px] px-3 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                  isAnyMiniBlackActive
+                    ? 'bg-[#DC2626] text-white'
+                    : 'bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                }`}
+              >
+                <PictureInPicture2 className="w-4 h-4" />
+                <span className="hidden sm:inline">
+                  {isAnyMiniBlackActive ? 'Voltar ao player' : 'Mini Tela'}
+                </span>
+                {shortcutMap?.miniBlackToggle?.enabled && shortcutMap?.miniBlackToggle?.label && (
+                  <span className="hidden md:inline px-1.5 py-0.5 rounded bg-black/30 text-[10px] font-mono-tabular text-[#D4D4D8]">
+                    {shortcutMap.miniBlackToggle.label}
+                  </span>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => void handleToggleFullscreen()}
-              title={`Tela cheia (${shortcutMap?.playerFullscreenToggle?.label || 'F'})`}
+              title={
+                shortcutMap?.playerFullscreenToggle?.enabled &&
+                shortcutMap?.playerFullscreenToggle?.label
+                  ? `Tela cheia (${shortcutMap.playerFullscreenToggle.label})`
+                  : 'Tela cheia'
+              }
               aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
               className="bs-fx-btn min-h-[44px] min-w-[44px] px-3 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -3914,14 +4257,6 @@ export function WatchView({
               </div>
             </div>
           </div>
-
-          <p className="text-[11px] text-[#A1A1AA]">
-            <span className="text-[#E4E4E7] font-medium">Mini Black no navegador:</span>{' '}
-            {browserOverlayCaps.capabilitySummary}
-            {browserOverlayCaps.unavailableDetails
-              ? ` ${browserOverlayCaps.unavailableDetails}`
-              : ''}
-          </p>
 
           {(hasUnavailableQuality || hasUnavailableFps || limitationNotice) && (
             <p className="text-xs text-[#A1A1AA]">
@@ -4144,6 +4479,74 @@ export function WatchView({
             </div>
           </div>
 
+          {/* Desktop-only real pipeline bottleneck & Mini Tela telemetry */}
+          {Boolean(window.blackStreamDesktop) && (() => {
+            const bottleneck = identifyPipelineBottleneck({
+              configuredFps:
+                typeof selectedFps === 'number' ? selectedFps : sourceMaxFps,
+              sourceHeight:
+                streamInfo?.originDiagnostics?.sourceHeight ?? sourceMaxHeight,
+              captureFps: streamInfo?.originDiagnostics?.captureFps ?? null,
+              sentHeight:
+                streamInfo?.originDiagnostics?.encodedHeight ?? null,
+              sentFps: streamInfo?.originDiagnostics?.encodeFps ?? null,
+              encodeTimeMs: streamInfo?.originDiagnostics?.encodeTimeMs ?? null,
+              qualityLimitationReason:
+                streamInfo?.originDiagnostics?.qualityLimitationReason ?? null,
+              packetLossRate: receivedStats.lossRate ?? null,
+              rttMs: p2pTelemetry?.rttMs ?? null,
+              receivedHeight: receivedStats.height ?? null,
+              receivedFps: receivedStats.receivedFps ?? null,
+              decodedFps: receivedStats.decodedFps ?? null,
+              renderedFps: receivedStats.renderedFps ?? null,
+              decodeTimeMs: receivedStats.decodeTimeMs ?? null,
+              miniBlackStats: miniBlackPipelineStats,
+            });
+            return (
+              <div className="pt-3 border-t border-white/[0.06] space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                    Diagnóstico de gargalo (Desktop real)
+                  </span>
+                  <span
+                    className={`font-mono-tabular text-[11px] font-semibold ${
+                      bottleneck.stage === 'none'
+                        ? 'text-emerald-400'
+                        : 'text-[#FCA5A5]'
+                    }`}
+                  >
+                    {bottleneck.label}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#A1A1AA]">{bottleneck.detail}</p>
+                {miniBlackPipelineStats && (
+                  <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-3 py-2 flex flex-wrap items-center justify-between gap-2 font-mono-tabular text-[11px] text-[#D4D4D8]">
+                    <span>
+                      Mini Tela (Canvas binário):{' '}
+                      {miniBlackPipelineStats.sourceWidth > 0 &&
+                      miniBlackPipelineStats.sourceHeight > 0
+                        ? `${miniBlackPipelineStats.sourceWidth}×${miniBlackPipelineStats.sourceHeight}`
+                        : 'Origem'}{' '}
+                      →{' '}
+                      {miniBlackPipelineStats.lastWidth > 0 &&
+                      miniBlackPipelineStats.lastHeight > 0
+                        ? `${miniBlackPipelineStats.lastWidth}×${miniBlackPipelineStats.lastHeight}`
+                        : 'Aguardando'}
+                    </span>
+                    <span>
+                      {miniBlackPipelineStats.deliveredFps} /{' '}
+                      {miniBlackPipelineStats.targetFps} FPS ·{' '}
+                      {miniBlackPipelineStats.lastEncodeMs} ms/fr
+                      {miniBlackPipelineStats.droppedOverload > 0
+                        ? ` · ${miniBlackPipelineStats.droppedOverload} desc.`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Real WebRTC Audio Telemetry */}
           <div className="pt-3 border-t border-white/[0.06] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -4301,11 +4704,15 @@ export function WatchView({
         )}
       </main>
 
-      {miniPlayerMode === 'in-app' && !endedReason && !requiresCodePrompt && (
+      {canUseMiniBlack &&
+        !window.blackStreamDesktop?.toggleElectronMiniBlack &&
+        miniPlayerMode === 'in-app' &&
+        !endedReason &&
+        !requiresCodePrompt && (
         <MiniPlayerOverlay
           videoTrack={videoTrack}
           title={streamInfo?.title || 'BLACK STREAM'}
-          hotkeyLabel={activeMiniBlackLabel}
+          hotkeyLabel={shortcutMap?.miniBlackToggle?.label || 'F9'}
           volume={volume}
           muted={muted}
           localPaused={localPaused}
@@ -4320,7 +4727,9 @@ export function WatchView({
         />
       )}
 
-      {miniPlayerMode === 'document-pip' &&
+      {canUseMiniBlack &&
+        !window.blackStreamDesktop?.toggleElectronMiniBlack &&
+        miniPlayerMode === 'document-pip' &&
         docPipContainer &&
         !endedReason &&
         !requiresCodePrompt &&
@@ -4328,7 +4737,7 @@ export function WatchView({
           <MiniBlackDocumentPip
             videoTrack={videoTrack}
             title={streamInfo?.title || 'BLACK STREAM'}
-            hotkeyLabel={activeMiniBlackLabel}
+            hotkeyLabel={shortcutMap?.miniBlackToggle?.label || 'F9'}
             muted={muted}
             volume={volume}
             localPaused={localPaused}

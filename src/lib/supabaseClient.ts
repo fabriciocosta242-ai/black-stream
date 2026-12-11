@@ -11,16 +11,98 @@ export interface SupabaseEnvConfig {
 }
 
 interface RuntimePublicConfig {
+  apiBaseUrl?: string;
   supabaseUrl?: string;
   supabasePublishableKey?: string;
 }
 
+interface DesktopPublicConfigWindow {
+  __BLACK_STREAM_PUBLIC_CONFIG__?: RuntimePublicConfig;
+  blackStreamDesktop?: {
+    isElectronDesktop?: boolean;
+    publicConfig?: {
+      apiBaseUrl?: string | null;
+      supabaseUrl?: string;
+      supabasePublishableKey?: string;
+    } | null;
+    refreshDesktopPublicConfig?: () => Promise<{
+      apiBaseUrl?: string | null;
+      supabaseUrl?: string;
+      supabasePublishableKey?: string;
+      supabaseConfigured?: boolean;
+    }>;
+  };
+}
+
 function readRuntimeWindowConfig(): RuntimePublicConfig {
   if (typeof window === 'undefined') return {};
-  const win = window as unknown as {
-    __BLACK_STREAM_PUBLIC_CONFIG__?: RuntimePublicConfig;
+  const win = window as unknown as DesktopPublicConfigWindow;
+  const injected = win.__BLACK_STREAM_PUBLIC_CONFIG__ ?? {};
+  const desktopPublic = win.blackStreamDesktop?.publicConfig;
+  if (!desktopPublic) {
+    return injected;
+  }
+  return {
+    apiBaseUrl: injected.apiBaseUrl || desktopPublic.apiBaseUrl || undefined,
+    supabaseUrl: injected.supabaseUrl || desktopPublic.supabaseUrl || undefined,
+    supabasePublishableKey:
+      injected.supabasePublishableKey ||
+      desktopPublic.supabasePublishableKey ||
+      undefined,
   };
-  return win.__BLACK_STREAM_PUBLIC_CONFIG__ ?? {};
+}
+
+let inFlightDesktopConfigHydration: Promise<boolean> | null = null;
+
+/**
+ * Desktop-only safety net: if packaged Electron launched before reaching the
+ * official backend (e.g., briefly offline on first boot without cache), asks
+ * Electron main to fetch public Supabase config from https://black-stream.ai.studio
+ * and hydrates window.__BLACK_STREAM_PUBLIC_CONFIG__. Strict no-op on Web/Mobile Web.
+ */
+export async function hydrateDesktopPublicSupabaseConfig(): Promise<boolean> {
+  if (isSupabaseConfigured()) return true;
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as DesktopPublicConfigWindow;
+  const refreshFn = win.blackStreamDesktop?.refreshDesktopPublicConfig;
+  if (typeof refreshFn !== 'function') {
+    return false;
+  }
+  if (inFlightDesktopConfigHydration) {
+    return inFlightDesktopConfigHydration;
+  }
+  inFlightDesktopConfigHydration = (async () => {
+    try {
+      const refreshed = await refreshFn();
+      if (!refreshed || typeof refreshed !== 'object') {
+        return isSupabaseConfigured();
+      }
+      const url =
+        typeof refreshed.supabaseUrl === 'string'
+          ? refreshed.supabaseUrl.trim()
+          : '';
+      const publishableKey =
+        typeof refreshed.supabasePublishableKey === 'string'
+          ? refreshed.supabasePublishableKey.trim()
+          : '';
+      if (url && publishableKey && validateSupabaseProjectUrl(url).ok) {
+        win.__BLACK_STREAM_PUBLIC_CONFIG__ = {
+          ...(win.__BLACK_STREAM_PUBLIC_CONFIG__ ?? {}),
+          ...(typeof refreshed.apiBaseUrl === 'string' && refreshed.apiBaseUrl
+            ? { apiBaseUrl: refreshed.apiBaseUrl }
+            : {}),
+          supabaseUrl: url,
+          supabasePublishableKey: publishableKey,
+        };
+      }
+    } catch {
+      // Fall through and let caller handle unconfigured state safely
+    } finally {
+      inFlightDesktopConfigHydration = null;
+    }
+    return isSupabaseConfigured();
+  })();
+  return inFlightDesktopConfigHydration;
 }
 
 export function readSupabaseEnvConfig(): SupabaseEnvConfig {

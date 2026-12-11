@@ -1,5 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+const DEPRECATED_PRELOAD_API_HOSTS = new Set(['black-stream.onrender.com']);
+
 function normalizePreloadHttpUrl(rawValue) {
   if (typeof rawValue !== 'string') return null;
   const candidate = rawValue.trim();
@@ -7,6 +9,9 @@ function normalizePreloadHttpUrl(rawValue) {
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      if (DEPRECATED_PRELOAD_API_HOSTS.has(parsed.hostname.toLowerCase())) {
+        return null;
+      }
       return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
     }
   } catch {
@@ -32,6 +37,30 @@ function readPreloadApiBaseUrl() {
   }
 }
 
+function readPreloadPublicConfig() {
+  try {
+    const raw = ipcRenderer.sendSync('blackstream:get-public-config-sync');
+    if (!raw || typeof raw !== 'object') return null;
+    const apiBaseUrl = normalizePreloadHttpUrl(raw.apiBaseUrl);
+    const supabaseUrl =
+      typeof raw.supabaseUrl === 'string' ? raw.supabaseUrl.trim() : '';
+    const supabasePublishableKey =
+      typeof raw.supabasePublishableKey === 'string'
+        ? raw.supabasePublishableKey.trim()
+        : '';
+    if (!apiBaseUrl && !supabaseUrl && !supabasePublishableKey) {
+      return null;
+    }
+    return {
+      apiBaseUrl,
+      supabaseUrl,
+      supabasePublishableKey,
+    };
+  } catch {
+    return null;
+  }
+}
+
 contextBridge.exposeInMainWorld('blackStreamDesktop', {
   isElectronDesktop: true,
   platform: process.platform,
@@ -41,7 +70,9 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
   isDesktopUpdaterSupported: true,
   isDesktopTraySupported: true,
   isDesktopPerformanceEngineSupported: process.platform === 'win32',
+  isDesktopSmartAudioSupported: process.platform === 'win32',
   apiBaseUrl: readPreloadApiBaseUrl(),
+  publicConfig: readPreloadPublicConfig(),
   registerOverlayShortcut: async (accelerator, onTrigger) => {
     ipcRenderer.removeAllListeners('blackstream:overlay-shortcut-triggered');
     ipcRenderer.on('blackstream:overlay-shortcut-triggered', () => {
@@ -113,6 +144,9 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
   sendElectronMiniBlackFrame: (dataUrl) => {
     ipcRenderer.send('blackstream:mini-black-frame', dataUrl);
   },
+  sendElectronMiniBlackFrameBinary: (packet) => {
+    ipcRenderer.send('blackstream:mini-black-frame-binary', packet);
+  },
   onElectronMiniBlackState: (cb) => {
     const listener = (_event, state) => {
       if (typeof cb === 'function') cb(state);
@@ -131,6 +165,17 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
       ipcRenderer.removeListener('blackstream:mini-black-frame', listener);
     };
   },
+  onElectronMiniBlackFrameBinary: (cb) => {
+    const listener = (_event, packet) => {
+      if (typeof cb === 'function' && packet && typeof packet === 'object') {
+        cb(packet);
+      }
+    };
+    ipcRenderer.on('blackstream:mini-black-frame-binary', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:mini-black-frame-binary', listener);
+    };
+  },
   sendElectronMiniBlackCommand: (cmd) => {
     ipcRenderer.send('blackstream:mini-black-command', cmd);
   },
@@ -141,6 +186,17 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
     ipcRenderer.on('blackstream:mini-black-command', listener);
     return () => {
       ipcRenderer.removeListener('blackstream:mini-black-command', listener);
+    };
+  },
+  onElectronMiniBlackWindowState: (cb) => {
+    const listener = (_event, windowState) => {
+      if (typeof cb === 'function' && windowState && typeof windowState === 'object') {
+        cb(windowState);
+      }
+    };
+    ipcRenderer.on('blackstream:mini-black-window-state', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:mini-black-window-state', listener);
     };
   },
   listDesktopSources: (options) =>
@@ -160,8 +216,44 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
       ipcRenderer.removeListener('blackstream:desktop-selection-resolved', listener);
     };
   },
+  getWindowsAudioCapabilities: () =>
+    ipcRenderer.invoke('blackstream:windows-audio-capabilities'),
+  listWindowsAudioApps: () =>
+    ipcRenderer.invoke('blackstream:windows-audio-list-apps'),
+  resolveWindowsWindowProcess: (payload) =>
+    ipcRenderer.invoke('blackstream:windows-audio-resolve-window', payload),
+  startWindowsAudioSession: (config) =>
+    ipcRenderer.invoke('blackstream:windows-audio-start', config),
+  updateWindowsAudioMixer: (update) =>
+    ipcRenderer.invoke('blackstream:windows-audio-update-mixer', update),
+  stopWindowsAudioSession: () =>
+    ipcRenderer.invoke('blackstream:windows-audio-stop'),
+  onWindowsAudioPcm: (cb) => {
+    const listener = (_event, packet) => {
+      if (typeof cb === 'function' && packet && typeof packet === 'object') {
+        cb(packet);
+      }
+    };
+    ipcRenderer.on('blackstream:windows-audio-pcm', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:windows-audio-pcm', listener);
+    };
+  },
+  onWindowsAudioState: (cb) => {
+    const listener = (_event, state) => {
+      if (typeof cb === 'function' && state && typeof state === 'object') {
+        cb(state);
+      }
+    };
+    ipcRenderer.on('blackstream:windows-audio-state', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:windows-audio-state', listener);
+    };
+  },
   getDesktopRuntimeInfo: () =>
     ipcRenderer.invoke('blackstream:get-runtime-info'),
+  refreshDesktopPublicConfig: () =>
+    ipcRenderer.invoke('blackstream:refresh-public-config'),
   getDesktopDiagnostics: () =>
     ipcRenderer.invoke('blackstream:get-desktop-diagnostics'),
   startDesktopOAuthSession: () =>

@@ -2,11 +2,16 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig, loadEnv, type Plugin} from 'vite';
-import {resolvePublicBuildEnv} from './scripts/publicBuildEnv';
+import {
+  isDeprecatedPublicApiUrl,
+  OFFICIAL_PRODUCTION_API_URL,
+  resolvePublicBuildEnv,
+} from './scripts/publicBuildEnv';
 
 function desktopRuntimeEnvPlugin(): Plugin {
   let resolvedApiBaseUrl: string | null = null;
   let resolvedUpdateFeedUrl: string | null = null;
+  let hadDeprecatedRenderApiUrl = false;
   let isSilent = false;
   let isBuild = false;
 
@@ -17,6 +22,9 @@ function desktopRuntimeEnvPlugin(): Plugin {
         ? path.resolve(userConfig.root || __dirname, userConfig.envDir)
         : __dirname;
       const viteLoaded = loadEnv(env.mode, envDir, 'VITE_');
+      const rawApiCandidate =
+        process.env.VITE_BLACK_STREAM_API_URL || viteLoaded.VITE_BLACK_STREAM_API_URL;
+      hadDeprecatedRenderApiUrl = isDeprecatedPublicApiUrl(rawApiCandidate);
       const publicEnv = resolvePublicBuildEnv(env.mode, envDir, process.env);
       resolvedApiBaseUrl = publicEnv.apiBaseUrl;
       resolvedUpdateFeedUrl = publicEnv.updateFeedUrl;
@@ -29,6 +37,9 @@ function desktopRuntimeEnvPlugin(): Plugin {
         define['import.meta.env.VITE_BLACK_STREAM_API_URL'] = JSON.stringify(
           publicEnv.apiBaseUrl,
         );
+      } else if (hadDeprecatedRenderApiUrl) {
+        // Explicitly clear any stale Render env var so Vite never inlines it into JS bundles
+        define['import.meta.env.VITE_BLACK_STREAM_API_URL'] = JSON.stringify('');
       }
       // Recover public Supabase vars if Windows BOM/UTF-16 prevented Vite loadEnv from reading them
       if (publicEnv.supabaseUrl && !viteLoaded.VITE_SUPABASE_URL) {
@@ -72,6 +83,11 @@ function desktopRuntimeEnvPlugin(): Plugin {
     },
     closeBundle() {
       if (isBuild && !isSilent) {
+        if (hadDeprecatedRenderApiUrl && !resolvedApiBaseUrl) {
+          console.warn(
+            `[BLACK STREAM] AVISO: VITE_BLACK_STREAM_API_URL apontava para o Render legado e foi ignorada. Configure ${OFFICIAL_PRODUCTION_API_URL}.`,
+          );
+        }
         console.log(
           `[BLACK STREAM] Build API URL: ${resolvedApiBaseUrl ?? '(same-origin / não configurada)'}`,
         );

@@ -31,6 +31,7 @@ import {
   Lock,
   Minus,
   Monitor,
+  Play,
   Plus,
   Radio,
   RefreshCw,
@@ -39,12 +40,19 @@ import {
   ShieldOff,
   SlidersHorizontal,
   Square,
+  Tv,
   Users,
   Volume2,
   VolumeX,
   Wifi,
+  X,
 } from 'lucide-react';
 import { DesktopSourcePickerModal } from '../components/DesktopSourcePickerModal';
+import { DesktopAudioMixerPanel } from '../components/DesktopAudioMixerPanel';
+import {
+  DesktopSmartAudioTrackBridge,
+  isWindowsSmartAudioEnvironment,
+} from '../lib/desktopSmartAudio';
 import {
   FloatingControlPanel,
   type FloatingControlPanelHandle,
@@ -73,6 +81,7 @@ import {
   type PublishCodecPlan,
   type StatsPrevSnapshot,
 } from '../lib/hardwareAcceleration';
+import { identifyPipelineBottleneck } from '../lib/desktopSmartQualityEngine';
 import {
   BlackNetworkEngine,
   buildBlackHardwareProfileFromReport,
@@ -108,9 +117,13 @@ import {
   AdaptiveAudioBitrateController,
   buildDisplayAudioPublishOptions,
   enforceAudioSenderEncoding,
+  loadDesktopAudioBitrateKbps,
   readLiveAudioDiagnostics,
+  sanitizeDesktopAudioBitrateKbps,
+  saveDesktopAudioBitrateKbps,
   toOriginAudioTelemetry,
   type AudioStatsPrevSnapshot,
+  type DesktopAudioBitrateKbps,
   type LiveAudioDiagnostics,
 } from '../lib/audioOptimization';
 import {
@@ -132,13 +145,21 @@ import {
   type CaptureTestVariantResult,
 } from '../lib/captureDiagnosticTest';
 import { OutgoingAudioController } from '../lib/outgoingAudioController';
-import {
-  DEFAULT_OVERLAY_HOTKEY,
-  type DesktopSelectionResolutionPayload,
-  type DesktopSystemTelemetryPayload,
-  type OverlayHotkeyConfig,
+import type {
+  DesktopSelectionResolutionPayload,
+  DesktopSystemTelemetryPayload,
+  DesktopWindowsAudioMixerSelection,
+  DesktopWindowsAudioMode,
+  DesktopWindowsAudioState,
+  ElectronOverlaySyncState,
 } from '../lib/overlayHotkey';
-import { getDesktopBridge, getPlatformCapabilities } from '../lib/platform';
+import { readConfiguredApiBaseUrl } from '../lib/apiBase';
+import {
+  getDesktopBridge,
+  getPlatformCapabilities,
+  isElectronDesktopEnvironment,
+} from '../lib/platform';
+import { notifyPresenceHeartbeat } from '../lib/presenceHeartbeat';
 import type { ShortcutActionId, ShortcutMap } from '../lib/shortcuts';
 import {
   applyVideoCaptureConstraints,
@@ -147,6 +168,9 @@ import {
   confirmStreamLive,
   endStreamSession,
   getOrCreateAutoHostName,
+  JoinStreamError,
+  joinGuestStreamByInvite,
+  joinStreamByCode,
   regenerateGuestStreamInvite,
   rejoinStreamSession,
   revokeGuestStreamInvite,
@@ -184,6 +208,7 @@ import {
   type DesktopCodecPreference,
   type DesktopPerformanceProfile,
   type HardwareAccelerationMode,
+  type JoinStreamResponse,
   type OriginEncoderTelemetry,
   type P2PConnectionPath,
   type P2PSignalingBootstrap,
@@ -197,7 +222,6 @@ import {
 interface BroadcastViewProps {
   hwMode?: HardwareAccelerationMode;
   hwCapabilities?: HardwareCapabilitiesReport | null;
-  overlayHotkey?: OverlayHotkeyConfig;
   shortcutMap?: ShortcutMap;
   blackBoostConfig?: BlackBoostConfig;
   autoOpenFloatingPanel?: boolean;
@@ -210,8 +234,30 @@ interface BroadcastViewProps {
     mode: StreamMode;
     autoStart: boolean;
     nonce: number;
+    silentDesktopStart?: boolean;
+    sourceId?: string | null;
+    sourceName?: string | null;
+    sourceKind?: 'window' | 'screen' | null;
+    processHint?: string | null;
+    shareAudio?: boolean;
   } | null;
+  compactMode?: boolean;
+  hasActiveWatchSession?: boolean;
+  activeWatchRoomName?: string | null;
+  liveAvailableStreams?: PublicStream[];
   onBroadcastModeChange?: (mode: StreamMode) => void;
+  onPublishMetaChange?: (info: {
+    isLive: boolean;
+    roomName: string | null;
+    title: string | null;
+    streamMode: StreamMode;
+  }) => void;
+  onBrowseStreams?: () => void;
+  onWatchStream?: (
+    roomName: string,
+    prejoined?: JoinStreamResponse,
+    streamMode?: StreamMode,
+  ) => void;
   onOpenAccount?: () => void;
   onGuestStreamCreated?: () => void;
   onRefreshCapabilities?: () => Promise<HardwareCapabilitiesReport>;
@@ -221,6 +267,7 @@ interface BroadcastViewProps {
     handlers: Partial<Record<ShortcutActionId, () => void>>,
   ) => void;
   onLiveStatusChange?: (isLive: boolean) => void;
+  onBroadcastSnapshotChange?: (snapshot: ElectronOverlaySyncState) => void;
   onBackHome: () => void;
 }
 
@@ -437,7 +484,6 @@ function hasAudioAlertChanged(
 export function BroadcastView({
   hwMode = 'auto',
   hwCapabilities = null,
-  overlayHotkey = DEFAULT_OVERLAY_HOTKEY,
   shortcutMap,
   blackBoostConfig = DEFAULT_BLACK_BOOST_CONFIG,
   autoOpenFloatingPanel = false,
@@ -446,7 +492,14 @@ export function BroadcastView({
   userName,
   initialBroadcastMode,
   externalStartRequest = null,
+  compactMode = false,
+  hasActiveWatchSession = false,
+  activeWatchRoomName = null,
+  liveAvailableStreams = [],
   onBroadcastModeChange,
+  onPublishMetaChange,
+  onBrowseStreams,
+  onWatchStream,
   onOpenAccount,
   onGuestStreamCreated,
   onRefreshCapabilities,
@@ -454,6 +507,7 @@ export function BroadcastView({
   onOpenSettings,
   onRegisterShortcutHandlers,
   onLiveStatusChange,
+  onBroadcastSnapshotChange,
   onBackHome,
 }: BroadcastViewProps) {
   const desktopPerfSupported = getPlatformCapabilities().supportsDesktopPerformanceEngine;
@@ -492,6 +546,23 @@ export function BroadcastView({
       ? desktopPerfProfile.manualBitrateMbps
       : null,
   );
+  const [desktopAudioBitrateKbps, setDesktopAudioBitrateKbps] =
+    useState<DesktopAudioBitrateKbps>(() => loadDesktopAudioBitrateKbps());
+  const desktopAudioBitrateKbpsRef = useRef<DesktopAudioBitrateKbps>(
+    desktopAudioBitrateKbps,
+  );
+  desktopAudioBitrateKbpsRef.current = desktopAudioBitrateKbps;
+  const [selectedDesktopSource, setSelectedDesktopSource] = useState<{
+    id: string;
+    name: string;
+    kind: 'window' | 'screen';
+    processHint?: string | null;
+  } | null>(null);
+  const selectedDesktopSourceRef = useRef(selectedDesktopSource);
+  selectedDesktopSourceRef.current = selectedDesktopSource;
+  const [desktopShareAudio, setDesktopShareAudio] = useState<boolean>(true);
+  const desktopShareAudioRef = useRef<boolean>(desktopShareAudio);
+  desktopShareAudioRef.current = desktopShareAudio;
   const [selectedBroadcastMode, setSelectedBroadcastMode] =
     useState<StreamMode>(() => initialBroadcastMode ?? (isAuthenticated ? 'friends' : 'guest-private'));
   const [activeStreamMode, setActiveStreamMode] =
@@ -570,6 +641,10 @@ export function BroadcastView({
   const [desktopPickerPurpose, setDesktopPickerPurpose] = useState<
     'start' | 'switch' | null
   >(null);
+  const [desktopSmartAudioState, setDesktopSmartAudioState] =
+    useState<DesktopWindowsAudioState | null>(null);
+  const [desktopAudioAppsRefreshing, setDesktopAudioAppsRefreshing] =
+    useState(false);
   const [previewDisabled, setPreviewDisabled] = useState(true);
   const [previewRecoveryTrigger, setPreviewRecoveryTrigger] = useState(0);
   const [blackBoostTelemetry, setBlackBoostTelemetry] =
@@ -616,6 +691,7 @@ export function BroadcastView({
   const outgoingAudioControllerRef = useRef<OutgoingAudioController>(
     new OutgoingAudioController(),
   );
+  const smartAudioBridgeRef = useRef<DesktopSmartAudioTrackBridge | null>(null);
   const outgoingAudioMutedRef = useRef<boolean>(outgoingAudioMuted);
   const outgoingAudioVolumeRef = useRef<number>(outgoingAudioVolume);
   const statsSnapshotRef = useRef<StatsPrevSnapshot | null>(null);
@@ -818,29 +894,79 @@ export function BroadcastView({
     toggleFloatingPanel: () => void;
     toggleLiveControlsPanel: () => void;
     startBroadcast: () => void;
+    startSilentDesktopBroadcast: (req?: {
+      mode?: StreamMode;
+      sourceId?: string | null;
+      sourceName?: string | null;
+      sourceKind?: 'window' | 'screen' | null;
+      processHint?: string | null;
+      shareAudio?: boolean;
+    }) => void;
     requestStopBroadcast: () => void;
     selectSource: () => void;
     switchSource: () => void;
+    setDesktopSource: (src: {
+      id: string;
+      name: string;
+      kind: 'window' | 'screen';
+      processHint?: string | null;
+    }) => void;
     toggleAudio: () => void;
+    setShareAudio: (enabled: boolean) => void;
     applyQuality: (q: StreamQuality) => void;
+    applyFps: (nextFps: StreamFps) => void;
+    applyBitrate: (nextManualMbps: number | null) => void;
+    applyAudioBitrate: (kbps: DesktopAudioBitrateKbps) => void;
+    setBroadcastMode: (mode: StreamMode) => void;
     setOutgoingVolume: (v: number) => void;
     confirmStop: () => void;
   }>({
     toggleFloatingPanel: () => {},
     toggleLiveControlsPanel: () => {},
     startBroadcast: () => {},
+    startSilentDesktopBroadcast: () => {},
     requestStopBroadcast: () => {},
     selectSource: () => {},
     switchSource: () => {},
+    setDesktopSource: () => {},
     toggleAudio: () => {},
+    setShareAudio: () => {},
     applyQuality: () => {},
+    applyFps: () => {},
+    applyBitrate: () => {},
+    applyAudioBitrate: () => {},
+    setBroadcastMode: () => {},
     setOutgoingVolume: () => {},
     confirmStop: () => {},
   });
 
+  const [simultaneousWatchPickerOpen, setSimultaneousWatchPickerOpen] =
+    useState(false);
+  const [simultaneousInviteInput, setSimultaneousInviteInput] = useState('');
+  const [simultaneousInviteLoading, setSimultaneousInviteLoading] =
+    useState(false);
+  const [simultaneousInviteError, setSimultaneousInviteError] = useState<
+    string | null
+  >(null);
+
   useEffect(() => {
-    onLiveStatusChange?.(phase === 'live' || phase === 'connecting');
-  }, [phase, onLiveStatusChange]);
+    const liveNow = phase === 'live' || phase === 'connecting';
+    onLiveStatusChange?.(liveNow);
+    onPublishMetaChange?.({
+      isLive: liveNow,
+      roomName: liveNow ? (activeStream?.roomName ?? sessionRef.current?.roomName ?? null) : null,
+      title: liveNow ? (activeStream?.title ?? (title.trim() || 'Transmissão ao vivo')) : null,
+      streamMode: activeStreamMode,
+    });
+  }, [
+    phase,
+    activeStream?.roomName,
+    activeStream?.title,
+    activeStreamMode,
+    title,
+    onLiveStatusChange,
+    onPublishMetaChange,
+  ]);
 
   useEffect(() => {
     if (phase === 'setup' && initialBroadcastMode) {
@@ -882,16 +1008,224 @@ export function BroadcastView({
     lastHandledExternalStartNonceRef.current = externalStartRequest.nonce;
     setSelectedBroadcastMode(externalStartRequest.mode);
     selectedBroadcastModeRef.current = externalStartRequest.mode;
+    if (externalStartRequest.sourceId && externalStartRequest.sourceName) {
+      const nextSrc = {
+        id: externalStartRequest.sourceId,
+        name: externalStartRequest.sourceName,
+        kind: (externalStartRequest.sourceKind === 'window'
+          ? 'window'
+          : 'screen') as 'window' | 'screen',
+        processHint: externalStartRequest.processHint ?? null,
+      };
+      setSelectedDesktopSource(nextSrc);
+      selectedDesktopSourceRef.current = nextSrc;
+    }
+    if (typeof externalStartRequest.shareAudio === 'boolean') {
+      setDesktopShareAudio(externalStartRequest.shareAudio);
+      desktopShareAudioRef.current = externalStartRequest.shareAudio;
+    }
     if (externalStartRequest.autoStart && phase === 'setup') {
+      const reqSnapshot = externalStartRequest;
       const timer = window.setTimeout(() => {
-        latestShortcutActionsRef.current.startBroadcast();
+        if (reqSnapshot.silentDesktopStart) {
+          latestShortcutActionsRef.current.startSilentDesktopBroadcast(
+            reqSnapshot,
+          );
+        } else {
+          latestShortcutActionsRef.current.startBroadcast();
+        }
       }, 60);
       return () => window.clearTimeout(timer);
     }
     return undefined;
   }, [externalStartRequest, phase]);
 
-  // Sync Electron always-on-top floating overlay visibility & commands while live
+  // Listen to Electron Mini Black (F10) AND Mini Tela (F9) broadcast commands across ALL phases (setup, connecting, live)
+  useEffect(() => {
+    const bridge = window.blackStreamDesktop;
+    if (!bridge) return undefined;
+
+    const disposeVisibility = bridge.onOverlayVisibilityChanged?.((visible) => {
+      setFloatingPanelOpen(visible);
+    });
+
+    const parseSourcePayload = (
+      raw: unknown,
+    ): {
+      id: string;
+      name: string;
+      kind: 'window' | 'screen';
+      processHint?: string | null;
+    } | null => {
+      if (!raw || typeof raw !== 'object') return null;
+      const obj = raw as {
+        sourceId?: unknown;
+        id?: unknown;
+        sourceName?: unknown;
+        name?: unknown;
+        sourceKind?: unknown;
+        kind?: unknown;
+        processHint?: unknown;
+      };
+      const id =
+        typeof obj.sourceId === 'string' && obj.sourceId.trim()
+          ? obj.sourceId.trim()
+          : typeof obj.id === 'string' && obj.id.trim()
+            ? obj.id.trim()
+            : '';
+      if (!id) return null;
+      const name =
+        typeof obj.sourceName === 'string' && obj.sourceName.trim()
+          ? obj.sourceName.trim()
+          : typeof obj.name === 'string' && obj.name.trim()
+            ? obj.name.trim()
+            : 'Tela principal';
+      const kind: 'window' | 'screen' =
+        obj.sourceKind === 'window' || obj.kind === 'window'
+          ? 'window'
+          : 'screen';
+      const processHint =
+        typeof obj.processHint === 'string' ? obj.processHint : null;
+      return { id, name, kind, processHint };
+    };
+
+    const parseFpsPayload = (raw: unknown): StreamFps | null => {
+      const n = Number(raw);
+      if (n === 30 || n === 60 || n === 90 || n === 120) return n;
+      return null;
+    };
+
+    const disposeOverlayCmd = bridge.onElectronOverlayCommand?.((cmd) => {
+      if (!cmd || typeof cmd.type !== 'string') return;
+      if (cmd.type === 'set-broadcast-mode') {
+        const nextMode: StreamMode =
+          cmd.payload === 'friends' ? 'friends' : 'guest-private';
+        latestShortcutActionsRef.current.setBroadcastMode(nextMode);
+      } else if (cmd.type === 'set-quality' && cmd.payload) {
+        const q = cmd.payload as StreamQuality;
+        if (
+          q === '480p' ||
+          q === '720p' ||
+          q === '1080p' ||
+          q === '1440p' ||
+          q === '2160p'
+        ) {
+          latestShortcutActionsRef.current.applyQuality(q);
+        }
+      } else if (cmd.type === 'set-fps') {
+        const nextFps = parseFpsPayload(cmd.payload);
+        if (nextFps) {
+          latestShortcutActionsRef.current.applyFps(nextFps);
+        }
+      } else if (cmd.type === 'set-bitrate') {
+        const nextManual =
+          cmd.payload === null || cmd.payload === undefined
+            ? null
+            : typeof cmd.payload === 'number' && Number.isFinite(cmd.payload)
+              ? cmd.payload
+              : null;
+        latestShortcutActionsRef.current.applyBitrate(nextManual);
+      } else if (cmd.type === 'set-audio-bitrate') {
+        latestShortcutActionsRef.current.applyAudioBitrate(
+          sanitizeDesktopAudioBitrateKbps(cmd.payload),
+        );
+      } else if (cmd.type === 'set-share-audio') {
+        latestShortcutActionsRef.current.setShareAudio(Boolean(cmd.payload));
+      } else if (cmd.type === 'set-source') {
+        const src = parseSourcePayload(cmd.payload);
+        if (src) {
+          latestShortcutActionsRef.current.setDesktopSource(src);
+        }
+      } else if (cmd.type === 'toggle-mute') {
+        latestShortcutActionsRef.current.toggleAudio();
+      } else if (cmd.type === 'set-volume') {
+        latestShortcutActionsRef.current.setOutgoingVolume(
+          Number(cmd.payload ?? 1),
+        );
+      } else if (cmd.type === 'switch-source') {
+        const src = parseSourcePayload(cmd.payload);
+        if (src) {
+          latestShortcutActionsRef.current.setDesktopSource(src);
+        } else {
+          latestShortcutActionsRef.current.switchSource();
+        }
+      } else if (cmd.type === 'request-stop') {
+        latestShortcutActionsRef.current.requestStopBroadcast();
+      } else if (cmd.type === 'cancel-stop') {
+        setConfirmStopModalOpen(false);
+      } else if (cmd.type === 'confirm-stop') {
+        setConfirmStopModalOpen(false);
+        latestShortcutActionsRef.current.confirmStop();
+      } else if (cmd.type === 'close-overlay') {
+        setFloatingPanelOpen(false);
+      }
+    });
+
+    const disposeMiniBlackCmd = bridge.onElectronMiniBlackCommand?.((cmd) => {
+      if (!cmd || typeof cmd.type !== 'string') return;
+      if (cmd.type === 'broadcast-set-mode') {
+        const nextMode: StreamMode =
+          cmd.payload === 'friends' ? 'friends' : 'guest-private';
+        latestShortcutActionsRef.current.setBroadcastMode(nextMode);
+      } else if (cmd.type === 'broadcast-set-quality' && cmd.payload) {
+        const q = cmd.payload as StreamQuality;
+        if (
+          q === '480p' ||
+          q === '720p' ||
+          q === '1080p' ||
+          q === '1440p' ||
+          q === '2160p'
+        ) {
+          latestShortcutActionsRef.current.applyQuality(q);
+        }
+      } else if (cmd.type === 'broadcast-set-fps') {
+        const nextFps = parseFpsPayload(cmd.payload);
+        if (nextFps) {
+          latestShortcutActionsRef.current.applyFps(nextFps);
+        }
+      } else if (cmd.type === 'broadcast-set-bitrate') {
+        const nextManual =
+          cmd.payload === null || cmd.payload === undefined
+            ? null
+            : typeof cmd.payload === 'number' && Number.isFinite(cmd.payload)
+              ? cmd.payload
+              : null;
+        latestShortcutActionsRef.current.applyBitrate(nextManual);
+      } else if (cmd.type === 'broadcast-set-audio-bitrate') {
+        latestShortcutActionsRef.current.applyAudioBitrate(
+          sanitizeDesktopAudioBitrateKbps(cmd.payload),
+        );
+      } else if (cmd.type === 'broadcast-set-share-audio') {
+        latestShortcutActionsRef.current.setShareAudio(Boolean(cmd.payload));
+      } else if (cmd.type === 'broadcast-set-source') {
+        const src = parseSourcePayload(cmd.payload);
+        if (src) {
+          latestShortcutActionsRef.current.setDesktopSource(src);
+        }
+      } else if (cmd.type === 'broadcast-toggle-mute') {
+        latestShortcutActionsRef.current.toggleAudio();
+      } else if (cmd.type === 'broadcast-set-volume') {
+        latestShortcutActionsRef.current.setOutgoingVolume(
+          Number(cmd.payload ?? 1),
+        );
+      } else if (cmd.type === 'broadcast-request-stop') {
+        latestShortcutActionsRef.current.requestStopBroadcast();
+      } else if (cmd.type === 'broadcast-cancel-stop') {
+        setConfirmStopModalOpen(false);
+      } else if (cmd.type === 'broadcast-confirm-stop') {
+        setConfirmStopModalOpen(false);
+        latestShortcutActionsRef.current.confirmStop();
+      }
+    });
+
+    return () => {
+      disposeVisibility?.();
+      disposeOverlayCmd?.();
+      disposeMiniBlackCmd?.();
+    };
+  }, []);
+
+  // Sync Electron Mini Black (F10) AND shared Mini Tela (F9) state while idle / setup / connecting
   useEffect(() => {
     if (phase !== 'live') {
       floatingPanelRef.current?.closeExternalPiP();
@@ -899,103 +1233,97 @@ export function BroadcastView({
       setIsFloatingPanelExternal(false);
       setConfirmStopModalOpen(false);
       setShortcutConflictNotice(null);
-      // Do NOT force-hide the Electron Overlay window when idle/setup so global F10
-      // can open and control the Mini Panel before going live.
-      window.blackStreamDesktop?.updateElectronOverlayState?.({
+      const setupQualities: StreamQuality[] = desktopPerfSupported
+        ? ['480p', '720p', '1080p', '1440p', '2160p']
+        : QUALITIES;
+      const supportedFps: StreamFps[] = desktopPerfSupported
+        ? [30, 60, 90, 120]
+        : [30, 60];
+      const overlayHotkeyLabel =
+        shortcutMap?.floatingPanelToggle?.enabled
+          ? shortcutMap.floatingPanelToggle.label
+          : '';
+      const overlayPayload: ElectronOverlaySyncState = {
         live: false,
         connecting: phase === 'connecting',
         isAuthenticated,
         userName: userName ?? null,
         selectedMode: selectedBroadcastMode,
         activeMode: activeStreamMode,
+        quality,
+        supportedQualities: setupQualities,
+        fps,
+        supportedFps,
+        manualBitrateMbps,
+        autoBitrateBps: getBitrateForPreset(quality, fps),
+        minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
+        maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+        currentBitrateBps: null,
+        audioBitrateKbps: desktopAudioBitrateKbps,
+        selectedSourceId: selectedDesktopSource?.id ?? null,
+        selectedSourceName: selectedDesktopSource?.name ?? null,
+        selectedSourceKind: selectedDesktopSource?.kind ?? null,
+        shareAudio: desktopShareAudio,
+        isUpdatingSettings,
         inviteCode: null,
         viewerCount: 0,
-        hotkeyLabel:
-          shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label,
+        hotkeyLabel: overlayHotkeyLabel,
         statusMessage: errorMessage,
-      });
+      };
+      // Do NOT force-hide the Electron Mini Black window when idle/setup so global F10
+      // can open and configure mode, quality, bitrate, and start broadcast before going live.
+      window.blackStreamDesktop?.updateElectronOverlayState?.(overlayPayload);
+      onBroadcastSnapshotChange?.(overlayPayload);
       return undefined;
     }
 
-    if (autoOpenFloatingPanel && getPlatformCapabilities().supportsGlobalF10MiniPanel) {
-      setFloatingPanelOpen(true);
+    if (
+      autoOpenFloatingPanel &&
+      getPlatformCapabilities().supportsGlobalF10MiniPanel
+    ) {
+      if (window.blackStreamDesktop?.toggleAlwaysOnTopOverlay) {
+        window.blackStreamDesktop.toggleAlwaysOnTopOverlay(true);
+      } else {
+        setFloatingPanelOpen(true);
+      }
     }
-
-    let disposeVisibility: (() => void) | undefined;
-    let disposeOverlayCmd: (() => void) | undefined;
-
-    if (window.blackStreamDesktop?.onOverlayVisibilityChanged) {
-      disposeVisibility = window.blackStreamDesktop.onOverlayVisibilityChanged(
-        (visible) => {
-          setFloatingPanelOpen(visible);
-        },
-      );
-    }
-
-    if (window.blackStreamDesktop?.onElectronOverlayCommand) {
-      disposeOverlayCmd = window.blackStreamDesktop.onElectronOverlayCommand(
-        (cmd) => {
-          if (!cmd || typeof cmd.type !== 'string') return;
-          if (cmd.type === 'toggle-mute') {
-            latestShortcutActionsRef.current.toggleAudio();
-          } else if (cmd.type === 'set-volume') {
-            latestShortcutActionsRef.current.setOutgoingVolume(
-              Number(cmd.payload ?? 1),
-            );
-          } else if (cmd.type === 'set-quality' && cmd.payload) {
-            latestShortcutActionsRef.current.applyQuality(
-              cmd.payload as StreamQuality,
-            );
-          } else if (cmd.type === 'switch-source') {
-            latestShortcutActionsRef.current.switchSource();
-          } else if (cmd.type === 'request-stop') {
-            setConfirmStopModalOpen(true);
-          } else if (cmd.type === 'cancel-stop') {
-            setConfirmStopModalOpen(false);
-          } else if (cmd.type === 'confirm-stop') {
-            setConfirmStopModalOpen(false);
-            latestShortcutActionsRef.current.confirmStop();
-          } else if (cmd.type === 'close-overlay') {
-            setFloatingPanelOpen(false);
-          }
-        },
-      );
-    }
-
-    return () => {
-      disposeVisibility?.();
-      disposeOverlayCmd?.();
-    };
+    return undefined;
   }, [
     phase,
     autoOpenFloatingPanel,
+    desktopPerfSupported,
+    effectiveMaxManualBitrateMbps,
     isAuthenticated,
     userName,
     selectedBroadcastMode,
     activeStreamMode,
+    quality,
+    fps,
+    manualBitrateMbps,
+    desktopAudioBitrateKbps,
+    selectedDesktopSource,
+    desktopShareAudio,
+    isUpdatingSettings,
+    shortcutMap?.floatingPanelToggle?.enabled,
     shortcutMap?.floatingPanelToggle?.label,
-    overlayHotkey.label,
     errorMessage,
+    onBroadcastSnapshotChange,
   ]);
 
-  useEffect(() => {
-    if (phase === 'live') {
-      window.blackStreamDesktop?.toggleAlwaysOnTopOverlay?.(floatingPanelOpen);
-    }
-  }, [phase, floatingPanelOpen]);
+  // Note: In Electron Desktop, overlayWindow visibility is owned strictly by Electron main
+  // via toggleAlwaysOnTopOverlay + onOverlayVisibilityChanged (never mirrored to in-app modal).
 
-  // Keep Electron floating HUD state in sync whenever live telemetry or settings change
+  // Keep Electron Mini Black (F10) & Mini Tela (F9) HUD state in sync whenever live telemetry or settings change
   useEffect(() => {
     if (phase !== 'live' || !captureResult) return;
     const bridge = window.blackStreamDesktop;
-    if (!bridge?.updateElectronOverlayState) return;
 
     const capturedH = captureResult.actualHeight ?? null;
     const baseQualities: StreamQuality[] = desktopPerfSupported
-      ? [...QUALITIES, '2160p']
+      ? ['480p', '720p', '1080p', '1440p', '2160p']
       : QUALITIES;
     const supportedQualities: StreamQuality[] = baseQualities.filter((q) => {
-      if (q === quality) return true;
+      if (q === quality || (desktopPerfSupported && q === '1440p')) return true;
       if (!capturedH) return true;
       if (q === '2160p') return capturedH >= 2000;
       if (q === '1440p') return capturedH >= 1260;
@@ -1003,6 +1331,9 @@ export function BroadcastView({
       if (q === '720p') return capturedH >= 640;
       return true;
     });
+    const supportedFps: StreamFps[] = desktopPerfSupported
+      ? [30, 60, 90, 120]
+      : [30, 60];
 
     const compactRes =
       liveDiag.txWidth && liveDiag.txHeight
@@ -1012,20 +1343,36 @@ export function BroadcastView({
       liveDiag.encodeFps && liveDiag.encodeFps > 0
         ? liveDiag.encodeFps
         : liveDiag.captureFps ?? captureResult.actualFps;
+    const overlayHotkeyLabel =
+      shortcutMap?.floatingPanelToggle?.enabled
+        ? shortcutMap.floatingPanelToggle.label
+        : '';
 
-    bridge.updateElectronOverlayState({
+    const overlayPayload: ElectronOverlaySyncState = {
       live: true,
       connecting: false,
       title: activeStream?.title || title.trim() || 'Transmissão ao vivo',
       quality,
       supportedQualities,
+      fps,
+      supportedFps,
+      manualBitrateMbps,
+      autoBitrateBps: getBitrateForPreset(quality, fps),
+      minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
+      maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+      currentBitrateBps: liveDiag.bitrateBps,
+      audioBitrateKbps: desktopAudioBitrateKbps,
+      selectedSourceId: selectedDesktopSource?.id ?? null,
+      selectedSourceName: selectedDesktopSource?.name ?? null,
+      selectedSourceKind: selectedDesktopSource?.kind ?? null,
+      shareAudio: desktopShareAudio,
+      isUpdatingSettings,
       currentFps: compactFpsVal,
       currentResolution: compactRes,
       hasAudioTrack: captureResult.hasTabAudio,
       outgoingAudioMuted,
       outgoingAudioVolume,
-      hotkeyLabel:
-        shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label,
+      hotkeyLabel: overlayHotkeyLabel,
       confirmingStop: confirmStopModalOpen,
       isAuthenticated,
       userName: userName ?? null,
@@ -1035,36 +1382,53 @@ export function BroadcastView({
       viewerCount: activeStream?.viewerCount ?? connectedViewers.length,
       audioNotice: captureResult.audioNotice,
       statusMessage: null,
-    });
+    };
+
+    bridge?.updateElectronOverlayState?.(overlayPayload);
+    onBroadcastSnapshotChange?.(overlayPayload);
   }, [
     phase,
     captureResult,
+    desktopPerfSupported,
+    effectiveMaxManualBitrateMbps,
     quality,
+    fps,
+    manualBitrateMbps,
+    desktopAudioBitrateKbps,
+    selectedDesktopSource,
+    desktopShareAudio,
+    isUpdatingSettings,
     liveDiag.txWidth,
     liveDiag.txHeight,
     liveDiag.encodeFps,
     liveDiag.captureFps,
+    liveDiag.bitrateBps,
     activeStream?.title,
     activeStream?.viewerCount,
     connectedViewers.length,
     title,
     outgoingAudioMuted,
     outgoingAudioVolume,
-    shortcutMap?.floatingPanelToggle?.label,
-    overlayHotkey.label,
     confirmStopModalOpen,
     isAuthenticated,
     userName,
     selectedBroadcastMode,
     activeStreamMode,
     privateAccessCode,
+    shortcutMap?.floatingPanelToggle?.enabled,
+    shortcutMap?.floatingPanelToggle?.label,
+    onBroadcastSnapshotChange,
   ]);
 
   const handleToggleFloatingPanel = () => {
     if (!getPlatformCapabilities().supportsGlobalF10MiniPanel) return;
     if (phase !== 'live') return;
     const isElectron = Boolean(window.blackStreamDesktop?.toggleAlwaysOnTopOverlay);
-    if (!isElectron && getDocumentPiPApi() && floatingPanelRef.current) {
+    if (isElectron) {
+      window.blackStreamDesktop?.toggleAlwaysOnTopOverlay?.(!floatingPanelOpen);
+      return;
+    }
+    if (getDocumentPiPApi() && floatingPanelRef.current) {
       if (isFloatingPanelExternalRef.current) {
         floatingPanelRef.current.closeExternalPiP();
         setFloatingPanelOpen(false);
@@ -1109,6 +1473,15 @@ export function BroadcastView({
         void handleStartBroadcast();
       }
     },
+    startSilentDesktopBroadcast: (req) => {
+      if (
+        phase === 'setup' &&
+        captureTestPhase !== 'running' &&
+        !(!isAuthenticatedRef.current && authLoadingRef.current)
+      ) {
+        void startOrSwitchDesktopSourceDirectly('start', req);
+      }
+    },
     requestStopBroadcast: () => {
       if (phase === 'live') {
         setConfirmStopModalOpen(true);
@@ -1140,6 +1513,24 @@ export function BroadcastView({
         void handleSwitchShareSource();
       }
     },
+    setDesktopSource: (src) => {
+      setSelectedDesktopSource(src);
+      selectedDesktopSourceRef.current = src;
+      if (
+        phase === 'live' &&
+        !isSwitchingSource &&
+        !isUpdatingSettings &&
+        !isNetworkReconnecting
+      ) {
+        void startOrSwitchDesktopSourceDirectly('switch', {
+          sourceId: src.id,
+          sourceName: src.name,
+          sourceKind: src.kind,
+          processHint: src.processHint ?? null,
+          shareAudio: desktopShareAudioRef.current,
+        });
+      }
+    },
     toggleAudio: () => {
       if (phase === 'live' && !captureRef.current?.hasTabAudio) {
         setShortcutConflictNotice(
@@ -1153,8 +1544,58 @@ export function BroadcastView({
         !outgoingAudioMutedRef.current,
       );
     },
+    setShareAudio: (enabled: boolean) => {
+      setDesktopShareAudio(enabled);
+      desktopShareAudioRef.current = enabled;
+    },
     applyQuality: (q: StreamQuality) => {
-      void applyLiveStreamSettings(q, fpsRef.current);
+      if (phase === 'live') {
+        void applyLiveStreamSettings(q, fpsRef.current);
+      } else {
+        setQuality(q);
+        qualityRef.current = q;
+        if (desktopPerfSupported) {
+          setDesktopPerfProfile((prev) =>
+            saveDesktopPerformanceProfile({
+              ...prev,
+              quality: q,
+            }),
+          );
+        }
+      }
+    },
+    applyFps: (nextFps: StreamFps) => {
+      if (phase === 'live') {
+        void applyLiveStreamSettings(qualityRef.current, nextFps);
+      } else {
+        setFps(nextFps);
+        fpsRef.current = nextFps;
+        if (desktopPerfSupported) {
+          setDesktopPerfProfile((prev) =>
+            saveDesktopPerformanceProfile({
+              ...prev,
+              fps: nextFps,
+            }),
+          );
+        }
+      }
+    },
+    applyBitrate: (nextManualMbps: number | null) => {
+      void applyLiveBitrateSetting(nextManualMbps);
+    },
+    applyAudioBitrate: (kbps: DesktopAudioBitrateKbps) => {
+      void applyDesktopAudioBitrateSetting(kbps);
+    },
+    setBroadcastMode: (mode: StreamMode) => {
+      if (phase !== 'setup') return;
+      const effectiveMode: StreamMode =
+        mode === 'friends' && isAuthenticatedRef.current
+          ? 'friends'
+          : 'guest-private';
+      userTouchedModeWhileAuthRef.current = true;
+      setSelectedBroadcastMode(effectiveMode);
+      selectedBroadcastModeRef.current = effectiveMode;
+      onBroadcastModeChange?.(effectiveMode);
     },
     setOutgoingVolume: (v: number) => {
       void applyOutgoingAudioState(v, false);
@@ -1167,21 +1608,14 @@ export function BroadcastView({
   useEffect(() => {
     if (!onRegisterShortcutHandlers) return;
     onRegisterShortcutHandlers({
-      floatingPanelToggle: () =>
-        latestShortcutActionsRef.current.toggleFloatingPanel(),
-      broadcastPanelToggle: () =>
-        latestShortcutActionsRef.current.toggleLiveControlsPanel(),
       broadcastStart: () =>
         latestShortcutActionsRef.current.startBroadcast(),
       broadcastStopRequest: () =>
         latestShortcutActionsRef.current.requestStopBroadcast(),
-      broadcastSelectSource: () =>
-        latestShortcutActionsRef.current.selectSource(),
-      broadcastSwitchSource: () =>
-        latestShortcutActionsRef.current.switchSource(),
-      broadcastAudioToggle: () =>
-        latestShortcutActionsRef.current.toggleAudio(),
     });
+    return () => {
+      onRegisterShortcutHandlers({});
+    };
   }, [onRegisterShortcutHandlers]);
 
   function stopCaptureResultTracks(
@@ -1233,6 +1667,12 @@ export function BroadcastView({
     const currentP2p = p2pSessionRef.current;
 
     outgoingAudioControllerRef.current.dispose();
+    if (smartAudioBridgeRef.current) {
+      const bridgeToDispose = smartAudioBridgeRef.current;
+      smartAudioBridgeRef.current = null;
+      void bridgeToDispose.dispose();
+    }
+    setDesktopSmartAudioState(null);
 
     if (currentCapture) {
       try {
@@ -2646,7 +3086,10 @@ export function BroadcastView({
 
   function getGuestInviteLink(): string | null {
     if (!privateAccessCode || typeof window === 'undefined') return null;
-    return `${window.location.origin}/?invite=${encodeURIComponent(privateAccessCode)}`;
+    const baseOrigin = isElectronDesktopEnvironment()
+      ? readConfiguredApiBaseUrl() || 'https://black-stream.ai.studio'
+      : window.location.origin;
+    return `${baseOrigin}/?invite=${encodeURIComponent(privateAccessCode)}`;
   }
 
   async function handleCopyPrivateCode() {
@@ -3197,9 +3640,13 @@ export function BroadcastView({
         const audioPlan = buildDisplayAudioPublishOptions(
           capture.audioTrack,
           capture.displaySurface,
+          desktopPerfSupported
+            ? { desktopAudioBitrateKbps: desktopAudioBitrateKbpsRef.current }
+            : undefined,
         );
         audioBitrateControllerRef.current = new AdaptiveAudioBitrateController(
           audioPlan.forceStereo,
+          audioPlan.targetBitrateBps,
         );
         const audioPub = await room.localParticipant.publishTrack(
           capture.audioTrack,
@@ -3272,6 +3719,7 @@ export function BroadcastView({
     );
 
     setActiveStream(confirmed);
+    notifyPresenceHeartbeat('stream-confirmed', { force: true });
     setViewerCount(room.remoteParticipants.size);
     syncLiveKitConnectedViewers(room);
     setConnectionState(room.state);
@@ -3454,6 +3902,9 @@ export function BroadcastView({
       nativeWidth: capture.actualWidth,
       nativeHeight: capture.actualHeight,
     });
+    if (desktopPerfSupported && capture.audioTrack) {
+      await p2p.applyDesktopAudioBitrate(desktopAudioBitrateKbpsRef.current);
+    }
 
     if (capture.audioTrack) {
       const audioShim = createP2PLocalAudioTrackShim(capture.audioTrack);
@@ -3505,6 +3956,7 @@ export function BroadcastView({
     );
 
     setActiveStream(confirmed);
+    notifyPresenceHeartbeat('stream-confirmed', { force: true });
     setViewerCount(p2p.getConnectedPeerCount());
     setConnectionState(ConnectionState.Connected);
     return confirmed;
@@ -3597,12 +4049,8 @@ export function BroadcastView({
             session.hostSecret,
             activeStreamModeRef.current,
           );
-          if (rejoinRes.inviteCode ?? rejoinRes.accessCode) {
-            setPrivateAccessCode(rejoinRes.inviteCode ?? rejoinRes.accessCode ?? null);
-          }
-          if (rejoinRes.inviteExpiresAt !== undefined) {
-            setGuestInviteExpiresAt(rejoinRes.inviteExpiresAt ?? null);
-          }
+          const reconfirmedCode =
+            rejoinRes.inviteCode ?? rejoinRes.accessCode ?? null;
 
           if (rejoinRes.transport === 'p2p' && rejoinRes.p2p) {
             await connectAndPublishP2P({
@@ -3625,6 +4073,13 @@ export function BroadcastView({
               targetFps: fpsRef.current,
               resolvedCaps: activeCapsRef.current,
             });
+          }
+
+          if (reconfirmedCode) {
+            setPrivateAccessCode(reconfirmedCode);
+          }
+          if (rejoinRes.inviteExpiresAt !== undefined) {
+            setGuestInviteExpiresAt(rejoinRes.inviteExpiresAt ?? null);
           }
 
           setIsNetworkReconnecting(false);
@@ -3685,6 +4140,7 @@ export function BroadcastView({
     setHardwareNotice(null);
     setSwitchSourceNotice(null);
     setNeedsNewTab(false);
+    setActiveStream(null);
     setPrivateAccessCode(null);
     setGuestInviteExpiresAt(null);
     setGuestInviteRevoked(false);
@@ -3901,17 +4357,11 @@ export function BroadcastView({
           ? (startRes.inviteExpiresAt ?? null)
           : null;
 
-      if (targetMode === 'guest-private') {
-        if (!isDesktopApp) {
-          setPrivateAccessCode(resolvedPrivateCode);
-          setGuestInviteExpiresAt(resolvedPrivateExpiresAt);
-          setGuestInviteRevoked(false);
-          onGuestStreamCreated?.();
-        }
-      } else {
-        setPrivateAccessCode(null);
-        setGuestInviteExpiresAt(null);
-      }
+      // Withhold invite code on BOTH Web and Desktop until confirmStreamLive()
+      // succeeds so viewers can never receive a code before the room is active.
+      setPrivateAccessCode(null);
+      setGuestInviteExpiresAt(null);
+      setGuestInviteRevoked(false);
 
       const perfReset =
         perfProtectionControllerRef.current.resetForNewStreamConfig({
@@ -3945,9 +4395,9 @@ export function BroadcastView({
         });
       }
 
-      // Desktop-only: reveal private code strictly AFTER confirmStreamLive succeeds
-      // so mobile viewers never receive a code before the room is confirmed live.
-      if (isDesktopApp && targetMode === 'guest-private') {
+      // Reveal private invite code strictly AFTER confirmStreamLive succeeds
+      // on both Web and Desktop.
+      if (targetMode === 'guest-private') {
         setPrivateAccessCode(resolvedPrivateCode);
         setGuestInviteExpiresAt(resolvedPrivateExpiresAt);
         setGuestInviteRevoked(false);
@@ -4430,13 +4880,180 @@ export function BroadcastView({
     await applyLiveSwitchCapture(newCapture);
   }
 
-  async function handleDesktopPickerConfirm(payload: {
-    source: StableDesktopSource;
-    includeAudio: boolean;
+  async function disposeDesktopSmartAudio() {
+    if (smartAudioBridgeRef.current) {
+      const current = smartAudioBridgeRef.current;
+      smartAudioBridgeRef.current = null;
+      await current.dispose();
+    }
+    setDesktopSmartAudioState(null);
+  }
+
+  async function attachDesktopSmartAudioToCapture(
+    capture: ScreenCaptureResult,
+    payload: {
+      source: StableDesktopSource;
+      audioMode: DesktopWindowsAudioMode;
+      initialMixerApps?: DesktopWindowsAudioMixerSelection[];
+    },
+  ): Promise<ScreenCaptureResult> {
+    await disposeDesktopSmartAudio();
+
+    if (payload.audioMode === 'muted') {
+      return {
+        ...capture,
+        audioTrack: null,
+        hasTabAudio: false,
+        audioNotice:
+          'Transmissão configurada sem áudio (nenhum aplicativo selecionado).',
+      };
+    }
+
+    const smartBridge = new DesktopSmartAudioTrackBridge({
+      onStateChange: (nextState) => {
+        setDesktopSmartAudioState(nextState);
+      },
+    });
+    smartAudioBridgeRef.current = smartBridge;
+
+    const smartResult = await smartBridge.start(
+      payload.audioMode === 'app-exclusive'
+        ? {
+            mode: 'app-exclusive',
+            sourceId: payload.source.id,
+            sourceName: payload.source.name,
+            processHint: payload.source.processHint,
+            muted: outgoingAudioMutedRef.current,
+            volume: outgoingAudioVolumeRef.current,
+          }
+        : {
+            mode: 'screen-mixer',
+            selectedApps: payload.initialMixerApps ?? [],
+          },
+    );
+
+    if (smartResult.state) {
+      setDesktopSmartAudioState(smartResult.state);
+    }
+
+    if (smartResult.ok && smartResult.audioTrack) {
+      // Stop any stray browser audio track (none should exist when includeAudio=false)
+      if (capture.audioTrack && capture.audioTrack !== smartResult.audioTrack) {
+        try {
+          capture.audioTrack.stop();
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        ...capture,
+        audioTrack: smartResult.audioTrack,
+        hasTabAudio: true,
+        audioNotice: smartResult.notice,
+      };
+    }
+
+    // Strict zero-fallback policy: keep audioTrack=null and show explicit WASAPI status
+    if (smartAudioBridgeRef.current === smartBridge) {
+      smartAudioBridgeRef.current = null;
+    }
+    await smartBridge.dispose();
+    if (smartResult.state) {
+      setDesktopSmartAudioState(smartResult.state);
+    }
+    return {
+      ...capture,
+      audioTrack: null,
+      hasTabAudio: false,
+      audioNotice:
+        smartResult.notice ||
+        'Captura WASAPI por aplicativo indisponível nesta sessão. A transmissão continua sem áudio (sem fallback para áudio geral do sistema).',
+    };
+  }
+
+  async function handleRefreshDesktopAudioApps() {
+    const bridge = getDesktopBridge();
+    if (!isWindowsSmartAudioEnvironment() || !bridge?.listWindowsAudioApps) {
+      return;
+    }
+    setDesktopAudioAppsRefreshing(true);
+    try {
+      const res = await bridge.listWindowsAudioApps();
+      if (res && Array.isArray(res.apps)) {
+        setDesktopSmartAudioState((prev) =>
+          prev
+            ? {
+                ...prev,
+                capabilities: res.capabilities ?? prev.capabilities,
+                availableApps: res.apps,
+              }
+            : prev,
+        );
+      }
+    } finally {
+      setDesktopAudioAppsRefreshing(false);
+    }
+  }
+
+  async function handleUpdateDesktopMixerApps(
+    apps: DesktopWindowsAudioMixerSelection[],
+  ) {
+    if (!smartAudioBridgeRef.current) return;
+    const nextState = await smartAudioBridgeRef.current.updateMixer({ apps });
+    if (nextState) {
+      setDesktopSmartAudioState(nextState);
+    }
+  }
+
+  async function handleUpdateDesktopExclusiveAudio(patch: {
+    muted?: boolean;
+    volume?: number;
   }) {
-    const purpose = desktopPickerPurpose;
-    setDesktopPickerPurpose(null);
-    if (!purpose) return;
+    if (!smartAudioBridgeRef.current) return;
+    const nextState = await smartAudioBridgeRef.current.updateMixer(patch);
+    if (nextState) {
+      setDesktopSmartAudioState(nextState);
+    }
+  }
+
+  async function applyDesktopAudioBitrateSetting(
+    nextKbps: DesktopAudioBitrateKbps,
+  ) {
+    const clean = saveDesktopAudioBitrateKbps(nextKbps);
+    setDesktopAudioBitrateKbps(clean);
+    desktopAudioBitrateKbpsRef.current = clean;
+    const targetBps = clean * 1000;
+    if (localAudioTrackRef.current && roomRef.current) {
+      audioBitrateControllerRef.current = new AdaptiveAudioBitrateController(
+        true,
+        targetBps,
+      );
+      await enforceAudioSenderEncoding(localAudioTrackRef.current, targetBps);
+    }
+    if (p2pSessionRef.current) {
+      await p2pSessionRef.current.applyDesktopAudioBitrate(clean);
+    }
+  }
+
+  async function executeDesktopSourceSelection(
+    purpose: 'start' | 'switch',
+    payload: {
+      source: StableDesktopSource;
+      includeAudio: boolean;
+      audioMode?: DesktopWindowsAudioMode;
+      initialMixerApps?: DesktopWindowsAudioMixerSelection[];
+    },
+  ) {
+    const selectedSummary = {
+      id: payload.source.id,
+      name: payload.source.name,
+      kind: payload.source.kind,
+      processHint: payload.source.processHint ?? null,
+    };
+    setSelectedDesktopSource(selectedSummary);
+    selectedDesktopSourceRef.current = selectedSummary;
+    setDesktopShareAudio(payload.includeAudio);
+    desktopShareAudioRef.current = payload.includeAudio;
 
     const surface: 'monitor' | 'window' =
       payload.source.kind === 'screen' ? 'monitor' : 'window';
@@ -4445,40 +5062,64 @@ export function BroadcastView({
     const bridge = window.blackStreamDesktop;
     if (!bridge?.selectDesktopSource) return;
 
+    const useWindowsSmartAudio =
+      isWindowsSmartAudioEnvironment() && Boolean(payload.audioMode);
+    const resolvedAudioMode: DesktopWindowsAudioMode =
+      payload.audioMode ??
+      (payload.source.kind === 'window'
+        ? 'app-exclusive'
+        : payload.includeAudio
+          ? 'screen-mixer'
+          : 'muted');
+
     lastDesktopResolutionRef.current = null;
     await bridge.selectDesktopSource({
       sourceId: payload.source.id,
       sourceName: payload.source.name,
       sourceKind: payload.source.kind,
       processHint: payload.source.processHint,
-      includeAudio: payload.includeAudio,
+      includeAudio: useWindowsSmartAudio ? false : payload.includeAudio,
+      audioMode: useWindowsSmartAudio ? resolvedAudioMode : null,
     });
 
-    const getUnavailableWindowResolution = (): DesktopSelectionResolutionPayload | null => {
-      if (payload.source.kind !== 'window') return null;
-      const lastRes = lastDesktopResolutionRef.current;
-      if (!lastRes) return null;
-      if (lastRes.requestedSourceId !== payload.source.id) return null;
-      if (
-        lastRes.error === 'requested-window-unavailable' ||
-        lastRes.matchedBy === 'unmatched'
-      ) {
-        return lastRes;
-      }
-      return null;
-    };
+    const getUnavailableWindowResolution =
+      (): DesktopSelectionResolutionPayload | null => {
+        if (payload.source.kind !== 'window') return null;
+        const lastRes = lastDesktopResolutionRef.current;
+        if (!lastRes) return null;
+        if (lastRes.requestedSourceId !== payload.source.id) return null;
+        if (
+          lastRes.error === 'requested-window-unavailable' ||
+          lastRes.matchedBy === 'unmatched'
+        ) {
+          return lastRes;
+        }
+        return null;
+      };
 
     if (purpose === 'start') {
       try {
-        const chosenCapture = await captureExclusiveTabScreen(
+        let chosenCapture = await captureExclusiveTabScreen(
           qualityRef.current,
           fpsRef.current,
           surface,
           {
             allowSystemAudioOnWindow:
-              payload.source.kind === 'window' && payload.includeAudio,
+              !useWindowsSmartAudio &&
+              payload.source.kind === 'window' &&
+              payload.includeAudio,
           },
         );
+        if (useWindowsSmartAudio) {
+          chosenCapture = await attachDesktopSmartAudioToCapture(
+            chosenCapture,
+            {
+              source: payload.source,
+              audioMode: resolvedAudioMode,
+              initialMixerApps: payload.initialMixerApps,
+            },
+          );
+        }
         await startBroadcastWithCapture(chosenCapture);
       } catch (err) {
         const unavailableRes = getUnavailableWindowResolution();
@@ -4502,15 +5143,24 @@ export function BroadcastView({
       setIsSwitchingSource(true);
       setSwitchSourceNotice(null);
       try {
-        const newCapture = await captureExclusiveTabScreen(
+        let newCapture = await captureExclusiveTabScreen(
           qualityRef.current,
           fpsRef.current,
           surface,
           {
             allowSystemAudioOnWindow:
-              payload.source.kind === 'window' && payload.includeAudio,
+              !useWindowsSmartAudio &&
+              payload.source.kind === 'window' &&
+              payload.includeAudio,
           },
         );
+        if (useWindowsSmartAudio) {
+          newCapture = await attachDesktopSmartAudioToCapture(newCapture, {
+            source: payload.source,
+            audioMode: resolvedAudioMode,
+            initialMixerApps: payload.initialMixerApps,
+          });
+        }
         await applyLiveSwitchCapture(newCapture);
       } catch (err) {
         isSwitchingSourceRef.current = false;
@@ -4531,6 +5181,120 @@ export function BroadcastView({
         }
       }
     }
+  }
+
+  async function startOrSwitchDesktopSourceDirectly(
+    purpose: 'start' | 'switch',
+    target?: {
+      sourceId?: string | null;
+      sourceName?: string | null;
+      sourceKind?: 'window' | 'screen' | null;
+      processHint?: string | null;
+      shareAudio?: boolean;
+    },
+  ) {
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.selectDesktopSource) {
+      if (purpose === 'start') {
+        await handleStartBroadcast();
+      } else {
+        await handleSwitchShareSource();
+      }
+      return;
+    }
+
+    const includeAudio =
+      typeof target?.shareAudio === 'boolean'
+        ? target.shareAudio
+        : desktopShareAudioRef.current;
+
+    let resolvedId =
+      target?.sourceId?.trim() || selectedDesktopSourceRef.current?.id || '';
+    let resolvedName =
+      target?.sourceName?.trim() ||
+      selectedDesktopSourceRef.current?.name ||
+      '';
+    let resolvedKind: 'window' | 'screen' =
+      target?.sourceKind === 'window'
+        ? 'window'
+        : target?.sourceKind === 'screen'
+          ? 'screen'
+          : selectedDesktopSourceRef.current?.kind ?? 'screen';
+    let resolvedProcessHint: string | null =
+      target?.processHint ??
+      selectedDesktopSourceRef.current?.processHint ??
+      null;
+
+    if (!resolvedId && bridge.listDesktopSources) {
+      try {
+        const listed = await bridge.listDesktopSources({
+          includeThumbnails: false,
+          includeIcons: false,
+          timeoutMs: 3500,
+        });
+        const items = Array.isArray(listed) ? listed : [];
+        const primaryScreen =
+          items.find((s) => s.kind === 'screen') ?? items[0] ?? null;
+        if (primaryScreen) {
+          resolvedId = primaryScreen.id;
+          resolvedName = primaryScreen.name;
+          resolvedKind =
+            primaryScreen.kind === 'window' ? 'window' : 'screen';
+          resolvedProcessHint = primaryScreen.processHint ?? null;
+        }
+      } catch {
+        // Fallback below if desktop source enumeration fails
+      }
+    }
+
+    if (!resolvedId) {
+      setErrorMessage(
+        'Nenhuma tela ou janela foi encontrada para captura. Escolha uma fonte em Mais configurações.',
+      );
+      return;
+    }
+
+    const now = Date.now();
+    const stableSource: StableDesktopSource = {
+      canonicalKey: resolvedId,
+      id: resolvedId,
+      name: resolvedName || (resolvedKind === 'screen' ? 'Tela principal' : 'Janela'),
+      kind: resolvedKind,
+      processHint: resolvedProcessHint,
+      thumbnailDataUrl: null,
+      appIconDataUrl: null,
+      isMissingTemporarily: false,
+      missedCount: 0,
+      firstSeenAt: now,
+      lastSeenAt: now,
+    };
+
+    const audioMode: DesktopWindowsAudioMode | undefined =
+      isWindowsSmartAudioEnvironment()
+        ? !includeAudio
+          ? 'muted'
+          : stableSource.kind === 'window'
+            ? 'app-exclusive'
+            : 'screen-mixer'
+        : undefined;
+
+    await executeDesktopSourceSelection(purpose, {
+      source: stableSource,
+      includeAudio,
+      audioMode,
+    });
+  }
+
+  async function handleDesktopPickerConfirm(payload: {
+    source: StableDesktopSource;
+    includeAudio: boolean;
+    audioMode?: DesktopWindowsAudioMode;
+    initialMixerApps?: DesktopWindowsAudioMixerSelection[];
+  }) {
+    const purpose = desktopPickerPurpose;
+    setDesktopPickerPurpose(null);
+    if (!purpose) return;
+    await executeDesktopSourceSelection(purpose, payload);
   }
 
   async function applyLiveStreamSettings(
@@ -5028,8 +5792,58 @@ export function BroadcastView({
     isUserEndingRef.current = true;
     reconnectingLoopActiveRef.current = false;
     setIsNetworkReconnecting(false);
+    setSimultaneousWatchPickerOpen(false);
     await cleanupBroadcast(true);
     setPhase('ended');
+  }
+
+  async function handleJoinSimultaneousInvite(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = simultaneousInviteInput.trim();
+    if (!cleaned || !onWatchStream) {
+      setSimultaneousInviteError('Informe o código ou link da live privada.');
+      return;
+    }
+    setSimultaneousInviteLoading(true);
+    setSimultaneousInviteError(null);
+    try {
+      let joined;
+      try {
+        joined = await joinGuestStreamByInvite(cleaned);
+      } catch (guestErr) {
+        if (
+          isElectronDesktopEnvironment() &&
+          isAuthenticated &&
+          guestErr instanceof JoinStreamError &&
+          guestErr.status === 404
+        ) {
+          joined = await joinStreamByCode(cleaned);
+        } else {
+          throw guestErr;
+        }
+      }
+      if (
+        sessionRef.current?.roomName &&
+        joined.stream.roomName === sessionRef.current.roomName
+      ) {
+        setSimultaneousInviteError(
+          'Esse código pertence à sua própria transmissão atual.',
+        );
+        return;
+      }
+      setSimultaneousInviteInput('');
+      setSimultaneousWatchPickerOpen(false);
+      onGuestStreamCreated?.();
+      onWatchStream(joined.stream.roomName, joined, joined.stream.streamMode);
+    } catch (err) {
+      setSimultaneousInviteError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível entrar com este código.',
+      );
+    } finally {
+      setSimultaneousInviteLoading(false);
+    }
   }
 
   function handleCancelCaptureTest() {
@@ -5149,7 +5963,11 @@ export function BroadcastView({
 
   if (phase === 'ended') {
     return (
-      <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+      <div
+        className={`${
+          compactMode ? 'min-h-0 h-full' : 'min-h-screen'
+        } bg-[#060608] text-[#F7F7F8] flex flex-col`}
+      >
         <main className="flex-1 flex items-center justify-center px-4 py-12">
           <div className="bs-fx-panel bs-fx-border w-full max-w-md rounded-2xl border border-[#DC2626]/25 bs-panel-surface p-8 text-center">
             <div className="w-12 h-12 rounded-2xl bg-[#260B11] border border-[#DC2626]/40 flex items-center justify-center mx-auto mb-4">
@@ -5159,7 +5977,9 @@ export function BroadcastView({
               Transmissão encerrada
             </h1>
             <p className="mt-2 text-sm text-[#A1A1AA]">
-              Sua sala foi fechada com segurança e removida das listagens.
+              {hasActiveWatchSession
+                ? 'Sua sala foi fechada com segurança. A transmissão que você está assistindo continua ativa.'
+                : 'Sua sala foi fechada com segurança e removida das listagens.'}
             </p>
             {errorMessage && (
               <p className="mt-3 text-xs text-[#FCA5A5] rounded-lg border border-[#EF4444]/30 bg-[#EF4444]/10 p-2.5">
@@ -5187,7 +6007,7 @@ export function BroadcastView({
                 onClick={onBackHome}
                 className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-white font-medium text-sm transition-colors cursor-pointer"
               >
-                Voltar ao início
+                {hasActiveWatchSession ? 'Continuar assistindo' : 'Voltar ao início'}
               </button>
             </div>
           </div>
@@ -5314,8 +6134,16 @@ export function BroadcastView({
       (outgoingAudioMuted ? 0 : outgoingAudioVolume) * 100,
     );
 
+    const watchableFriendStreams = liveAvailableStreams.filter(
+      (s) => s.roomName !== (activeStream?.roomName ?? sessionRef.current?.roomName),
+    );
+
     return (
-      <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+      <div
+        className={`${
+          compactMode ? 'min-h-0 h-full' : 'min-h-screen'
+        } bg-[#060608] text-[#F7F7F8] flex flex-col`}
+      >
         {/* Top bar */}
         <header className="border-b border-white/[0.08] bg-[#080607]/95 backdrop-blur-md">
           <div className="max-w-6xl mx-auto px-4 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-3">
@@ -5341,6 +6169,32 @@ export function BroadcastView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0">
+              {(onWatchStream || onBrowseStreams) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSimultaneousWatchPickerOpen((prev) => !prev)
+                  }
+                  aria-expanded={simultaneousWatchPickerOpen}
+                  title="Assistir a outra transmissão ao mesmo tempo sem interromper a sua"
+                  className={`bs-fx-btn min-h-[38px] px-3 py-1.5 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                    simultaneousWatchPickerOpen || hasActiveWatchSession
+                      ? 'border-[#DC2626]/60 bg-[#260B11] text-white'
+                      : 'border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
+                  }`}
+                >
+                  <Tv className="w-4 h-4 text-[#EF4444]" />
+                  <span>
+                    {hasActiveWatchSession ? 'Trocar live' : 'Assistir amigo'}
+                  </span>
+                  {watchableFriendStreams.length > 0 && (
+                    <span className="text-[11px] font-mono-tabular text-[#FCA5A5]">
+                      ({watchableFriendStreams.length})
+                    </span>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setViewersListExpanded((prev) => !prev)}
@@ -5367,7 +6221,7 @@ export function BroadcastView({
               <button
                 type="button"
                 onClick={() => setLiveControlsVisible((prev) => !prev)}
-                title={`Mostrar ou ocultar painel de transmissão (${shortcutMap?.broadcastPanelToggle?.label || 'F9'})`}
+                title="Mostrar ou ocultar painel de transmissão"
                 className={`bs-fx-btn min-h-[42px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                   liveControlsVisible
                     ? 'border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
@@ -5386,6 +6240,7 @@ export function BroadcastView({
                 <button
                   type="button"
                   onClick={handleToggleFloatingPanel}
+                  title={`Mini Black${shortcutMap?.floatingPanelToggle?.enabled && shortcutMap.floatingPanelToggle.label ? ` (${shortcutMap.floatingPanelToggle.label})` : ''}`}
                   className={`bs-fx-btn min-h-[42px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                     floatingPanelOpen || isFloatingPanelExternal
                       ? 'border-[#DC2626] bg-[#260B11] text-white'
@@ -5393,7 +6248,13 @@ export function BroadcastView({
                   }`}
                 >
                   <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF4444]" />
-                  Painel ({shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label})
+                  <span>Mini Black</span>
+                  {shortcutMap?.floatingPanelToggle?.enabled &&
+                    shortcutMap.floatingPanelToggle.label && (
+                      <span className="hidden xl:inline text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-white/[0.08] text-[#D4D4D8]">
+                        {shortcutMap.floatingPanelToggle.label}
+                      </span>
+                    )}
                 </button>
               )}
 
@@ -5424,6 +6285,118 @@ export function BroadcastView({
         </header>
 
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+          {simultaneousWatchPickerOpen && (onWatchStream || onBrowseStreams) && (
+            <section
+              aria-label="Assistir transmissão simultânea"
+              className="rounded-xl border border-white/[0.12] bs-panel-surface p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">
+                    Assistir simultaneamente
+                  </h2>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Sua transmissão continua ao vivo normalmente enquanto você assiste a outra live.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {onBrowseStreams && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSimultaneousWatchPickerOpen(false);
+                        onBrowseStreams();
+                      }}
+                      className="min-h-[34px] px-3 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-white cursor-pointer whitespace-nowrap"
+                    >
+                      Abrir aba Transmissões
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSimultaneousWatchPickerOpen(false)}
+                    aria-label="Fechar seletor de live simultânea"
+                    className="w-8 h-8 rounded-lg border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.1] text-[#A1A1AA] hover:text-white inline-flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {watchableFriendStreams.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {watchableFriendStreams.map((stream) => {
+                    const isWatchingThis = activeWatchRoomName === stream.roomName;
+                    return (
+                      <div
+                        key={stream.roomName}
+                        className="rounded-lg border border-white/[0.1] bg-[#0B080A] px-3 py-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {stream.title}
+                          </p>
+                          <p className="text-[11px] text-[#A1A1AA] truncate">
+                            {stream.hostName} · {stream.viewerCount}{' '}
+                            {stream.viewerCount === 1 ? 'espectador' : 'espectadores'}
+                          </p>
+                        </div>
+                        {onWatchStream && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSimultaneousWatchPickerOpen(false);
+                              onWatchStream(
+                                stream.roomName,
+                                undefined,
+                                stream.streamMode,
+                              );
+                            }}
+                            className="min-h-[34px] px-3 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            {isWatchingThis ? 'Focar' : 'Assistir'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-[#A1A1AA]">
+                  Nenhuma transmissão de amigo disponível agora. Você pode entrar em uma live privada por código abaixo.
+                </p>
+              )}
+
+              {onWatchStream && (
+                <form
+                  onSubmit={(e) => void handleJoinSimultaneousInvite(e)}
+                  className="flex flex-col sm:flex-row gap-2 pt-1 border-t border-white/[0.08]"
+                >
+                  <input
+                    type="text"
+                    value={simultaneousInviteInput}
+                    onChange={(e) => {
+                      setSimultaneousInviteInput(e.target.value);
+                      if (simultaneousInviteError) setSimultaneousInviteError(null);
+                    }}
+                    placeholder="Código ou link de live privada (ex: AB12-CD34)"
+                    className="flex-1 min-h-[38px] px-3 rounded-lg border border-white/[0.12] bg-[#060608] text-xs text-white placeholder-[#71717A] focus:outline-none focus:border-[#EF4444]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={simultaneousInviteLoading}
+                    className="min-h-[38px] px-4 rounded-lg border border-[#DC2626]/50 bg-[#260B11] hover:bg-[#3A111B] text-xs font-semibold text-white cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {simultaneousInviteLoading ? 'Entrando...' : 'Assistir por código'}
+                  </button>
+                </form>
+              )}
+              {simultaneousInviteError && (
+                <p className="text-xs text-[#FCA5A5]">{simultaneousInviteError}</p>
+              )}
+            </section>
+          )}
           {/* Network Reconnect Banner */}
           {(isNetworkReconnecting ||
             connectionState === ConnectionState.Reconnecting) && (
@@ -5455,6 +6428,10 @@ export function BroadcastView({
                     {!guestInviteRevoked && privateAccessCode ? (
                       <span className="block font-mono-tabular text-lg font-bold tracking-[0.16em] text-white">
                         {privateAccessCode}
+                      </span>
+                    ) : !guestInviteRevoked && !activeStream ? (
+                      <span className="block text-xs text-[#FCA5A5]">
+                        Preparando sala e confirmando transmissão... O código será exibido em instantes.
                       </span>
                     ) : (
                       <span className="block text-xs text-[#A1A1AA]">
@@ -5761,7 +6738,7 @@ export function BroadcastView({
                 className="min-h-[34px] px-3 rounded-lg bg-[#260B11] border border-[#DC2626]/40 hover:bg-[#DC2626] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Eye className="w-3.5 h-3.5" />
-                Mostrar painel ({shortcutMap?.broadcastPanelToggle?.label || 'F9'})
+                Mostrar painel
               </button>
             </div>
           ) : (
@@ -5970,6 +6947,18 @@ export function BroadcastView({
               </div>
             </div>
           </section>
+          )}
+
+          {getPlatformCapabilities().isWindowsDesktop && desktopSmartAudioState && (
+            <DesktopAudioMixerPanel
+              state={desktopSmartAudioState}
+              refreshing={desktopAudioAppsRefreshing}
+              onRefreshApps={() => void handleRefreshDesktopAudioApps()}
+              onUpdateApps={(apps) => void handleUpdateDesktopMixerApps(apps)}
+              onUpdateExclusiveAudio={(patch) =>
+                void handleUpdateDesktopExclusiveAudio(patch)
+              }
+            />
           )}
 
           {(switchSourceNotice ||
@@ -6314,10 +7303,66 @@ export function BroadcastView({
                   Jitter:{' '}
                   {liveDiag.jitterMs !== null
                     ? `${liveDiag.jitterMs} ms`
-                    : 'Indisponível'}{' '}
+                    : 'Indisponível'}
+                  {liveDiag.rttMs !== null ? ` · RTT: ${Math.round(liveDiag.rttMs)} ms` : ''}{' '}
                   · Alvo: {formatStreamQualityLabel(quality)} · {fps} FPS
                 </span>
               </div>
+
+              {desktopPerfSupported && (() => {
+                const txBottleneck = identifyPipelineBottleneck({
+                  configuredQuality: quality,
+                  configuredFps: fps,
+                  sourceHeight: liveDiag.sourceHeight,
+                  captureFps: liveDiag.captureFps,
+                  sentHeight: liveDiag.txHeight,
+                  sentFps: liveDiag.sentFps ?? liveDiag.encodeFps,
+                  encodeTimeMs: liveDiag.encodeTimeMs,
+                  qualityLimitationReason: liveDiag.qualityLimitationReason,
+                  packetLossRate: liveDiag.packetLossRate,
+                  rttMs: liveDiag.rttMs,
+                  jitterMs: liveDiag.jitterMs,
+                });
+                const nativeProbe = desktopSysTelemetry?.gpu?.nativeVideoProbe;
+                const nativeHwEncoders = nativeProbe?.hwEncoders
+                  ? [
+                      nativeProbe.hwEncoders.h264 ? 'H.264' : null,
+                      nativeProbe.hwEncoders.hevc ? 'HEVC' : null,
+                      nativeProbe.hwEncoders.av1 ? 'AV1' : null,
+                    ].filter(Boolean)
+                  : [];
+                return (
+                  <div className="col-span-2 sm:col-span-4 pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-tabular text-[#A1A1AA]">
+                    <span>
+                      Análise Desktop:{' '}
+                      <strong
+                        className={
+                          txBottleneck.stage === 'none'
+                            ? 'text-emerald-400'
+                            : 'text-[#FCA5A5]'
+                        }
+                      >
+                        {txBottleneck.label}
+                      </strong>
+                      {desktopSysTelemetry?.cpu
+                        ? ` · CPU App ${desktopSysTelemetry.cpu.appCpuPercent.toFixed(1)}% · GPU Proc ${desktopSysTelemetry.cpu.gpuProcessCpuPercent.toFixed(1)}%`
+                        : ''}
+                    </span>
+                    {nativeProbe?.nativeModuleLoaded && (
+                      <span className="text-[#D4D4D8]">
+                        DXGI/D3D11:{' '}
+                        {desktopSysTelemetry?.gpu?.d3d11FeatureLevel ?? 'Ativo'}
+                        {typeof desktopSysTelemetry?.gpu?.vramMb === 'number'
+                          ? ` · ${desktopSysTelemetry.gpu.vramMb} MB VRAM`
+                          : ''}
+                        {nativeHwEncoders.length > 0
+                          ? ` · MFT HW: ${nativeHwEncoders.join('/')}`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* BLACK BOOST Upload Utilization Status */}
@@ -6573,14 +7618,16 @@ export function BroadcastView({
           </div>
         )}
 
-        {getPlatformCapabilities().supportsGlobalF10MiniPanel && (
+        {getPlatformCapabilities().supportsGlobalF10MiniPanel &&
+          !window.blackStreamDesktop?.toggleAlwaysOnTopOverlay && (
           <FloatingControlPanel
             ref={floatingPanelRef}
             open={floatingPanelOpen}
             hotkeyLabel={
-              shortcutMap?.floatingPanelToggle?.label || overlayHotkey.label
+              shortcutMap?.floatingPanelToggle?.enabled
+                ? shortcutMap.floatingPanelToggle.label
+                : ''
             }
-            overlayHotkey={overlayHotkey}
             hasAudioTrack={captureResult.hasTabAudio}
             outgoingAudioMuted={outgoingAudioMuted}
             outgoingAudioVolume={outgoingAudioVolume}
@@ -6664,7 +7711,11 @@ export function BroadcastView({
 
   if (phase === 'connecting') {
     return (
-      <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+      <div
+        className={`${
+          compactMode ? 'min-h-0 h-full' : 'min-h-screen'
+        } bg-[#060608] text-[#F7F7F8] flex flex-col`}
+      >
         <main className="flex-1 flex items-center justify-center px-4 py-12">
           <div className="w-full max-w-md rounded-2xl border border-[#DC2626]/30 bs-panel-surface p-8 text-center space-y-4">
             <div className="w-12 h-12 rounded-2xl bg-[#260B11] border border-[#DC2626]/40 flex items-center justify-center mx-auto">
@@ -6672,10 +7723,14 @@ export function BroadcastView({
             </div>
             <div className="space-y-1.5">
               <h1 className="font-display text-xl font-semibold text-white">
-                Iniciando transmissão...
+                {activeStreamMode === 'guest-private'
+                  ? 'Preparando sala privada...'
+                  : 'Iniciando transmissão...'}
               </h1>
               <p className="text-xs text-[#A1A1AA]">
-                Conectando à sala, ajustando codificador ({getHardwareModeLabel(hwMode)}) e preparando envio.
+                {activeStreamMode === 'guest-private'
+                  ? `Conectando à sala e confirmando transmissão (${getHardwareModeLabel(hwMode)}). O código de convite será exibido assim que a sala estiver ativa.`
+                  : `Conectando à sala, ajustando codificador (${getHardwareModeLabel(hwMode)}) e preparando envio.`}
               </p>
             </div>
           </div>
@@ -6694,7 +7749,11 @@ export function BroadcastView({
       : `Auto (${formatBitrate(getBitrateForPreset(quality, fps))})`;
 
   return (
-    <div className="min-h-screen bg-[#060608] text-[#F7F7F8] flex flex-col">
+    <div
+      className={`${
+        compactMode ? 'min-h-0 h-full' : 'min-h-screen'
+      } bg-[#060608] text-[#F7F7F8] flex flex-col`}
+    >
       <header className="border-b border-white/[0.08] bg-[#080607]/90">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <button

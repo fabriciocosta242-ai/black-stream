@@ -1,42 +1,27 @@
+import { isElectronDesktopEnvironment } from './platform';
+
 export type ShortcutCategoryId =
   | 'player'
   | 'transmissao'
-  | 'navegacao'
-  | 'personalizacao'
-  | 'acessibilidade';
+  | 'navegacao';
 
 export type ShortcutActionId =
-  // Player
+  // Player (2 exclusivos Desktop: Mini Tela F9 + Mini Black F10; 3 controles do player sem tecla no Desktop e padrão na Web)
   | 'miniBlackToggle'
-  | 'miniBlackReturn'
+  | 'floatingPanelToggle'
   | 'playerPlayPause'
   | 'playerMuteToggle'
-  | 'playerTheaterToggle'
   | 'playerFullscreenToggle'
-  | 'playerControlsToggle'
-  | 'playerReconnect'
-  // Transmissão
-  | 'broadcastPanelToggle'
-  | 'floatingPanelToggle'
+  // Transmissão (exclusivamente 2 atalhos — mantidos inalterados)
   | 'broadcastStart'
   | 'broadcastStopRequest'
-  | 'broadcastSelectSource'
-  | 'broadcastSwitchSource'
-  | 'broadcastAudioToggle'
-  // Navegação
+  // Navegação (todos os atalhos atuais mantidos inalterados)
   | 'navHome'
   | 'navStreams'
   | 'navPersonalization'
   | 'navAccount'
   | 'navSettings'
-  | 'sidebarToggle'
-  // Personalização
-  | 'playerScaleUp'
-  | 'playerScaleDown'
-  // Acessibilidade
-  | 'playerViewReset'
-  | 'uiDensityToggle'
-  | 'reducedMotionToggle';
+  | 'sidebarToggle';
 
 export interface ShortcutBinding {
   code: string;
@@ -56,6 +41,7 @@ export interface ShortcutActionDefinition {
   label: string;
   description: string;
   defaultBinding: ShortcutBinding;
+  desktopDefaultBinding?: ShortcutBinding;
   supportsGlobalDesktop: boolean;
   desktopOnly?: boolean;
   desktopScopeNote: string;
@@ -66,6 +52,7 @@ export interface ShortcutCategoryMeta {
   id: ShortcutCategoryId;
   label: string;
   description: string;
+  desktopDescription?: string;
 }
 
 export interface ShortcutRegistrationStatus {
@@ -79,14 +66,15 @@ export const SHORTCUT_CATEGORIES: ShortcutCategoryMeta[] = [
   {
     id: 'player',
     label: 'Player',
-    description:
-      'Controle o Mini Black, áudio, reprodução, tela cheia, modo teatro e reconexão segura.',
+    description: 'Controle reprodução, áudio e tela cheia do player.',
+    desktopDescription:
+      'Controle Mini Tela, Mini Black, reprodução, áudio e tela cheia do player.',
   },
   {
     id: 'transmissao',
     label: 'Transmissão',
     description:
-      'Inicie, encerre com confirmação, troque fontes e silencie o áudio enviado durante a live.',
+      'Inicie ou encerre sua transmissão com confirmação de segurança.',
   },
   {
     id: 'navegacao',
@@ -94,23 +82,10 @@ export const SHORTCUT_CATEGORIES: ShortcutCategoryMeta[] = [
     description:
       'Alterne rapidamente entre Início, Transmissões, Personalização, Perfil, Configurações e menu lateral.',
   },
-  {
-    id: 'personalizacao',
-    label: 'Personalização',
-    description:
-      'Ajuste rapidamente o tamanho do palco do player durante a exibição.',
-  },
-  {
-    id: 'acessibilidade',
-    label: 'Acessibilidade',
-    description:
-      'Restaure a visualização padrão do player, ajuste densidade visual e controle animações.',
-  },
 ];
 
 export const SHORTCUT_STORAGE_KEY = 'black_stream_shortcuts_v1';
-const LEGACY_OVERLAY_KEY = 'black_stream_overlay_hotkey_v1';
-const LEGACY_MINI_BLACK_KEY = 'black_stream_mini_black_hotkey_v1';
+export const SHORTCUT_DESKTOP_STORAGE_KEY = 'black_stream_shortcuts_desktop_v2';
 
 const MODIFIER_ONLY_CODES = new Set([
   'ControlLeft',
@@ -193,31 +168,60 @@ function createDefaultBinding(
   return binding;
 }
 
+export function createUnassignedBinding(): ShortcutBinding {
+  return {
+    code: '',
+    key: '',
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    label: '',
+    enabled: false,
+  };
+}
+
+export function isShortcutBindingAssigned(
+  binding:
+    | Pick<ShortcutBinding, 'code' | 'key'>
+    | null
+    | undefined,
+): boolean {
+  return Boolean(
+    binding &&
+      typeof binding.code === 'string' &&
+      binding.code.trim().length > 0 &&
+      typeof binding.key === 'string' &&
+      binding.key.trim().length > 0,
+  );
+}
+
 export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
   // ================= PLAYER =================
   {
     id: 'miniBlackToggle',
     category: 'player',
-    label: 'Abrir ou fechar o Mini Black',
+    label: 'Mini Tela',
     description:
-      'Alterna o player compacto flutuante sem interromper áudio ou conexão WebRTC.',
-    defaultBinding: createDefaultBinding('KeyI', 'i'),
+      'Abre ou fecha a janela compacta Mini Tela para assistir às transmissões dos amigos.',
+    defaultBinding: createDefaultBinding('F9', 'F9'),
     supportsGlobalDesktop: true,
+    desktopOnly: true,
     desktopScopeNote:
-      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
-    browserScopeNote: 'Somente com a aba/Mini Black em foco no navegador',
+      'Global no Desktop (funciona mesmo sobre jogos)',
+    browserScopeNote: 'Disponível apenas no aplicativo Desktop Windows',
   },
   {
-    id: 'miniBlackReturn',
+    id: 'floatingPanelToggle',
     category: 'player',
-    label: 'Voltar do Mini Black para o player normal',
+    label: 'Mini Black',
     description:
-      'Sai do Mini Black e restaura o player principal preservando a transmissão ao vivo.',
-    defaultBinding: createDefaultBinding('KeyI', 'i', { shiftKey: true }),
+      'Abre ou fecha o Mini Black compacto para iniciar, encerrar e configurar sua transmissão sem sair do jogo.',
+    defaultBinding: createDefaultBinding('F10', 'F10'),
     supportsGlobalDesktop: true,
+    desktopOnly: true,
     desktopScopeNote:
-      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
-    browserScopeNote: 'Somente com a aba/Mini Black em foco no navegador',
+      'Global no Desktop (funciona mesmo sobre jogos)',
+    browserScopeNote: 'Disponível apenas no aplicativo Desktop Windows',
   },
   {
     id: 'playerPlayPause',
@@ -226,9 +230,10 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
     description:
       'Pausa ou retoma a reprodução local do player sem desconectar da sala.',
     defaultBinding: createDefaultBinding('KeyP', 'p'),
+    desktopDefaultBinding: createUnassignedBinding(),
     supportsGlobalDesktop: true,
     desktopScopeNote:
-      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
+      'Sem tecla por padrão no Desktop (defina uma tecla para ativar)',
     browserScopeNote: 'Somente com a janela do navegador em foco',
   },
   {
@@ -238,21 +243,11 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
     description:
       'Silencia ou ativa o áudio local da transmissão assistida (e desbloqueia som se necessário).',
     defaultBinding: createDefaultBinding('KeyM', 'm'),
+    desktopDefaultBinding: createUnassignedBinding(),
     supportsGlobalDesktop: true,
     desktopScopeNote:
-      'No app por padrão (combine com Alt/Ctrl ou F1–F11 para usar globalmente)',
+      'Sem tecla por padrão no Desktop (defina uma tecla para ativar)',
     browserScopeNote: 'Somente com a aba em foco no navegador',
-  },
-  {
-    id: 'playerTheaterToggle',
-    category: 'player',
-    label: 'Ativar ou desativar o modo teatro',
-    description:
-      'Expande a área do player para largura ampla dentro da janela do BLACK STREAM.',
-    defaultBinding: createDefaultBinding('KeyT', 't'),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo quando a janela do player está aberta',
-    browserScopeNote: 'Somente com a aba do player em foco',
   },
   {
     id: 'playerFullscreenToggle',
@@ -261,57 +256,14 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
     description:
       'Alterna o player entre tela cheia e visualização padrão na página.',
     defaultBinding: createDefaultBinding('KeyF', 'f'),
+    desktopDefaultBinding: createUnassignedBinding(),
     supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo com a janela do player em foco',
+    desktopScopeNote:
+      'Sem tecla por padrão no Desktop (defina uma tecla para ativar com o player em foco)',
     browserScopeNote: 'Somente com a aba do player em foco',
-  },
-  {
-    id: 'playerControlsToggle',
-    category: 'player',
-    label: 'Mostrar ou ocultar os controles do player',
-    description:
-      'Oculta ou exibe barras extras e estatísticas ao redor do vídeo para visualização limpa.',
-    defaultBinding: createDefaultBinding('KeyH', 'h'),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo quando a janela do player está aberta',
-    browserScopeNote: 'Somente com a aba do player em foco',
-  },
-  {
-    id: 'playerReconnect',
-    category: 'player',
-    label: 'Reconectar à transmissão',
-    description:
-      'Atualiza a conexão da sala e os fluxos de vídeo/áudio com segurança quando necessário.',
-    defaultBinding: createDefaultBinding('KeyR', 'r', { altKey: true }),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo na tela do player quando conectado',
-    browserScopeNote: 'Somente na aba do player em foco',
   },
 
   // ================= TRANSMISSÃO =================
-  {
-    id: 'floatingPanelToggle',
-    category: 'transmissao',
-    label: 'Abrir ou fechar o Mini Painel flutuante (F10)',
-    description:
-      'Abre ou fecha o Mini Painel flutuante global sobre jogos e outros aplicativos no Windows.',
-    defaultBinding: createDefaultBinding('F10', 'F10'),
-    supportsGlobalDesktop: true,
-    desktopOnly: true,
-    desktopScopeNote: 'Global no Desktop Windows (sobre jogos sem roubar foco)',
-    browserScopeNote: 'Exclusivo do aplicativo Windows',
-  },
-  {
-    id: 'broadcastPanelToggle',
-    category: 'transmissao',
-    label: 'Abrir ou fechar o painel de transmissão',
-    description:
-      'Alterna a barra de controles ao vivo ou abre a central de transmissão.',
-    defaultBinding: createDefaultBinding('F9', 'F9'),
-    supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop (funciona em segundo plano)',
-    browserScopeNote: 'Somente com a aba em foco no navegador',
-  },
   {
     id: 'broadcastStart',
     category: 'transmissao',
@@ -338,45 +290,6 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
     }),
     supportsGlobalDesktop: true,
     desktopScopeNote: 'Global no Desktop (solicita confirmação)',
-    browserScopeNote: 'Somente com a aba em foco no navegador',
-  },
-  {
-    id: 'broadcastSelectSource',
-    category: 'transmissao',
-    label: 'Abrir seleção de tela, janela ou aplicativo',
-    description:
-      'Abre o seletor de tela, janela ou guia para prévia ou transmissão.',
-    defaultBinding: createDefaultBinding('KeyS', 's', {
-      ctrlKey: true,
-      shiftKey: true,
-    }),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo na tela de transmissão',
-    browserScopeNote: 'Somente na aba de transmissão em foco',
-  },
-  {
-    id: 'broadcastSwitchSource',
-    category: 'transmissao',
-    label: 'Alternar fonte de captura ao vivo',
-    description:
-      'Permite trocar a janela ou tela capturada sem desconectar os espectadores da sala.',
-    defaultBinding: createDefaultBinding('KeyS', 's', { altKey: true }),
-    supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop durante transmissão ao vivo',
-    browserScopeNote: 'Somente na aba de transmissão em foco',
-  },
-  {
-    id: 'broadcastAudioToggle',
-    category: 'transmissao',
-    label: 'Ativar ou desativar áudio da transmissão',
-    description:
-      'Silencia ou ativa o áudio enviado aos espectadores (quando há faixa de áudio capturada).',
-    defaultBinding: createDefaultBinding('KeyM', 'm', {
-      ctrlKey: true,
-      shiftKey: true,
-    }),
-    supportsGlobalDesktop: true,
-    desktopScopeNote: 'Global no Desktop (funciona sobre jogos)',
     browserScopeNote: 'Somente com a aba em foco no navegador',
   },
 
@@ -441,68 +354,6 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
     desktopScopeNote: 'Ativo dentro da janela do BLACK STREAM',
     browserScopeNote: 'Somente com a aba em foco no navegador',
   },
-
-  // ================= PERSONALIZAÇÃO =================
-  {
-    id: 'playerScaleUp',
-    category: 'personalizacao',
-    label: 'Aumentar o tamanho do player',
-    description: 'Amplia a largura do palco do player em degraus suaves.',
-    defaultBinding: createDefaultBinding('ArrowUp', 'ArrowUp', { altKey: true }),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo durante a visualização da transmissão',
-    browserScopeNote: 'Somente na aba do player em foco',
-  },
-  {
-    id: 'playerScaleDown',
-    category: 'personalizacao',
-    label: 'Diminuir o tamanho do player',
-    description: 'Reduz a largura do palco do player para visualização compacta.',
-    defaultBinding: createDefaultBinding('ArrowDown', 'ArrowDown', {
-      altKey: true,
-    }),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo durante a visualização da transmissão',
-    browserScopeNote: 'Somente na aba do player em foco',
-  },
-
-  // ================= ACESSIBILIDADE =================
-  {
-    id: 'playerViewReset',
-    category: 'acessibilidade',
-    label: 'Restaurar visualização padrão do player',
-    description:
-      'Restaura tamanho 100%, exibe controles, sai do modo teatro, tela cheia e Mini Black.',
-    defaultBinding: createDefaultBinding('Digit0', '0', { altKey: true }),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo durante a visualização da transmissão',
-    browserScopeNote: 'Somente na aba do player em foco',
-  },
-  {
-    id: 'uiDensityToggle',
-    category: 'acessibilidade',
-    label: 'Alternar densidade da interface',
-    description:
-      'Alterna entre espaçamento confortável e compacto em todo o BLACK STREAM.',
-    defaultBinding: createDefaultBinding('KeyD', 'd', { altKey: true }),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo dentro da janela do BLACK STREAM',
-    browserScopeNote: 'Somente com a aba em foco no navegador',
-  },
-  {
-    id: 'reducedMotionToggle',
-    category: 'acessibilidade',
-    label: 'Ativar ou desativar animações visuais',
-    description:
-      'Liga ou desliga animações contínuas para maior conforto visual e acessibilidade.',
-    defaultBinding: createDefaultBinding('KeyM', 'm', {
-      altKey: true,
-      shiftKey: true,
-    }),
-    supportsGlobalDesktop: false,
-    desktopScopeNote: 'Ativo dentro da janela do BLACK STREAM',
-    browserScopeNote: 'Somente com a aba em foco no navegador',
-  },
 ];
 
 export const SHORTCUT_DEFINITION_BY_ID: Record<
@@ -522,6 +373,9 @@ export function formatShortcutBindingLabel(
     'ctrlKey' | 'altKey' | 'shiftKey' | 'key' | 'code'
   >,
 ): string {
+  if (!isShortcutBindingAssigned(cfg)) {
+    return '';
+  }
   const parts: string[] = [];
   if (cfg.ctrlKey) parts.push('Ctrl');
   if (cfg.altKey) parts.push('Alt');
@@ -556,6 +410,9 @@ export function toElectronAcceleratorFromBinding(
     'ctrlKey' | 'altKey' | 'shiftKey' | 'key' | 'code'
   >,
 ): string {
+  if (!isShortcutBindingAssigned(cfg)) {
+    return '';
+  }
   const parts: string[] = [];
   if (cfg.ctrlKey) parts.push('CommandOrControl');
   if (cfg.altKey) parts.push('Alt');
@@ -796,6 +653,9 @@ export function bindingsConflict(
   >,
 ): boolean {
   if (!a.enabled || !b.enabled) return false;
+  if (!isShortcutBindingAssigned(a) || !isShortcutBindingAssigned(b)) {
+    return false;
+  }
   return bindingsEqual(a, b);
 }
 
@@ -803,10 +663,13 @@ export function findShortcutConflict(
   candidate: ShortcutBinding,
   map: ShortcutMap,
   excludeActionId?: ShortcutActionId,
+  options?: { includeDesktopOnly?: boolean },
 ): ShortcutActionDefinition | null {
-  if (!candidate.enabled) return null;
+  if (!candidate.enabled || !isShortcutBindingAssigned(candidate)) return null;
+  const includeDesktopOnly = options?.includeDesktopOnly ?? true;
   for (const def of SHORTCUT_DEFINITIONS) {
     if (def.id === excludeActionId) continue;
+    if (def.desktopOnly && !includeDesktopOnly) continue;
     const existing = map[def.id];
     if (existing && bindingsConflict(candidate, existing)) {
       return def;
@@ -819,7 +682,9 @@ export function matchesShortcutBinding(
   e: KeyboardEvent,
   binding: ShortcutBinding | null | undefined,
 ): boolean {
-  if (!binding || !binding.enabled) return false;
+  if (!binding || !binding.enabled || !isShortcutBindingAssigned(binding)) {
+    return false;
+  }
   if (e.repeat) return false;
   if (e.metaKey) return false;
   if (
@@ -843,10 +708,31 @@ export function matchesShortcutBinding(
   );
 }
 
-export function createDefaultShortcutMap(): ShortcutMap {
+export function getDefaultBindingForAction(
+  actionId: ShortcutActionId,
+  options?: { isDesktop?: boolean },
+): ShortcutBinding {
+  const def = SHORTCUT_DEFINITION_BY_ID[actionId];
+  const isDesktop =
+    options?.isDesktop !== undefined
+      ? Boolean(options.isDesktop)
+      : isElectronDesktopEnvironment();
+  if (isDesktop && def.desktopDefaultBinding) {
+    return { ...def.desktopDefaultBinding };
+  }
+  return { ...def.defaultBinding };
+}
+
+export function createDefaultShortcutMap(options?: {
+  isDesktop?: boolean;
+}): ShortcutMap {
+  const isDesktop =
+    options?.isDesktop !== undefined
+      ? Boolean(options.isDesktop)
+      : isElectronDesktopEnvironment();
   const map = {} as ShortcutMap;
   for (const def of SHORTCUT_DEFINITIONS) {
-    map[def.id] = { ...def.defaultBinding };
+    map[def.id] = getDefaultBindingForAction(def.id, { isDesktop });
   }
   return map;
 }
@@ -854,17 +740,19 @@ export function createDefaultShortcutMap(): ShortcutMap {
 function parseBindingObject(raw: unknown): ShortcutBinding | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<ShortcutBinding>;
-  if (
-    typeof obj.code !== 'string' ||
-    !obj.code.trim() ||
-    typeof obj.key !== 'string' ||
-    !obj.key.trim()
-  ) {
+  const rawCode = typeof obj.code === 'string' ? obj.code.trim() : '';
+  const rawKey = typeof obj.key === 'string' ? obj.key.trim() : '';
+
+  // Explicitly unassigned shortcut (e.g. Desktop player controls without a key)
+  if (obj.code === '' && obj.key === '') {
+    return createUnassignedBinding();
+  }
+  if (!rawCode || !rawKey) {
     return null;
   }
   const binding: ShortcutBinding = {
-    code: obj.code,
-    key: obj.key,
+    code: rawCode,
+    key: rawKey,
     ctrlKey: Boolean(obj.ctrlKey),
     altKey: Boolean(obj.altKey),
     shiftKey: Boolean(obj.shiftKey),
@@ -880,8 +768,15 @@ function parseBindingObject(raw: unknown): ShortcutBinding | null {
   return binding;
 }
 
-export function sanitizeShortcutMap(raw: unknown): ShortcutMap {
-  const defaults = createDefaultShortcutMap();
+export function sanitizeShortcutMap(
+  raw: unknown,
+  options?: { isDesktop?: boolean },
+): ShortcutMap {
+  const isDesktop =
+    options?.isDesktop !== undefined
+      ? Boolean(options.isDesktop)
+      : isElectronDesktopEnvironment();
+  const defaults = createDefaultShortcutMap({ isDesktop });
   if (!raw || typeof raw !== 'object') return defaults;
   const record = raw as Partial<Record<ShortcutActionId, unknown>>;
   const result: ShortcutMap = { ...defaults };
@@ -895,67 +790,68 @@ export function sanitizeShortcutMap(raw: unknown): ShortcutMap {
   return result;
 }
 
-export function loadShortcutMap(): ShortcutMap {
-  const defaults = createDefaultShortcutMap();
+export function loadShortcutMap(options?: {
+  isDesktop?: boolean;
+}): ShortcutMap {
+  const isDesktop =
+    options?.isDesktop !== undefined
+      ? Boolean(options.isDesktop)
+      : isElectronDesktopEnvironment();
+  const defaults = createDefaultShortcutMap({ isDesktop });
   try {
+    if (isDesktop) {
+      const desktopRaw = localStorage.getItem(SHORTCUT_DESKTOP_STORAGE_KEY);
+      if (desktopRaw) {
+        return sanitizeShortcutMap(JSON.parse(desktopRaw), { isDesktop: true });
+      }
+      // First load after Desktop Mini Tela (F9) / Mini Black (F10) update:
+      // preserve user's Transmission & Navigation bindings from legacy v1 storage
+      // while applying the new Desktop Player defaults (F9, F10, and 3 unassigned).
+      const legacyRaw = localStorage.getItem(SHORTCUT_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacyRecord = JSON.parse(legacyRaw) as Partial<
+          Record<ShortcutActionId, unknown>
+        >;
+        if (legacyRecord && typeof legacyRecord === 'object') {
+          const migrated: ShortcutMap = { ...defaults };
+          for (const def of SHORTCUT_DEFINITIONS) {
+            if (def.category === 'player') continue;
+            const parsed = parseBindingObject(legacyRecord[def.id]);
+            if (parsed) {
+              migrated[def.id] = parsed;
+            }
+          }
+          return migrated;
+        }
+      }
+      return defaults;
+    }
     const raw = localStorage.getItem(SHORTCUT_STORAGE_KEY);
     if (raw) {
-      return sanitizeShortcutMap(JSON.parse(raw));
+      return sanitizeShortcutMap(JSON.parse(raw), { isDesktop: false });
     }
-    // Migrate legacy individual keys if unified store hasn't been created yet
-    const migrated: ShortcutMap = { ...defaults };
-    const legacyOverlay = localStorage.getItem(LEGACY_OVERLAY_KEY);
-    if (legacyOverlay) {
-      const parsedOverlay = parseBindingObject(JSON.parse(legacyOverlay));
-      if (parsedOverlay) {
-        migrated.floatingPanelToggle = parsedOverlay;
-      }
-    }
-    const legacyMini = localStorage.getItem(LEGACY_MINI_BLACK_KEY);
-    if (legacyMini) {
-      const parsedMini = parseBindingObject(JSON.parse(legacyMini));
-      if (parsedMini) {
-        migrated.miniBlackToggle = parsedMini;
-      }
-    }
-    return migrated;
+    return defaults;
   } catch {
     return defaults;
   }
 }
 
-export function saveShortcutMap(map: ShortcutMap): void {
+export function saveShortcutMap(
+  map: ShortcutMap,
+  options?: { isDesktop?: boolean },
+): void {
+  const isDesktop =
+    options?.isDesktop !== undefined
+      ? Boolean(options.isDesktop)
+      : isElectronDesktopEnvironment();
+  const storageKey = isDesktop
+    ? SHORTCUT_DESKTOP_STORAGE_KEY
+    : SHORTCUT_STORAGE_KEY;
   try {
-    localStorage.setItem(SHORTCUT_STORAGE_KEY, JSON.stringify(map));
-    // Keep legacy storage keys synchronized for full backwards compatibility
-    const floating = map.floatingPanelToggle;
-    if (floating) {
-      localStorage.setItem(
-        LEGACY_OVERLAY_KEY,
-        JSON.stringify({
-          code: floating.code,
-          key: floating.key,
-          ctrlKey: floating.ctrlKey,
-          altKey: floating.altKey,
-          shiftKey: floating.shiftKey,
-          label: floating.label,
-        }),
-      );
-    }
-    const mini = map.miniBlackToggle;
-    if (mini) {
-      localStorage.setItem(
-        LEGACY_MINI_BLACK_KEY,
-        JSON.stringify({
-          code: mini.code,
-          key: mini.key,
-          ctrlKey: mini.ctrlKey,
-          altKey: mini.altKey,
-          shiftKey: mini.shiftKey,
-          label: mini.label,
-        }),
-      );
-    }
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify(sanitizeShortcutMap(map, { isDesktop })),
+    );
   } catch {
     // Ignore storage failures
   }
@@ -972,7 +868,15 @@ export function updateShortcutInMap(
   currentMap: ShortcutMap,
   actionId: ShortcutActionId,
   nextBinding: ShortcutBinding,
+  options?: { includeDesktopOnly?: boolean },
 ): ShortcutUpdateOutcome {
+  if (!isShortcutBindingAssigned(nextBinding)) {
+    return {
+      ok: false,
+      map: currentMap,
+      error: 'Escolha uma tecla válida para este atalho.',
+    };
+  }
   const danger = isDangerousSystemShortcut(nextBinding);
   if (danger.dangerous) {
     return {
@@ -988,7 +892,7 @@ export function updateShortcutInMap(
     enabled: true,
   };
 
-  const conflict = findShortcutConflict(normalized, currentMap, actionId);
+  const conflict = findShortcutConflict(normalized, currentMap, actionId, options);
   if (conflict) {
     return {
       ok: false,
@@ -1009,6 +913,7 @@ export function setShortcutEnabledInMap(
   currentMap: ShortcutMap,
   actionId: ShortcutActionId,
   enabled: boolean,
+  options?: { includeDesktopOnly?: boolean },
 ): ShortcutUpdateOutcome {
   const existing = currentMap[actionId];
   if (!existing) {
@@ -1016,8 +921,15 @@ export function setShortcutEnabledInMap(
   }
 
   if (enabled) {
+    if (!isShortcutBindingAssigned(existing)) {
+      return {
+        ok: false,
+        map: currentMap,
+        error: `Defina uma tecla primeiro para ativar "${SHORTCUT_DEFINITION_BY_ID[actionId].label}".`,
+      };
+    }
     const candidate: ShortcutBinding = { ...existing, enabled: true };
-    const conflict = findShortcutConflict(candidate, currentMap, actionId);
+    const conflict = findShortcutConflict(candidate, currentMap, actionId, options);
     if (conflict) {
       return {
         ok: false,
@@ -1037,23 +949,48 @@ export function setShortcutEnabledInMap(
   };
 }
 
+export function clearShortcutInMap(
+  currentMap: ShortcutMap,
+  actionId: ShortcutActionId,
+): ShortcutUpdateOutcome {
+  if (!SHORTCUT_DEFINITION_BY_ID[actionId]) {
+    return { ok: false, map: currentMap, error: 'Ação desconhecida.' };
+  }
+  return {
+    ok: true,
+    map: {
+      ...currentMap,
+      [actionId]: createUnassignedBinding(),
+    },
+  };
+}
+
 export function resetSingleShortcutInMap(
   currentMap: ShortcutMap,
   actionId: ShortcutActionId,
+  options?: { includeDesktopOnly?: boolean; isDesktop?: boolean },
 ): ShortcutUpdateOutcome {
   const def = SHORTCUT_DEFINITION_BY_ID[actionId];
   if (!def) {
     return { ok: false, map: currentMap, error: 'Ação desconhecida.' };
   }
-  const defaultBinding = { ...def.defaultBinding, enabled: true };
-  const conflict = findShortcutConflict(defaultBinding, currentMap, actionId);
-  if (conflict) {
-    return {
-      ok: false,
-      map: currentMap,
-      conflictWith: conflict,
-      error: `Não foi possível restaurar o padrão "${defaultBinding.label}" porque ele está em uso por "${conflict.label}".`,
-    };
+  const isDesktop =
+    options?.isDesktop !== undefined
+      ? Boolean(options.isDesktop)
+      : options?.includeDesktopOnly !== undefined
+        ? Boolean(options.includeDesktopOnly)
+        : isElectronDesktopEnvironment();
+  const defaultBinding = getDefaultBindingForAction(actionId, { isDesktop });
+  if (isShortcutBindingAssigned(defaultBinding)) {
+    const conflict = findShortcutConflict(defaultBinding, currentMap, actionId, options);
+    if (conflict) {
+      return {
+        ok: false,
+        map: currentMap,
+        conflictWith: conflict,
+        error: `Não foi possível restaurar o padrão "${defaultBinding.label}" porque ele está em uso por "${conflict.label}".`,
+      };
+    }
   }
   return {
     ok: true,
@@ -1065,7 +1002,9 @@ export function resetSingleShortcutInMap(
 }
 
 export function isSafeDesktopGlobalBinding(binding: ShortcutBinding): boolean {
-  if (!binding || !binding.enabled) return false;
+  if (!binding || !binding.enabled || !isShortcutBindingAssigned(binding)) {
+    return false;
+  }
   if (isDangerousSystemShortcut(binding).dangerous) return false;
 
   const isFnKey =
@@ -1093,7 +1032,9 @@ export function getEnabledDesktopGlobalShortcuts(
   for (const def of SHORTCUT_DEFINITIONS) {
     if (!def.supportsGlobalDesktop) continue;
     const binding = map[def.id];
-    if (!binding || !binding.enabled) continue;
+    if (!binding || !binding.enabled || !isShortcutBindingAssigned(binding)) {
+      continue;
+    }
     if (!isSafeDesktopGlobalBinding(binding)) continue;
     list.push({
       id: def.id,
@@ -1120,8 +1061,14 @@ export function findMatchingShortcutsInMap(
   e: KeyboardEvent,
   map: ShortcutMap,
   candidateIds?: ShortcutActionId[],
+  options?: { includeDesktopOnly?: boolean },
 ): ShortcutActionId[] {
-  const ids = candidateIds ?? SHORTCUT_DEFINITIONS.map((d) => d.id);
+  const includeDesktopOnly = options?.includeDesktopOnly ?? true;
+  const ids =
+    candidateIds ??
+    SHORTCUT_DEFINITIONS.filter((d) => includeDesktopOnly || !d.desktopOnly).map(
+      (d) => d.id,
+    );
   const matched: ShortcutActionId[] = [];
   for (const id of ids) {
     if (matchesShortcutBinding(e, map[id])) {

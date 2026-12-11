@@ -14,6 +14,11 @@ import {
   joinStreamByCode,
   JoinStreamError,
 } from '../lib/streamDirectory';
+import { isElectronDesktopEnvironment } from '../lib/platform';
+import {
+  hasStoredSupabaseSessionHint,
+  isSupabaseConfigured,
+} from '../lib/supabaseClient';
 import { AnimeBrandLogo } from '../components/AnimeBrandLogo';
 import type { AnimeThemeId } from '../lib/visualEffects';
 import {
@@ -29,6 +34,7 @@ interface HomeViewProps {
   loading: boolean;
   configStatus: ConfigStatus | null;
   hasCustomBackground?: boolean;
+  hasPersonalization?: boolean;
   animeTheme?: AnimeThemeId | null;
   isAuthenticated?: boolean;
   onOpenAccount?: () => void;
@@ -56,6 +62,7 @@ export const HomeView = memo(function HomeView({
   loading,
   configStatus,
   hasCustomBackground = false,
+  hasPersonalization = false,
   animeTheme = null,
   isAuthenticated = false,
   onOpenAccount,
@@ -70,7 +77,8 @@ export const HomeView = memo(function HomeView({
 
   async function handleJoinByCode(e: React.FormEvent) {
     e.preventDefault();
-    const cleaned = privateCode.trim().toUpperCase();
+    const isDesktop = isElectronDesktopEnvironment();
+    const cleaned = isDesktop ? privateCode.trim() : privateCode.trim().toUpperCase();
     if (!cleaned) {
       setPrivateError('Informe o código de convite da Live privada.');
       return;
@@ -80,12 +88,15 @@ export const HomeView = memo(function HomeView({
     setPrivateError(null);
     try {
       let joined: JoinStreamResponse;
+      const canTryFriendsCode =
+        isAuthenticated ||
+        (isDesktop && isSupabaseConfigured() && hasStoredSupabaseSessionHint());
       try {
         joined = await joinGuestStreamByInvite(cleaned);
         onGuestAuthorized?.();
       } catch (guestErr) {
         if (
-          isAuthenticated &&
+          canTryFriendsCode &&
           guestErr instanceof JoinStreamError &&
           guestErr.status === 404
         ) {
@@ -107,12 +118,15 @@ export const HomeView = memo(function HomeView({
     }
   }
 
+  const showOriginalHeroBand = !hasCustomBackground && !hasPersonalization;
+
   return (
     <main className="flex-1">
       {/* Hero */}
       <section
+        data-bs-hero-band={showOriginalHeroBand ? 'original' : 'none'}
         className={`border-b border-white/[0.08] ${
-          hasCustomBackground ? '' : 'bs-home-hero'
+          showOriginalHeroBand ? 'bs-home-hero' : ''
         }`}
       >
         <div className="max-w-5xl mx-auto px-4 sm:px-8 lg:px-10 py-12 sm:py-16 lg:py-20">

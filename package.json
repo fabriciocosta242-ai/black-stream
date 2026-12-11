@@ -1,9 +1,13 @@
 {
   "name": "black-stream",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.4",
   "description": "BLACK STREAM — Transmissão de jogos e tela em alta qualidade",
   "author": "BLACK STREAM",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fabriciocosta242-ai/black-stream.git"
+  },
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
@@ -16,12 +20,14 @@
     "lint": "tsc --noEmit",
     "owner:register": "tsx scripts/registerExclusiveOwner.ts",
     "desktop:icons": "node scripts/generateDesktopIcons.mjs",
+    "desktop:build-audio-native": "node scripts/buildWindowsAudioAddon.mjs",
+    "desktop:build-video-native": "node scripts/buildWindowsVideoAddon.mjs",
     "desktop:dev": "electron .",
     "desktop:preview": "npm run build && electron . --local-dist",
     "dist:win:dir": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win --dir --config electron-builder.yml",
-    "dist:win": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win nsis --config electron-builder.yml",
-    "dist:win:publish": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win nsis --config electron-builder.yml --publish always",
-    "release:check": "npm run lint && node --check electron/main.cjs electron/preload.cjs electron/runtimeConfig.cjs electron/updater.cjs electron/windowMatcher.cjs electron/globalShortcutGuard.cjs electron/desktopOAuthServer.cjs electron/desktopApiProxy.cjs electron/desktopDiagnostics.cjs electron/desktopWindowFocus.cjs scripts/verifyDesktopBuildConfig.cjs"
+    "dist:win": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win nsis --config electron-builder.yml && node scripts/verifyDesktopReleaseArtifacts.cjs",
+    "dist:win:publish": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win nsis --config electron-builder.yml --publish always && node scripts/verifyDesktopReleaseArtifacts.cjs",
+    "release:check": "npm run lint && node --check electron/main.cjs electron/preload.cjs electron/runtimeConfig.cjs electron/desktopPublicConfig.cjs electron/updater.cjs electron/windowMatcher.cjs electron/globalShortcutGuard.cjs electron/desktopOAuthServer.cjs electron/desktopApiProxy.cjs electron/desktopDiagnostics.cjs electron/desktopWindowFocus.cjs electron/miniBlackWindowState.cjs electron/performanceTelemetry.cjs electron/windowsAudioMixer.cjs electron/windowsAudioWorker.cjs electron/windowsAudioService.cjs native/windows-wasapi-loopback/index.cjs native/windows-video-accel/index.cjs scripts/verifyDesktopBuildConfig.cjs scripts/verifyDesktopReleaseArtifacts.cjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
@@ -51,9 +57,5 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.0"
-  },
-  "allowScripts": {
-    "esbuild@0.28.2": true,
-    "electron-winstaller@5.4.0": true
   }
 }

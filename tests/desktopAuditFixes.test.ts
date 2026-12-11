@@ -175,23 +175,27 @@ test('§4: Electron globalShortcutGuard strictly blocks bare I, P, M, Shift+I, S
     );
   }
 
-  // Verify default shortcut map NEVER exports I, Shift+I, P, or M as OS globals
-  const defaults = createDefaultShortcutMap();
+  // Verify default Desktop shortcut map NEVER exports bare typing keys (I, Shift+I, P, M, F) as OS globals
+  // while cleanly exporting safe F-keys (F9 Mini Tela, F10 Mini Black) and Ctrl+Shift+E.
+  const defaults = createDefaultShortcutMap({ isDesktop: true });
   const exportedGlobals = getEnabledDesktopGlobalShortcuts(defaults);
   const exportedAccs = new Set(exportedGlobals.map((item) => item.accelerator));
   assert.equal(exportedAccs.has('I'), false);
   assert.equal(exportedAccs.has('Shift+I'), false);
   assert.equal(exportedAccs.has('P'), false);
   assert.equal(exportedAccs.has('M'), false);
+  assert.equal(exportedAccs.has('F'), false);
+  assert.equal(exportedAccs.has('F9'), true);
   assert.equal(exportedAccs.has('F10'), true);
-  assert.equal(exportedAccs.has('CommandOrControl+Shift+M'), true);
+  assert.equal(exportedAccs.has('CommandOrControl+Shift+E'), true);
 
-  // Verify isSafeDesktopGlobalBinding directly on default bindings
-  assert.equal(isSafeDesktopGlobalBinding(defaults.miniBlackToggle), false);
-  assert.equal(isSafeDesktopGlobalBinding(defaults.miniBlackReturn), false);
+  // Verify isSafeDesktopGlobalBinding directly on default kept Desktop bindings
+  assert.equal(isSafeDesktopGlobalBinding(defaults.miniBlackToggle), true);
+  assert.equal(isSafeDesktopGlobalBinding(defaults.floatingPanelToggle), true);
   assert.equal(isSafeDesktopGlobalBinding(defaults.playerPlayPause), false);
   assert.equal(isSafeDesktopGlobalBinding(defaults.playerMuteToggle), false);
-  assert.equal(isSafeDesktopGlobalBinding(defaults.floatingPanelToggle), true);
+  assert.equal(isSafeDesktopGlobalBinding(defaults.playerFullscreenToggle), false);
+  assert.equal(isSafeDesktopGlobalBinding(defaults.broadcastStopRequest), true);
 
   // Rebinding playerMuteToggle to Alt+M makes it safely exportable as OS global
   const rebound = updateShortcutInMap(defaults, 'playerMuteToggle', {

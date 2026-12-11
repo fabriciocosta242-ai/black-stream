@@ -15,7 +15,205 @@ export const DISPLAY_AUDIO_MONO_BITRATE_BPS = 128_000;
 export const DISPLAY_AUDIO_MONO_MEDIUM_BITRATE_BPS = 96_000;
 export const DISPLAY_AUDIO_MONO_FLOOR_BITRATE_BPS = 64_000;
 
+export type DesktopAudioBitrateKbps = 64 | 96 | 128 | 192;
+export const DESKTOP_AUDIO_BITRATE_OPTIONS: readonly DesktopAudioBitrateKbps[] = [
+  64,
+  96,
+  128,
+  192,
+] as const;
+export const DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS: DesktopAudioBitrateKbps = 128;
+export const DESKTOP_AUDIO_BITRATE_STORAGE_KEY =
+  'blackstream:desktop-audio-bitrate-kbps:v1';
+
 export const CLIPPING_AUDIO_LEVEL_THRESHOLD = 0.99;
+
+export function sanitizeDesktopAudioBitrateKbps(
+  raw: unknown,
+): DesktopAudioBitrateKbps {
+  const n = Number(raw);
+  if (n === 64 || n === 96 || n === 128 || n === 192) {
+    return n;
+  }
+  return DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS;
+}
+
+export function loadDesktopAudioBitrateKbps(): DesktopAudioBitrateKbps {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS;
+    }
+    const raw = window.localStorage.getItem(DESKTOP_AUDIO_BITRATE_STORAGE_KEY);
+    if (!raw) return DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS;
+    return sanitizeDesktopAudioBitrateKbps(Number(raw));
+  } catch {
+    return DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS;
+  }
+}
+
+export function saveDesktopAudioBitrateKbps(
+  kbps: DesktopAudioBitrateKbps,
+): DesktopAudioBitrateKbps {
+  const clean = sanitizeDesktopAudioBitrateKbps(kbps);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        DESKTOP_AUDIO_BITRATE_STORAGE_KEY,
+        String(clean),
+      );
+    }
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+  return clean;
+}
+
+/**
+ * Strictly scopes the Desktop Opus bitrate/SDP enhancement to the Electron Desktop
+ * Windows runtime so the Web/Site and Mobile Web audio pipeline remains 100% untouched.
+ */
+export function isDesktopWindowsAudioEnhancedRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (
+    window as unknown as {
+      blackStreamDesktop?: {
+        isElectronDesktop?: boolean;
+        isElectron?: boolean;
+        platform?: string;
+      };
+    }
+  ).blackStreamDesktop;
+  if (!bridge?.isElectronDesktop && !bridge?.isElectron) return false;
+  return !bridge.platform || bridge.platform === 'win32';
+}
+
+/**
+ * Rewrites Opus `a=fmtp` lines in WebRTC SDP to guarantee high-fidelity Desktop
+ * Windows audio (48 kHz, stereo when applicable, target maxaveragebitrate, in-band FEC,
+ * and DTX disabled so ambient/game audio never clips or drops to ~32-36 kbps speech mode).
+ */
+export function tuneOpusSdpForDesktopAudio(
+  sdp: string,
+  options?: {
+    targetBitrateKbps?: DesktopAudioBitrateKbps;
+    stereo?: boolean;
+  },
+): string {
+  if (!sdp || typeof sdp !== 'string') return sdp;
+  const targetKbps = sanitizeDesktopAudioBitrateKbps(
+    options?.targetBitrateKbps ?? DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS,
+  );
+  const targetBps = targetKbps * 1000;
+  const stereo = options?.stereo !== false;
+
+  const lines = sdp.split(/\r\n|\n/);
+  const lineBreak = sdp.includes('\r\n') ? '\r\n' : '\n';
+
+  const opusPayloadTypes = new Set<string>();
+  for (const line of lines) {
+    const m = /^a=rtpmap:(\d+)\s+opus\/48000(?:\/2)?/i.exec(line.trim());
+    if (m) {
+      opusPayloadTypes.add(m[1]);
+    }
+  }
+  if (opusPayloadTypes.size === 0) return sdp;
+
+  const seenFmtpPts = new Set<string>();
+  const upsertFmtpParams = (existing: string): string => {
+    const kv = new Map<string, string>();
+    const parts = existing
+      .split(';')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        kv.set(part.slice(0, eq).trim().toLowerCase(), part.slice(eq + 1).trim());
+      }
+    }
+    kv.set('stereo', stereo ? '1' : '0');
+    kv.set('sprop-stereo', stereo ? '1' : '0');
+    kv.set('maxaveragebitrate', String(targetBps));
+    kv.set('maxplaybackrate', '48000');
+    kv.set('sprop-maxcapturerate', '48000');
+    kv.set('useinbandfec', '1');
+    kv.set('usedtx', '0');
+    kv.set('cbr', '0');
+    return Array.from(kv.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join(';');
+  };
+
+  const out: string[] = [];
+  for (const line of lines) {
+    const fmtpMatch = /^a=fmtp:(\d+)\s+(.*)$/i.exec(line.trim());
+    if (fmtpMatch && opusPayloadTypes.has(fmtpMatch[1])) {
+      seenFmtpPts.add(fmtpMatch[1]);
+      out.push(`a=fmtp:${fmtpMatch[1]} ${upsertFmtpParams(fmtpMatch[2])}`);
+      continue;
+    }
+    out.push(line);
+  }
+
+  // If an Opus rtpmap lacked an a=fmtp line entirely, inject one right after rtpmap
+  const missingPts = Array.from(opusPayloadTypes).filter(
+    (pt) => !seenFmtpPts.has(pt),
+  );
+  if (missingPts.length > 0) {
+    const finalOut: string[] = [];
+    for (const line of out) {
+      finalOut.push(line);
+      const rtpMatch = /^a=rtpmap:(\d+)\s+opus\/48000/i.exec(line.trim());
+      if (rtpMatch && missingPts.includes(rtpMatch[1])) {
+        finalOut.push(`a=fmtp:${rtpMatch[1]} ${upsertFmtpParams('')}`);
+      }
+    }
+    return finalOut.join(lineBreak);
+  }
+
+  return out.join(lineBreak);
+}
+
+/**
+ * Raises the WebRTC P2P audio RTCRtpSender maxBitrate ceiling directly so Chromium's
+ * Opus encoder actually transmits at the configured Desktop bitrate (64-192 kbps)
+ * instead of staying capped at the ~32-36 kbps default.
+ */
+export async function applyDesktopAudioBitrateToP2PSender(
+  audioSender: RTCRtpSender | null | undefined,
+  targetBitrateKbps: DesktopAudioBitrateKbps,
+): Promise<{ ok: boolean; appliedBitrateBps: number | null }> {
+  if (
+    !audioSender ||
+    typeof audioSender.getParameters !== 'function' ||
+    typeof audioSender.setParameters !== 'function'
+  ) {
+    return { ok: false, appliedBitrateBps: null };
+  }
+  const cleanKbps = sanitizeDesktopAudioBitrateKbps(targetBitrateKbps);
+  const targetBps = cleanKbps * 1000;
+  try {
+    const params = audioSender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{ maxBitrate: targetBps, priority: 'high' }];
+    } else {
+      params.encodings = params.encodings.map((enc) => ({
+        ...enc,
+        maxBitrate: targetBps,
+        priority: 'high',
+      }));
+    }
+    await audioSender.setParameters(params);
+    const verified = audioSender.getParameters();
+    const applied =
+      typeof verified.encodings?.[0]?.maxBitrate === 'number'
+        ? Math.round(verified.encodings[0].maxBitrate)
+        : targetBps;
+    return { ok: true, appliedBitrateBps: applied };
+  } catch {
+    return { ok: false, appliedBitrateBps: null };
+  }
+}
 
 export const MINIMAL_RAW_DISPLAY_AUDIO_CONSTRAINTS: MediaTrackConstraints &
   Record<string, unknown> = {
@@ -235,6 +433,7 @@ export async function applyRawDisplayAudioConstraints(
 export function buildDisplayAudioPublishOptions(
   audioTrack: MediaStreamTrack,
   displaySurface: 'browser' | 'window' | 'monitor' | 'unknown',
+  options?: { desktopAudioBitrateKbps?: DesktopAudioBitrateKbps },
 ): {
   publishOptions: TrackPublishOptions;
   targetBitrateBps: number;
@@ -243,9 +442,13 @@ export function buildDisplayAudioPublishOptions(
   const settings = readDisplayAudioTrackSettings(audioTrack);
   const isExplicitMono = settings.channelCount === 1;
   const forceStereo = !isExplicitMono;
-  const targetBitrateBps = forceStereo
-    ? DISPLAY_AUDIO_STEREO_BITRATE_BPS
-    : DISPLAY_AUDIO_MONO_BITRATE_BPS;
+  const desktopEnhanced = isDesktopWindowsAudioEnhancedRuntime();
+  const targetBitrateBps =
+    desktopEnhanced && options?.desktopAudioBitrateKbps != null
+      ? sanitizeDesktopAudioBitrateKbps(options.desktopAudioBitrateKbps) * 1000
+      : forceStereo
+        ? DISPLAY_AUDIO_STEREO_BITRATE_BPS
+        : DISPLAY_AUDIO_MONO_BITRATE_BPS;
 
   const trackName =
     displaySurface === 'monitor'
@@ -369,18 +572,29 @@ export class AdaptiveAudioBitrateController {
   private healthyStreak = 0;
   private updating = false;
 
-  constructor(forceStereo: boolean) {
-    this.tiersBps = forceStereo
-      ? [
-          DISPLAY_AUDIO_STEREO_BITRATE_BPS,
-          DISPLAY_AUDIO_STEREO_MEDIUM_BITRATE_BPS,
-          DISPLAY_AUDIO_STEREO_FLOOR_BITRATE_BPS,
-        ]
-      : [
-          DISPLAY_AUDIO_MONO_BITRATE_BPS,
-          DISPLAY_AUDIO_MONO_MEDIUM_BITRATE_BPS,
-          DISPLAY_AUDIO_MONO_FLOOR_BITRATE_BPS,
-        ];
+  constructor(forceStereo: boolean, initialTargetBitrateBps?: number) {
+    if (
+      typeof initialTargetBitrateBps === 'number' &&
+      Number.isFinite(initialTargetBitrateBps) &&
+      initialTargetBitrateBps >= 64_000
+    ) {
+      const top = Math.round(initialTargetBitrateBps);
+      const mid = Math.max(64_000, Math.round(top * 0.8));
+      const floor = Math.max(64_000, Math.round(top * 0.65));
+      this.tiersBps = Array.from(new Set([top, mid, floor]));
+    } else {
+      this.tiersBps = forceStereo
+        ? [
+            DISPLAY_AUDIO_STEREO_BITRATE_BPS,
+            DISPLAY_AUDIO_STEREO_MEDIUM_BITRATE_BPS,
+            DISPLAY_AUDIO_STEREO_FLOOR_BITRATE_BPS,
+          ]
+        : [
+            DISPLAY_AUDIO_MONO_BITRATE_BPS,
+            DISPLAY_AUDIO_MONO_MEDIUM_BITRATE_BPS,
+            DISPLAY_AUDIO_MONO_FLOOR_BITRATE_BPS,
+          ];
+    }
   }
 
   getCurrentTargetBitrateBps(): number {

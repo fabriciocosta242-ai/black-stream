@@ -12,6 +12,7 @@ import {
   isDangerousSystemShortcut,
   loadShortcutMap,
   resetSingleShortcutInMap,
+  sanitizeShortcutMap,
   saveShortcutMap,
   setShortcutEnabledInMap,
   SHORTCUT_CATEGORIES,
@@ -20,13 +21,6 @@ import {
   toElectronAcceleratorFromBinding,
   updateShortcutInMap,
 } from '../src/lib/shortcuts';
-import {
-  DEFAULT_MINI_BLACK_HOTKEY,
-  DEFAULT_OVERLAY_HOTKEY,
-  getStoredMiniBlackHotkey,
-  getStoredOverlayHotkey,
-  MINI_BLACK_HOTKEY_STORAGE_KEY,
-} from '../src/lib/overlayHotkey';
 import { evaluateViewerBlackScreenState } from '../src/lib/viewerOptimization';
 
 function makeKeyboardEvent(
@@ -76,15 +70,41 @@ function installMockLocalStorage() {
   return store;
 }
 
-test('default shortcut map has zero conflicts and covers all 5 categories', () => {
+test('default shortcut map has zero conflicts and covers ONLY the 3 active categories (11 Web / 13 Desktop with 2 Mini Black shortcuts)', () => {
   const defaults = createDefaultShortcutMap();
-  const categoryIds = new Set(SHORTCUT_CATEGORIES.map((c) => c.id));
+  const categoryIds = SHORTCUT_CATEGORIES.map((c) => c.id);
 
-  assert.equal(SHORTCUT_CATEGORIES.length, 5);
-  assert.ok(SHORTCUT_DEFINITIONS.length >= 25);
+  assert.deepEqual(categoryIds, ['player', 'transmissao', 'navegacao']);
+  assert.equal(SHORTCUT_DEFINITIONS.length, 13);
+
+  const byCat = {
+    player: SHORTCUT_DEFINITIONS.filter((d) => d.category === 'player').map((d) => d.id),
+    transmissao: SHORTCUT_DEFINITIONS.filter((d) => d.category === 'transmissao').map((d) => d.id),
+    navegacao: SHORTCUT_DEFINITIONS.filter((d) => d.category === 'navegacao').map((d) => d.id),
+  };
+
+  assert.deepEqual(byCat.player, [
+    'miniBlackToggle',
+    'floatingPanelToggle',
+    'playerPlayPause',
+    'playerMuteToggle',
+    'playerFullscreenToggle',
+  ]);
+  assert.deepEqual(byCat.transmissao, [
+    'broadcastStart',
+    'broadcastStopRequest',
+  ]);
+  assert.deepEqual(byCat.navegacao, [
+    'navHome',
+    'navStreams',
+    'navPersonalization',
+    'navAccount',
+    'navSettings',
+    'sidebarToggle',
+  ]);
 
   for (const def of SHORTCUT_DEFINITIONS) {
-    assert.ok(categoryIds.has(def.category));
+    assert.ok(categoryIds.includes(def.category));
     const binding = defaults[def.id];
     assert.ok(binding, `Missing default binding for ${def.id}`);
     assert.equal(binding.enabled, true);
@@ -97,9 +117,6 @@ test('default shortcut map has zero conflicts and covers all 5 categories', () =
     );
     assert.equal(isDangerousSystemShortcut(binding).dangerous, false);
   }
-
-  assert.equal(defaults.floatingPanelToggle.label, DEFAULT_OVERLAY_HOTKEY.label);
-  assert.equal(defaults.miniBlackToggle.label, DEFAULT_MINI_BLACK_HOTKEY.label);
 });
 
 test('custom key capture accepts single keys, modifiers, F-keys and arrows while rejecting bare modifiers', () => {
@@ -155,15 +172,15 @@ test('custom key capture accepts single keys, modifiers, F-keys and arrows while
 test('conflict detection blocks duplicates with clear action name and preserves prior binding', () => {
   const map = createDefaultShortcutMap();
   const captured = buildShortcutBindingFromEvent(
-    makeKeyboardEvent({ code: 'KeyI', key: 'i' }), // already used by miniBlackToggle
+    makeKeyboardEvent({ code: 'KeyP', key: 'p' }), // already used by playerPlayPause
   );
   assert.equal(captured.ok, true);
   if (!captured.ok) return;
 
   const outcome = updateShortcutInMap(map, 'playerMuteToggle', captured.binding);
   assert.equal(outcome.ok, false);
-  assert.equal(outcome.conflictWith?.id, 'miniBlackToggle');
-  assert.match(outcome.error || '', /Mini Black/i);
+  assert.equal(outcome.conflictWith?.id, 'playerPlayPause');
+  assert.match(outcome.error || '', /Pausar/i);
   assert.equal(outcome.map.playerMuteToggle.label, map.playerMuteToggle.label);
 });
 
@@ -190,39 +207,40 @@ test('critical OS and browser shortcuts are blocked cleanly', () => {
 test('disable, re-enable, single restore, and restore all defaults respect conflicts', () => {
   let map = createDefaultShortcutMap();
 
-  // Disable Mini Black toggle (I), freeing key I
-  const disabledRes = setShortcutEnabledInMap(map, 'miniBlackToggle', false);
+  // Disable Play/Pause (P), freeing key P
+  const disabledRes = setShortcutEnabledInMap(map, 'playerPlayPause', false);
   assert.equal(disabledRes.ok, true);
   map = disabledRes.map;
-  assert.equal(map.miniBlackToggle.enabled, false);
-  assert.equal(bindingsConflict(map.miniBlackToggle, map.playerMuteToggle), false);
+  assert.equal(map.playerPlayPause.enabled, false);
+  assert.equal(bindingsConflict(map.playerPlayPause, map.playerMuteToggle), false);
 
-  // Assign I to playerMuteToggle while miniBlackToggle is disabled
-  const keyI = buildShortcutBindingFromEvent(
-    makeKeyboardEvent({ code: 'KeyI', key: 'i' }),
+  // Assign P to playerMuteToggle while playerPlayPause is disabled
+  const keyP = buildShortcutBindingFromEvent(
+    makeKeyboardEvent({ code: 'KeyP', key: 'p' }),
   );
-  assert.equal(keyI.ok, true);
-  if (!keyI.ok) return;
-  const assignRes = updateShortcutInMap(map, 'playerMuteToggle', keyI.binding);
+  assert.equal(keyP.ok, true);
+  if (!keyP.ok) return;
+  const assignRes = updateShortcutInMap(map, 'playerMuteToggle', keyP.binding);
   assert.equal(assignRes.ok, true);
   map = assignRes.map;
 
-  // Trying to re-enable miniBlackToggle must now report conflict cleanly
-  const reenableBlocked = setShortcutEnabledInMap(map, 'miniBlackToggle', true);
+  // Trying to re-enable playerPlayPause must now report conflict cleanly
+  const reenableBlocked = setShortcutEnabledInMap(map, 'playerPlayPause', true);
   assert.equal(reenableBlocked.ok, false);
   assert.equal(reenableBlocked.conflictWith?.id, 'playerMuteToggle');
 
   // Restoring single default while another action took its key is also blocked
-  const singleResetBlocked = resetSingleShortcutInMap(map, 'miniBlackToggle');
+  const singleResetBlocked = resetSingleShortcutInMap(map, 'playerPlayPause');
   assert.equal(singleResetBlocked.ok, false);
 
   // Full reset brings everything back to clean defaults
   const fullDefaults = createDefaultShortcutMap();
-  assert.equal(fullDefaults.miniBlackToggle.label, 'I');
+  assert.equal(fullDefaults.playerPlayPause.label, 'P');
   assert.equal(fullDefaults.playerMuteToggle.label, 'M');
+  assert.equal(fullDefaults.playerFullscreenToggle.label, 'F');
 });
 
-test('persistence saves unified map and syncs legacy overlay/mini-black storage keys', () => {
+test('persistence saves sanitized map and strips any legacy removed shortcut keys', () => {
   const store = installMockLocalStorage();
   const map = createDefaultShortcutMap();
 
@@ -232,66 +250,88 @@ test('persistence saves unified map and syncs legacy overlay/mini-black storage 
   assert.equal(f8.ok, true);
   if (!f8.ok) return;
 
-  const updated = updateShortcutInMap(map, 'floatingPanelToggle', f8.binding);
+  const updated = updateShortcutInMap(map, 'broadcastStopRequest', f8.binding);
   assert.equal(updated.ok, true);
   saveShortcutMap(updated.map);
 
   assert.ok(store.has(SHORTCUT_STORAGE_KEY));
-  assert.ok(store.has(MINI_BLACK_HOTKEY_STORAGE_KEY));
+
+  // Inject legacy removed shortcut keys into storage and confirm loadShortcutMap strips them
+  const rawStored = JSON.parse(store.get(SHORTCUT_STORAGE_KEY) || '{}') as Record<string, unknown>;
+  rawStored.miniBlackReturn = { code: 'KeyI', key: 'i', ctrlKey: false, altKey: false, shiftKey: true, label: 'Shift+I', enabled: true };
+  rawStored.uiDensityToggle = { code: 'KeyD', key: 'd', ctrlKey: false, altKey: true, shiftKey: true, label: 'Alt+Shift+D', enabled: true };
+  store.set(SHORTCUT_STORAGE_KEY, JSON.stringify(rawStored));
 
   const reloaded = loadShortcutMap();
-  assert.equal(reloaded.floatingPanelToggle.label, 'F8');
-  assert.equal(getStoredOverlayHotkey().label, 'F8');
-  assert.equal(getStoredMiniBlackHotkey().label, 'I');
+  assert.equal(reloaded.broadcastStopRequest.label, 'F8');
+  assert.equal(reloaded.miniBlackToggle.label, 'F9');
+  assert.equal(reloaded.floatingPanelToggle.label, 'F10');
+  assert.equal('miniBlackReturn' in reloaded, false);
+  assert.equal('uiDensityToggle' in reloaded, false);
+  assert.equal(Object.keys(sanitizeShortcutMap(rawStored)).length, 13);
 });
 
-test('desktop global shortcut list only exports safe global-capable shortcuts (never bare typing keys I/P/M) and matches keyboard dispatch', () => {
-  let map = createDefaultShortcutMap();
+test('desktop global shortcut list only exports safe global-capable kept shortcuts (F9, F10, Ctrl+Shift+E; never bare typing keys P/M/F) and matches keyboard dispatch', () => {
+  let map = createDefaultShortcutMap({ isDesktop: false });
   const globals = getEnabledDesktopGlobalShortcuts(map);
 
-  // Safe global shortcuts (F-keys and Ctrl/Alt combos) are exported to Electron
+  // Safe global kept shortcuts: F9 (Mini Tela), F10 (Mini Black), Ctrl+Shift+E (Stop Broadcast)
   const globalIds = new Set(globals.map((g) => g.id));
+  assert.ok(globalIds.has('miniBlackToggle'));
   assert.ok(globalIds.has('floatingPanelToggle'));
-  assert.ok(globalIds.has('broadcastPanelToggle'));
-  assert.ok(globalIds.has('broadcastAudioToggle'));
   assert.ok(globalIds.has('broadcastStopRequest'));
-  assert.ok(globalIds.has('broadcastSwitchSource'));
+  assert.equal(globalIds.size, 3);
 
-  // Plain typing keys (I, Shift+I, P, M) MUST NOT be exported as OS-level global shortcuts
-  assert.equal(globalIds.has('miniBlackToggle'), false);
-  assert.equal(globalIds.has('miniBlackReturn'), false);
+  // Plain typing keys (P, M, F) MUST NOT be exported as OS-level global shortcuts
   assert.equal(globalIds.has('playerPlayPause'), false);
   assert.equal(globalIds.has('playerMuteToggle'), false);
+  assert.equal(globalIds.has('playerFullscreenToggle'), false);
 
-  // Navigation & UI density stay app-scoped
+  // Navigation stays app-scoped
   assert.equal(globalIds.has('navHome'), false);
-  assert.equal(globalIds.has('uiDensityToggle'), false);
+  assert.equal(globalIds.has('sidebarToggle'), false);
 
-  // Rebinding miniBlackToggle to a safe modifier combo (Alt+I) enables OS-level global export
+  // Rebinding miniBlackToggle to a safe modifier combo (Alt+I) keeps OS-level global export on Desktop
   const altI = buildShortcutBindingFromEvent(
     makeKeyboardEvent({ code: 'KeyI', key: 'i', altKey: true }),
   );
   assert.equal(altI.ok, true);
   if (altI.ok) {
-    const rebound = updateShortcutInMap(map, 'miniBlackToggle', altI.binding);
-    assert.equal(rebound.ok, true);
-    const reboundGlobals = getEnabledDesktopGlobalShortcuts(rebound.map);
+    const reboundMini = updateShortcutInMap(map, 'miniBlackToggle', altI.binding);
+    assert.equal(reboundMini.ok, true);
+    const reboundMiniGlobals = getEnabledDesktopGlobalShortcuts(reboundMini.map);
     assert.ok(
-      reboundGlobals.some(
+      reboundMiniGlobals.some(
         (g) => g.id === 'miniBlackToggle' && g.accelerator === 'Alt+I',
       ),
     );
   }
 
-  // Disabling floatingPanelToggle removes it from Electron global registration payload
-  map = setShortcutEnabledInMap(map, 'floatingPanelToggle', false).map;
+  // Rebinding playerMuteToggle to a safe modifier combo (Alt+M) enables OS-level global export
+  const altM = buildShortcutBindingFromEvent(
+    makeKeyboardEvent({ code: 'KeyM', key: 'm', altKey: true }),
+  );
+  assert.equal(altM.ok, true);
+  if (altM.ok) {
+    const rebound = updateShortcutInMap(map, 'playerMuteToggle', altM.binding);
+    assert.equal(rebound.ok, true);
+    const reboundGlobals = getEnabledDesktopGlobalShortcuts(rebound.map);
+    assert.ok(
+      reboundGlobals.some(
+        (g) => g.id === 'playerMuteToggle' && g.accelerator === 'Alt+M',
+      ),
+    );
+  }
+
+  // Disabling broadcastStopRequest removes it from Electron global registration payload
+  map = setShortcutEnabledInMap(map, 'broadcastStopRequest', false).map;
   const updatedGlobals = getEnabledDesktopGlobalShortcuts(map);
   assert.equal(
-    updatedGlobals.some((g) => g.id === 'floatingPanelToggle'),
+    updatedGlobals.some((g) => g.id === 'broadcastStopRequest'),
     false,
   );
 
-  // Matching event inside BLACK STREAM still matches M/I/P locally, ignores repeat presses and respects modifiers
+  // Matching event inside BLACK STREAM still matches M/P/F on Web, ignores repeat presses, matches F9/F10 only on Desktop, and ignores removed keys (H, T, I)
   const matches = findMatchingShortcutsInMap(
     makeKeyboardEvent({ code: 'KeyM', key: 'm' }),
     map,
@@ -303,6 +343,37 @@ test('desktop global shortcut list only exports safe global-capable shortcuts (n
     map,
   );
   assert.deepEqual(repeatIgnored, []);
+
+  assert.deepEqual(
+    findMatchingShortcutsInMap(
+      makeKeyboardEvent({ code: 'F9', key: 'F9' }),
+      map,
+      undefined,
+      { includeDesktopOnly: true },
+    ),
+    ['miniBlackToggle'],
+  );
+  assert.deepEqual(
+    findMatchingShortcutsInMap(
+      makeKeyboardEvent({ code: 'F9', key: 'F9' }),
+      map,
+      undefined,
+      { includeDesktopOnly: false },
+    ),
+    [],
+  );
+
+  for (const removedEv of [
+    { code: 'KeyT', key: 't' },
+    { code: 'KeyH', key: 'h' },
+    { code: 'KeyI', key: 'i' },
+  ]) {
+    assert.deepEqual(
+      findMatchingShortcutsInMap(makeKeyboardEvent(removedEv), map),
+      [],
+      `Removed key ${JSON.stringify(removedEv)} must not match any shortcut`,
+    );
+  }
 });
 
 test('WatchView black-screen watchdog continues protecting normal playback and ignores hidden-tab false alarms', () => {
@@ -342,7 +413,7 @@ test('WatchView black-screen watchdog continues protecting normal playback and i
   assert.equal(hiddenTabSafe.isBlackOrStalled, false);
 });
 
-test('Electron main and preload scripts expose multi-shortcut global IPC and focusless Mini Black overlay', () => {
+test('Electron main and preload scripts preserve multi-shortcut global IPC and focusless Desktop Mini Black overlay', () => {
   const mainSource = fs.readFileSync(
     path.resolve('electron/main.cjs'),
     'utf8',

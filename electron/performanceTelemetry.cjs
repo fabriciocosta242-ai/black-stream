@@ -71,6 +71,8 @@ function buildWindowsCaptureFeatureFlags(captureEngine = 'wgc') {
     'MediaFoundationD3D11VideoCapture',
     'PlatformHEVCEncoderSupport',
     'PlatformHEVCDecoderSupport',
+    'D3D11VideoDecoderUseSharedHandle',
+    'WebRtcUseMinMaxVEADimensions',
   ];
   const wgcFeatures = [
     'WebRtcAllowWgcDesktopCapturer',
@@ -350,10 +352,109 @@ function summarizeDisplays(displays) {
   };
 }
 
+/**
+ * Enriches Electron's GPU telemetry with real driver-level DXGI / D3D11 / Media Foundation
+ * hardware MFT probe data when the optional native Windows addon is present.
+ * Preserves full fallback behavior whenever the native module is absent.
+ */
+function mergeNativeVideoHardwareTelemetry(gpuTelemetry, nativeProbe) {
+  const base = gpuTelemetry && typeof gpuTelemetry === 'object' ? { ...gpuTelemetry } : {};
+  if (!nativeProbe || !nativeProbe.nativeModuleLoaded) {
+    return {
+      ...base,
+      vramMb: null,
+      d3d11FeatureLevel: null,
+      nativeVideoProbe: {
+        nativeModuleLoaded: false,
+        dxgiReady: false,
+        d3d11Ready: false,
+        mediaFoundationReady: false,
+        hwEncoders: null,
+        hwDecoders: null,
+        fallbackReason:
+          (nativeProbe && typeof nativeProbe.fallbackReason === 'string'
+            ? nativeProbe.fallbackReason
+            : null) || null,
+      },
+    };
+  }
+
+  const adapters = Array.isArray(nativeProbe.adapters)
+    ? nativeProbe.adapters.filter((a) => a && typeof a === 'object' && !a.isSoftware)
+    : [];
+  adapters.sort(
+    (a, b) => Number(b.dedicatedVideoMemoryMb || 0) - Number(a.dedicatedVideoMemoryMb || 0),
+  );
+  const topAdapter = adapters[0] || null;
+  const vramMb =
+    topAdapter && Number.isFinite(Number(topAdapter.dedicatedVideoMemoryMb))
+      ? Math.round(Number(topAdapter.dedicatedVideoMemoryMb))
+      : null;
+
+  const enc = nativeProbe.hardwareEncoders || {};
+  const dec = nativeProbe.hardwareDecoders || {};
+  const mfH264Enc = Boolean(enc.h264 && enc.h264.available);
+  const mfHevcEnc = Boolean(enc.hevc && enc.hevc.available);
+  const mfAv1Enc = Boolean(enc.av1 && enc.av1.available);
+  const mfVp9Enc = Boolean(enc.vp9 && enc.vp9.available);
+
+  const renderer =
+    base.renderer && base.renderer !== 'GPU não identificada'
+      ? base.renderer
+      : (topAdapter && typeof topAdapter.name === 'string' && topAdapter.name.trim()) ||
+        base.renderer ||
+        'GPU não identificada';
+
+  const hardwareEncodeAvailable = Boolean(
+    base.hardwareEncodeAvailable || mfH264Enc || mfHevcEnc || mfAv1Enc,
+  );
+  const vendor =
+    base.vendor && base.vendor !== 'unknown'
+      ? base.vendor
+      : detectVendorFromDevice(topAdapter, renderer);
+
+  return {
+    ...base,
+    vendor,
+    renderer,
+    hardwareEncodeAvailable,
+    hardwareEncoderFamily: getHardwareEncoderFamily(vendor, hardwareEncodeAvailable),
+    supportsAv1HardwareHint: Boolean(base.supportsAv1HardwareHint || mfAv1Enc),
+    supportsHevcHardwareHint: Boolean(base.supportsHevcHardwareHint || mfHevcEnc),
+    vramMb,
+    d3d11FeatureLevel: nativeProbe.d3d11FeatureLevel || null,
+    nativeVideoProbe: {
+      nativeModuleLoaded: true,
+      dxgiReady: Boolean(nativeProbe.dxgiReady),
+      d3d11Ready: Boolean(nativeProbe.d3d11Ready),
+      mediaFoundationReady: Boolean(nativeProbe.mediaFoundationReady),
+      hwEncoders: {
+        h264: mfH264Enc,
+        hevc: mfHevcEnc,
+        av1: mfAv1Enc,
+        vp9: mfVp9Enc,
+        names: [
+          ...(Array.isArray(enc.h264 && enc.h264.names) ? enc.h264.names : []),
+          ...(Array.isArray(enc.hevc && enc.hevc.names) ? enc.hevc.names : []),
+          ...(Array.isArray(enc.av1 && enc.av1.names) ? enc.av1.names : []),
+        ].slice(0, 6),
+      },
+      hwDecoders: {
+        h264: Boolean(dec.h264 && dec.h264.available),
+        hevc: Boolean(dec.hevc && dec.hevc.available),
+        av1: Boolean(dec.av1 && dec.av1.available),
+        vp9: Boolean(dec.vp9 && dec.vp9.available),
+      },
+      fallbackReason: null,
+    },
+  };
+}
+
 module.exports = {
   DEFAULT_DESKTOP_PERFORMANCE_CONFIG,
   buildWindowsCaptureFeatureFlags,
   loadDesktopPerformanceConfig,
+  mergeNativeVideoHardwareTelemetry,
   parseGpuTelemetry,
   resolveDesktopPerformanceConfigPath,
   sanitizeCaptureEngine,

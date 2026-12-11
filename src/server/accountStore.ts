@@ -1775,6 +1775,8 @@ export class AccountStore {
 
     const presenceStatus = this.computeEffectivePresence(target, viewerId);
     const isOnline = presenceStatus !== 'offline';
+    const canExposeLastSeen =
+      isSelf || (target.privacy.showActivityStatus && target.presenceStatus !== 'invisible');
 
     return {
       id: target.id,
@@ -1786,13 +1788,16 @@ export class AccountStore {
       profileCustomization: target.profileCustomization,
       isOnline,
       presenceStatus,
+      lastSeenAt: canExposeLastSeen ? target.lastSeenAt : null,
       isFriend,
-      requestDirection: pending
-        ? pending.fromUserId === viewerId
-          ? 'outgoing'
-          : 'incoming'
-        : null,
-      requestId: pending?.id ?? null,
+      requestDirection: isFriend
+        ? null
+        : pending
+          ? pending.fromUserId === viewerId
+            ? 'outgoing'
+            : 'incoming'
+          : null,
+      requestId: isFriend ? null : pending?.id ?? null,
       canViewProfile,
       canMessage,
       lastMessageAt: lastMsg?.createdAt ?? null,
@@ -1800,10 +1805,19 @@ export class AccountStore {
     };
   }
 
+  getFriendRequestCounterpart(userId: string, requestId: string): string | null {
+    const req = this.friendRequests.find((r) => r.id === requestId);
+    if (!req) return null;
+    if (req.fromUserId === userId) return req.toUserId;
+    if (req.toUserId === userId) return req.fromUserId;
+    return null;
+  }
+
   getFriendsSnapshot(userId: string): FriendsSnapshot {
     const user = this.usersById.get(userId);
     if (!user) throw new AccountAuthError('Usuário não encontrado.');
 
+    const friendIdSet = new Set(user.friends);
     const friends: FriendSummary[] = [];
     for (const fid of user.friends) {
       const f = this.usersById.get(fid);
@@ -1815,7 +1829,7 @@ export class AccountStore {
     const outgoingRequests: FriendRequestRecord[] = [];
 
     for (const req of this.friendRequests) {
-      if (req.toUserId === userId) {
+      if (req.toUserId === userId && !friendIdSet.has(req.fromUserId)) {
         const sender = this.usersById.get(req.fromUserId);
         if (sender) {
           incomingRequests.push({
@@ -1823,7 +1837,7 @@ export class AccountStore {
             user: this.buildFriendSummary(userId, sender),
           });
         }
-      } else if (req.fromUserId === userId) {
+      } else if (req.fromUserId === userId && !friendIdSet.has(req.toUserId)) {
         const recipient = this.usersById.get(req.toUserId);
         if (recipient) {
           outgoingRequests.push({

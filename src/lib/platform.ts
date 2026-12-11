@@ -31,6 +31,7 @@ export interface PlatformCapabilities {
   supportsSystemTray: boolean;
   supportsLaunchAtLogin: boolean;
   supportsGlobalF10MiniPanel: boolean;
+  supportsMiniBlack: boolean;
   supportsDesktopAutoUpdater: boolean;
   supportsDesktopSourcePicker: boolean;
   supportsDesktopOAuth: boolean;
@@ -150,6 +151,7 @@ export function getPlatformCapabilities(
       supportsSystemTray: false,
       supportsLaunchAtLogin: false,
       supportsGlobalF10MiniPanel: false,
+      supportsMiniBlack: false,
       supportsDesktopAutoUpdater: false,
       supportsDesktopSourcePicker: false,
       supportsDesktopOAuth: false,
@@ -209,6 +211,7 @@ export function getPlatformCapabilities(
     supportsSystemTray,
     supportsLaunchAtLogin,
     supportsGlobalF10MiniPanel,
+    supportsMiniBlack: true,
     supportsDesktopAutoUpdater,
     supportsDesktopSourcePicker,
     supportsDesktopOAuth,

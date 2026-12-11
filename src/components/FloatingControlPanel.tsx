@@ -35,11 +35,7 @@ import {
   getDocumentPiPApi,
   type DocumentPiPWindowLike,
 } from '../lib/browserCapabilities';
-import {
-  isEditableKeyboardTarget,
-  matchesOverlayHotkey,
-  type OverlayHotkeyConfig,
-} from '../lib/overlayHotkey';
+import type { OverlayHotkeyConfig } from '../lib/overlayHotkey';
 
 export interface FloatingControlPanelHandle {
   openExternalPiPFromGesture: () => Promise<boolean>;
@@ -155,25 +151,7 @@ export const FloatingControlPanel = forwardRef<
     };
   }, [showMiniPreview, previewVideoTrack, pipContainer, open]);
 
-  useEffect(() => {
-    if (!pipWindow || pipWindow.closed || !overlayHotkey) return undefined;
-    const handlePipKeyDown = (e: KeyboardEvent) => {
-      if (isEditableKeyboardTarget(e.target)) return;
-      if (matchesOverlayHotkey(e, overlayHotkey)) {
-        e.preventDefault();
-        closeExternalPiP();
-        try {
-          window.focus();
-        } catch {
-          // ignore
-        }
-      }
-    };
-    pipWindow.addEventListener('keydown', handlePipKeyDown);
-    return () => {
-      pipWindow.removeEventListener('keydown', handlePipKeyDown);
-    };
-  }, [pipWindow, overlayHotkey, closeExternalPiP]);
+  // Legacy F10 floating panel keyboard shortcut removed; Desktop panel remains controlled via UI & System Tray.
 
   useEffect(() => {
     return () => {
@@ -316,9 +294,11 @@ export const FloatingControlPanel = forwardRef<
           <span className="font-display text-xs font-bold tracking-wider uppercase text-white truncate">
             Painel Rápido
           </span>
-          <span className="text-[10px] font-mono-tabular text-[#FCA5A5] border border-[#DC2626]/40 bg-[#260B11] px-1.5 py-0.5 rounded shrink-0">
-            {hotkeyLabel}
-          </span>
+          {hotkeyLabel && (
+            <span className="text-[10px] font-mono-tabular text-[#FCA5A5] border border-[#DC2626]/40 bg-[#260B11] px-1.5 py-0.5 rounded shrink-0">
+              {hotkeyLabel}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">

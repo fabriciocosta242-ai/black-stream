@@ -12,7 +12,9 @@ import {
   SHORTCUT_CATEGORIES,
   SHORTCUT_DEFINITION_BY_ID,
   buildShortcutBindingFromEvent,
+  getDefaultBindingForAction,
   getVisibleShortcutDefinitions,
+  isShortcutBindingAssigned,
   resetSingleShortcutInMap,
   setShortcutEnabledInMap,
   updateShortcutInMap,
@@ -83,6 +85,7 @@ export function ShortcutsSettingsPanel({
         shortcutMap,
         capturingId!,
         built.binding,
+        { includeDesktopOnly: isElectronDesktop },
       );
       if (!outcome.ok) {
         setFeedback({
@@ -104,7 +107,7 @@ export function ShortcutsSettingsPanel({
 
     window.addEventListener('keydown', handleCaptureKeyDown, true);
     return () => window.removeEventListener('keydown', handleCaptureKeyDown, true);
-  }, [capturingId, shortcutMap, onChangeShortcutMap]);
+  }, [capturingId, shortcutMap, onChangeShortcutMap, isElectronDesktop]);
 
   const visibleCategories = useMemo(() => {
     const base = compactMode
@@ -123,6 +126,7 @@ export function ShortcutsSettingsPanel({
       shortcutMap,
       actionId,
       !current?.enabled,
+      { includeDesktopOnly: isElectronDesktop },
     );
     if (!outcome.ok) {
       setFeedback({
@@ -143,7 +147,10 @@ export function ShortcutsSettingsPanel({
 
   function handleResetSingle(actionId: ShortcutActionId) {
     setCapturingId(null);
-    const outcome = resetSingleShortcutInMap(shortcutMap, actionId);
+    const outcome = resetSingleShortcutInMap(shortcutMap, actionId, {
+      includeDesktopOnly: isElectronDesktop,
+      isDesktop: isElectronDesktop,
+    });
     if (!outcome.ok) {
       setFeedback({
         tone: 'err',
@@ -154,9 +161,14 @@ export function ShortcutsSettingsPanel({
     }
     onChangeShortcutMap(outcome.map);
     const def = SHORTCUT_DEFINITION_BY_ID[actionId];
+    const defaultBinding = getDefaultBindingForAction(actionId, {
+      isDesktop: isElectronDesktop,
+    });
     setFeedback({
       tone: 'ok',
-      message: `Atalho "${def.label}" restaurado para ${def.defaultBinding.label}.`,
+      message: isShortcutBindingAssigned(defaultBinding)
+        ? `Atalho "${def.label}" restaurado para ${defaultBinding.label}.`
+        : `Atalho "${def.label}" restaurado para o padrão (sem tecla atribuída).`,
     });
   }
 
@@ -310,19 +322,26 @@ export function ShortcutsSettingsPanel({
                   {cat.label}
                 </h3>
                 <span className="text-[11px] text-[#71717A]">
-                  {cat.description}
+                  {isElectronDesktop && cat.desktopDescription
+                    ? cat.desktopDescription
+                    : cat.description}
                 </span>
               </div>
 
               <div className="space-y-2">
                 {items.map((def) => {
+                  const defaultBinding = getDefaultBindingForAction(def.id, {
+                    isDesktop: isElectronDesktop,
+                  });
                   const binding: ShortcutBinding =
-                    shortcutMap[def.id] ?? def.defaultBinding;
+                    shortcutMap[def.id] ?? defaultBinding;
+                  const hasKey = isShortcutBindingAssigned(binding);
                   const isCapturing = capturingId === def.id;
                   const desktopReg = desktopRegistrationStatuses?.[def.id];
                   const isCustom =
-                    !binding.enabled ||
-                    binding.label !== def.defaultBinding.label;
+                    binding.enabled !== defaultBinding.enabled ||
+                    binding.label !== defaultBinding.label ||
+                    binding.code !== defaultBinding.code;
 
                   return (
                     <div
@@ -330,7 +349,7 @@ export function ShortcutsSettingsPanel({
                       className={`rounded-xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
                         isCapturing
                           ? 'border-[#EF4444]/70 bg-[#1B090D]'
-                          : binding.enabled
+                          : binding.enabled && hasKey
                             ? 'border-white/[0.08] bg-[#080607]'
                             : 'border-white/[0.05] bg-[#060506] opacity-75'
                       }`}
@@ -353,20 +372,28 @@ export function ShortcutsSettingsPanel({
                                 : 'No app em foco'
                               : 'Navegador: em foco'}
                           </span>
-                          {!binding.enabled && (
+                          {!hasKey ? (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-medium border border-white/[0.08] bg-white/[0.03] text-[#71717A]">
+                              Sem tecla · Desativado
+                            </span>
+                          ) : !binding.enabled ? (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-medium border border-white/[0.08] bg-white/[0.03] text-[#71717A]">
                               Desativado
                             </span>
-                          )}
+                          ) : null}
                         </div>
                         <p className="text-xs text-[#A1A1AA] leading-relaxed">
                           {def.description}
                         </p>
-                        {isElectronDesktop && desktopReg && !desktopReg.ok && binding.enabled && (
-                          <p className="text-[11px] text-amber-300">
-                            {desktopReg.error}
-                          </p>
-                        )}
+                        {isElectronDesktop &&
+                          desktopReg &&
+                          !desktopReg.ok &&
+                          binding.enabled &&
+                          hasKey && (
+                            <p className="text-[11px] text-amber-300">
+                              {desktopReg.error}
+                            </p>
+                          )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -378,35 +405,40 @@ export function ShortcutsSettingsPanel({
                               prev === def.id ? null : def.id,
                             );
                           }}
-                          className={`min-h-[36px] min-w-[104px] px-3 py-1.5 rounded-lg border text-xs font-semibold font-mono-tabular transition-all cursor-pointer ${
+                          className={`min-h-[36px] min-w-[116px] px-3 py-1.5 rounded-lg border text-xs font-semibold font-mono-tabular transition-all cursor-pointer ${
                             isCapturing
                               ? 'border-[#EF4444] bg-[#2D0B12] text-white bs-red-glow'
-                              : binding.enabled
+                              : binding.enabled && hasKey
                                 ? 'border-white/[0.15] bg-[#140E10] hover:border-[#DC2626]/60 text-white'
-                                : 'border-white/[0.08] bg-[#0B090A] text-[#71717A]'
+                                : 'border-white/[0.08] bg-[#0B090A] hover:border-[#DC2626]/40 text-[#71717A] hover:text-[#D4D4D8]'
                           }`}
                         >
                           {isCapturing
                             ? 'Pressione a tecla... (Esc)'
-                            : binding.enabled
-                              ? binding.label
-                              : `(${binding.label})`}
+                            : !hasKey
+                              ? 'Sem atalho'
+                              : binding.enabled
+                                ? binding.label
+                                : `(${binding.label})`}
                         </button>
 
                         <button
                           type="button"
+                          disabled={!hasKey && !binding.enabled}
                           onClick={() => handleToggleEnabled(def.id)}
                           title={
-                            binding.enabled
-                              ? 'Desativar atalho'
-                              : 'Ativar atalho'
+                            !hasKey
+                              ? 'Clique em "Sem atalho" para atribuir uma tecla primeiro'
+                              : binding.enabled
+                                ? 'Desativar atalho'
+                                : 'Ativar atalho'
                           }
                           aria-label={
                             binding.enabled
                               ? `Desativar ${def.label}`
                               : `Ativar ${def.label}`
                           }
-                          className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                             binding.enabled
                               ? 'border-white/[0.1] bg-[#120D0F] hover:bg-white/[0.06] text-[#E4E4E7]'
                               : 'border-emerald-500/40 bg-emerald-950/35 text-emerald-200 hover:bg-emerald-900/40'
@@ -422,7 +454,11 @@ export function ShortcutsSettingsPanel({
                           type="button"
                           disabled={!isCustom}
                           onClick={() => handleResetSingle(def.id)}
-                          title={`Restaurar padrão (${def.defaultBinding.label})`}
+                          title={
+                            isShortcutBindingAssigned(defaultBinding)
+                              ? `Restaurar padrão (${defaultBinding.label})`
+                              : 'Restaurar padrão (sem tecla)'
+                          }
                           className="min-h-[36px] px-2.5 rounded-lg border border-white/[0.1] bg-[#120D0F] hover:bg-white/[0.06] text-xs font-medium text-[#A1A1AA] hover:text-white inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <RotateCcw className="w-3 h-3" />

@@ -28,6 +28,7 @@ export function useRealtimeConnection(
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
     let retryMs = 1000;
+    let hasConnectedOnce = false;
 
     const unsubscribeSupabase = isSupabaseConfigured()
       ? subscribeSupabaseRealtime(userId, (evt) => {
@@ -61,6 +62,8 @@ export function useRealtimeConnection(
       }
 
       ws.onopen = () => {
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         retryMs = 1000;
         if (isSupabaseConfigured()) {
           void getSupabaseAccessToken().then((token) => {
@@ -72,6 +75,9 @@ export function useRealtimeConnection(
               }
             }
           });
+        }
+        if (isReconnect) {
+          onEventRef.current({ type: 'friends:update' });
         }
         pingTimer = window.setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -129,15 +135,27 @@ export function useRealtimeConnection(
 
     connect();
 
+    const handleOnline = () => {
+      if (closed) return;
+      retryMs = 1000;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        connect();
+      } else {
+        onEventRef.current({ type: 'friends:update' });
+      }
+    };
+
     const handlePageHide = () => {
       sendOfflineBeacon();
     };
+    window.addEventListener('online', handleOnline);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
 
     return () => {
       closed = true;
       unsubscribeSupabase();
+      window.removeEventListener('online', handleOnline);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
       cleanupTimers();

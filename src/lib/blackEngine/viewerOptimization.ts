@@ -40,12 +40,13 @@ const QUALITY_TARGET_HEIGHT: Record<Exclude<ViewerQualityChoiceValue, 'auto'>, n
   '720p': 720,
   '1080p': 1080,
   '1440p': 1440,
+  '2160p': 2160,
 };
 
 /**
  * Guard against SFU stuck-on-720p / AdaptiveStream / Dynacast ramp-up stall:
  *
- * When a viewer explicitly chooses 1080p or 2K (1440p) (or Auto on capable hardware
+ * When a viewer explicitly chooses 1080p, 2K (1440p), or 4K (2160p) (or Auto on capable hardware
  * with a large player), and the publication genuinely advertises that top layer,
  * LiveKit SFU can initially serve 720p during startup BWE ramp-up and stay there
  * unless layer preference + dimensions are cleanly re-asserted once BWE & decode are healthy.
@@ -100,11 +101,13 @@ export class BlackViewerLayerRecoveryController {
     const effectiveChoice: Exclude<ViewerQualityChoiceValue, 'auto'> | null =
       selectedQuality !== 'auto'
         ? selectedQuality
-        : sourceMaxHeight >= 1440 && (params.playerCssWidth ?? 0) >= 1200
-          ? '1440p'
-          : sourceMaxHeight >= 1000 && (params.playerCssWidth ?? 0) >= 860
-            ? '1080p'
-            : null;
+        : sourceMaxHeight >= 2000 && (params.playerCssWidth ?? 0) >= 1400
+          ? '2160p'
+          : sourceMaxHeight >= 1440 && (params.playerCssWidth ?? 0) >= 1200
+            ? '1440p'
+            : sourceMaxHeight >= 1000 && (params.playerCssWidth ?? 0) >= 860
+              ? '1080p'
+              : null;
 
     if (!effectiveChoice || effectiveChoice === '480p' || effectiveChoice === '720p') {
       this.mismatchStreak = 0;

@@ -30,6 +30,12 @@ import {
 } from './preferences';
 import { payloadUsesAnimeCategoryTheme } from './visualEffects';
 import {
+  PRESENCE_EXPIRATION_MS,
+  isPresenceOnline,
+  parsePresenceTimestampMs,
+  resolveEffectivePresenceFromTimestamp,
+} from './presenceHeartbeat';
+import {
   DEFAULT_CHAT_CUSTOMIZATION,
   DEFAULT_PROFILE_CUSTOMIZATION,
   DEFAULT_PROFILE_PRIVACY,
@@ -225,15 +231,18 @@ function sanitizeNotificationSettingsClient(
   };
 }
 
-function resolveEffectivePresenceFromRow(
+export function resolveEffectivePresenceFromRow(
   presenceStatus: PresenceStatus,
   privacy: ProfilePrivacyConfig,
-  lastSeenAtMs: number,
+  lastSeenAtMs: number | null | undefined,
+  nowMs: number = Date.now(),
 ): VisiblePresenceStatus {
-  if (!privacy.showActivityStatus) return 'offline';
-  if (presenceStatus === 'invisible') return 'offline';
-  if (Date.now() - lastSeenAtMs > 10 * 60_000) return 'offline';
-  return presenceStatus;
+  return resolveEffectivePresenceFromTimestamp(
+    presenceStatus,
+    privacy.showActivityStatus,
+    lastSeenAtMs,
+    nowMs,
+  );
 }
 
 function normalizePresence(val: unknown): PresenceStatus {
@@ -251,7 +260,7 @@ function buildPublicUser(
     DEFAULT_PROFILE_PRIVACY,
   );
   const presenceStatus = normalizePresence(profile.presence_status);
-  const lastSeenMs = Date.parse(profile.last_seen_at) || Date.now();
+  const lastSeenMs = parsePresenceTimestampMs(profile.last_seen_at);
   const createdMs = Date.parse(profile.created_at) || Date.now();
 
   const rawPrefs = customizations?.preferences;
@@ -1639,7 +1648,23 @@ export async function supabaseFetchCurrentUser(): Promise<PublicUser | null> {
     }
   }
 
-  return buildPublicUser(profile, customizations);
+  // Refresh last_seen_at on active app startup/session restore so friends see
+  // an up-to-date online presence without overwriting the user's chosen status.
+  const startupIso = new Date().toISOString();
+  let effectiveProfile = profile;
+  try {
+    const { error: touchErr } = await supabase
+      .from('profiles')
+      .update({ last_seen_at: startupIso })
+      .eq('id', session.user.id);
+    if (!touchErr) {
+      effectiveProfile = { ...profile, last_seen_at: startupIso };
+    }
+  } catch {
+    // Non-fatal: periodic heartbeat will refresh presence on next cycle.
+  }
+
+  return buildPublicUser(effectiveProfile, customizations);
 }
 
 export async function supabaseRegisterAccount(
@@ -1799,10 +1824,37 @@ export async function supabaseLoginAccount(
   return buildPublicUser(profile, customizations);
 }
 
+/**
+ * Marks the authenticated user's presence as expired (`last_seen_at` past the
+ * expiration window) right before signing out so friends immediately observe
+ * `'offline'` via `public_profiles` realtime without clobbering the user's
+ * saved `presence_status` preference for their next login.
+ */
+export async function supabaseMarkPresenceOffline(): Promise<boolean> {
+  const supabase = getSupabaseClient();
+  if (!supabase) return false;
+  try {
+    const me = await getAuthenticatedSupabaseUser(supabase);
+    if (!me) return false;
+    const expiredIso = new Date(
+      Date.now() - PRESENCE_EXPIRATION_MS - 60_000,
+    ).toISOString();
+    const { error } = await supabase
+      .from('profiles')
+      .update({ last_seen_at: expiredIso })
+      .eq('id', me.id);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 export async function supabaseLogoutAccount(): Promise<void> {
   clearSignedUrlCache();
   const supabase = getSupabaseClient();
   if (supabase) {
+    // Mark offline while still authenticated so friends receive immediate offline sync.
+    await supabaseMarkPresenceOffline();
     let globalSucceeded = false;
     try {
       const { error } = await supabase.auth.signOut({ scope: 'global' });
@@ -2214,6 +2266,28 @@ export async function supabaseUpdatePresence(
   };
 }
 
+/**
+ * Lightweight presence heartbeat for Supabase mode.
+ * Only touches `profiles.last_seen_at` for the authenticated user without
+ * overwriting their selected `presence_status`. Never throws on transient
+ * failures so a single hiccup never marks an active user offline.
+ */
+export async function supabaseSendPresenceHeartbeat(): Promise<boolean> {
+  const supabase = getSupabaseClient();
+  if (!supabase) return false;
+  try {
+    const me = await getAuthenticatedSupabaseUser(supabase);
+    if (!me) return false;
+    const { error } = await supabase
+      .from('profiles')
+      .update({ last_seen_at: new Date().toISOString() })
+      .eq('id', me.id);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 function buildFriendSummary(
   row: PublicProfileRow,
   options: {
@@ -2233,7 +2307,7 @@ function buildFriendSummary(
     (privacy.allowDirectMessages === 'friends' && options.isFriend);
 
   const presenceStatus = normalizePresence(row.presence_status);
-  const lastSeenMs = row.last_seen_at ? Date.parse(row.last_seen_at) : Date.now();
+  const lastSeenMs = parsePresenceTimestampMs(row.last_seen_at);
   const effectivePresence = resolveEffectivePresenceFromRow(
     presenceStatus,
     privacy,
@@ -2262,8 +2336,9 @@ function buildFriendSummary(
       ? sanitizeMediaUrl(row.banner_url, { allowPreset: true })
       : null,
     profileCustomization,
-    isOnline: effectivePresence === 'online' || effectivePresence === 'busy',
+    isOnline: isPresenceOnline(effectivePresence),
     presenceStatus: effectivePresence,
+    lastSeenAt: lastSeenMs,
     isFriend: options.isFriend,
     requestDirection: options.requestDirection ?? null,
     requestId: options.requestId ?? null,
@@ -2328,15 +2403,22 @@ export async function supabaseFetchFriendsSnapshot(): Promise<FriendsSnapshot> {
     user_a: string;
     user_b: string;
   }>) {
-    friendIds.add(row.user_a === me.id ? row.user_b : row.user_a);
+    const peerId = row.user_a === me.id ? row.user_b : row.user_a;
+    if (peerId && peerId !== me.id) {
+      friendIds.add(peerId);
+    }
   }
 
-  const reqRows = (requestsRes.data ?? []) as Array<{
+  // Strictly separate pending requests from already-accepted friendships.
+  const reqRows = ((requestsRes.data ?? []) as Array<{
     id: string;
     from_user_id: string;
     to_user_id: string;
     created_at: string;
-  }>;
+  }>).filter((r) => {
+    const peerId = r.from_user_id === me.id ? r.to_user_id : r.from_user_id;
+    return Boolean(peerId && peerId !== me.id && !friendIds.has(peerId));
+  });
 
   const relatedIds = new Set<string>(friendIds);
   for (const r of reqRows) {
@@ -2437,8 +2519,8 @@ export async function supabaseSearchUsers(
 
   return ((data ?? []) as PublicProfileRow[]).map((row) => {
     const isFriend = friendIds.has(row.id);
-    const inReq = incomingByUser.get(row.id);
-    const outReq = outgoingByUser.get(row.id);
+    const inReq = isFriend ? undefined : incomingByUser.get(row.id);
+    const outReq = isFriend ? undefined : outgoingByUser.get(row.id);
     return buildFriendSummary(row, {
       isFriend,
       requestDirection: inReq ? 'incoming' : outReq ? 'outgoing' : null,
@@ -2454,13 +2536,79 @@ export async function supabaseSendFriendRequest(
   const me = await getAuthenticatedSupabaseUser(supabase);
   if (!me) throw new Error('Sessão não autenticada.');
 
+  const cleanTargetId = typeof targetUserId === 'string' ? targetUserId.trim() : '';
+  if (!cleanTargetId) {
+    throw new Error('Usuário inválido.');
+  }
+  if (cleanTargetId === me.id) {
+    throw new Error('Você não pode adicionar a si mesmo.');
+  }
+
+  // Prevent duplicate friendships or reverse-duplicate pending requests.
+  const [ua, ub] =
+    me.id < cleanTargetId ? [me.id, cleanTargetId] : [cleanTargetId, me.id];
+  const [existingFriendshipRes, existingReqRes] = await Promise.all([
+    supabase
+      .from('friendships')
+      .select('user_a')
+      .eq('user_a', ua)
+      .eq('user_b', ub)
+      .maybeSingle(),
+    supabase
+      .from('friend_requests')
+      .select('id, from_user_id, to_user_id')
+      .or(
+        `and(from_user_id.eq.${me.id},to_user_id.eq.${cleanTargetId}),and(from_user_id.eq.${cleanTargetId},to_user_id.eq.${me.id})`,
+      ),
+  ]);
+
+  if (existingFriendshipRes.data) {
+    throw new Error('Vocês já são amigos.');
+  }
+
+  const existingReqs = (existingReqRes.data ?? []) as Array<{
+    id: string;
+    from_user_id: string;
+    to_user_id: string;
+  }>;
+  const reverseIncoming = existingReqs.find(
+    (r) => r.from_user_id === cleanTargetId && r.to_user_id === me.id,
+  );
+  if (reverseIncoming) {
+    // Mutual request: accept cleanly instead of creating bidirectional duplicates.
+    const { error: acceptErr } = await supabase.rpc('accept_friend_request', {
+      req_id: reverseIncoming.id,
+    });
+    if (acceptErr) {
+      throw new Error(
+        acceptErr.message || 'Não foi possível aceitar a solicitação existente.',
+      );
+    }
+    return supabaseFetchFriendsSnapshot();
+  }
+
+  const alreadySent = existingReqs.find(
+    (r) => r.from_user_id === me.id && r.to_user_id === cleanTargetId,
+  );
+  if (alreadySent) {
+    return supabaseFetchFriendsSnapshot();
+  }
+
   const { error } = await supabase.from('friend_requests').insert({
     from_user_id: me.id,
-    to_user_id: targetUserId,
+    to_user_id: cleanTargetId,
   });
   if (error) {
-    if (error.message.toLowerCase().includes('duplicate')) {
+    const code = (error as { code?: string }).code ?? '';
+    const msg = (error.message || '').toLowerCase();
+    if (code === '23505' || msg.includes('duplicate')) {
       return supabaseFetchFriendsSnapshot();
+    }
+    if (code === '23503' || msg.includes('foreign key')) {
+      throw new Error('Usuário não encontrado.');
+    }
+    if (code === '42501' || msg.includes('row-level security') || msg.includes('policy')) {
+      throw new Error('Este usuário desativou novas solicitações de amizade.');
     }
     throw new Error('Não foi possível enviar a solicitação de amizade.');
   }
@@ -2472,16 +2620,38 @@ export async function supabaseRespondFriendRequest(
   action: 'accept' | 'reject' | 'cancel',
 ): Promise<FriendsSnapshot> {
   const supabase = requireClient();
+  const me = await getAuthenticatedSupabaseUser(supabase);
+  if (!me) throw new Error('Sessão não autenticada.');
+
+  const cleanRequestId = typeof requestId === 'string' ? requestId.trim() : '';
+  if (!cleanRequestId) {
+    throw new Error('Solicitação inválida.');
+  }
+
   if (action === 'accept') {
     const { error } = await supabase.rpc('accept_friend_request', {
-      req_id: requestId,
+      req_id: cleanRequestId,
     });
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (msg.includes('not found') || msg.includes('não encontrada')) {
+        throw new Error('Esta solicitação não está mais disponível.');
+      }
+      throw new Error(error.message);
+    }
+  } else if (action === 'reject') {
+    const { error } = await supabase
+      .from('friend_requests')
+      .delete()
+      .eq('id', cleanRequestId)
+      .eq('to_user_id', me.id);
     if (error) throw new Error(error.message);
   } else {
     const { error } = await supabase
       .from('friend_requests')
       .delete()
-      .eq('id', requestId);
+      .eq('id', cleanRequestId)
+      .eq('from_user_id', me.id);
     if (error) throw new Error(error.message);
   }
   return supabaseFetchFriendsSnapshot();
@@ -2494,7 +2664,13 @@ export async function supabaseRemoveFriend(
   const me = await getAuthenticatedSupabaseUser(supabase);
   if (!me) throw new Error('Sessão não autenticada.');
 
-  const [ua, ub] = me.id < friendId ? [me.id, friendId] : [friendId, me.id];
+  const cleanFriendId = typeof friendId === 'string' ? friendId.trim() : '';
+  if (!cleanFriendId || cleanFriendId === me.id) {
+    throw new Error('Amigo inválido.');
+  }
+
+  const [ua, ub] =
+    me.id < cleanFriendId ? [me.id, cleanFriendId] : [cleanFriendId, me.id];
   const { error } = await supabase
     .from('friendships')
     .delete()
@@ -2882,9 +3058,7 @@ export function subscribeSupabaseRealtime(
           DEFAULT_PROFILE_PRIVACY,
         );
         const rawStatus = normalizePresence(row.presence_status);
-        const lastSeenMs = row.last_seen_at
-          ? Date.parse(row.last_seen_at) || Date.now()
-          : Date.now();
+        const lastSeenMs = parsePresenceTimestampMs(row.last_seen_at);
         const effective = resolveEffectivePresenceFromRow(
           rawStatus,
           privacy,
@@ -2894,7 +3068,8 @@ export function subscribeSupabaseRealtime(
           type: 'presence:update',
           userId: row.id,
           presenceStatus: effective,
-          isOnline: effective !== 'offline',
+          isOnline: isPresenceOnline(effective),
+          lastSeenAt: lastSeenMs,
         });
       },
     )
@@ -2949,8 +3124,18 @@ export function subscribeSupabaseRealtime(
           onEvent({ type: 'friends:update' });
         }
       },
-    )
-    .subscribe();
+    );
+
+  let hasSubscribedOnce = false;
+  channel.subscribe((status) => {
+    if (status === 'SUBSCRIBED') {
+      if (hasSubscribedOnce) {
+        // Resync friends & presence after Realtime reconnection
+        onEvent({ type: 'friends:update' });
+      }
+      hasSubscribedOnce = true;
+    }
+  });
 
   return () => {
     void supabase.removeChannel(channel);

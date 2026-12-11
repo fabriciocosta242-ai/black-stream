@@ -118,12 +118,19 @@
   background: linear-gradient(180deg, rgba(24, 11, 16, 0.94) 0%, rgba(11, 8, 10, 0.98) 100%);
 }
 
-/* Default subtle red glow on Home hero ONLY when no custom background image is configured */
+/* Original BLACK STREAM hero red glow — strictly limited to the uncustomized default theme.
+   Removed automatically for every active personalization (current or future) so it never bleeds
+   over custom backgrounds, visual themes, accents, or atmospheric effects. */
 .bs-home-hero {
   background: radial-gradient(65% 80% at 15% 0%, rgba(185, 28, 28, 0.16) 0%, rgba(6, 6, 8, 0) 70%);
 }
 
-html[data-bs-custom-bg="true"] .bs-home-hero {
+html[data-bs-custom-bg="true"] .bs-home-hero,
+html[data-bs-theme-personalized="true"] .bs-home-hero,
+html[data-bs-fx-panels]:not([data-bs-fx-panels="default"]) .bs-home-hero,
+html[data-bs-fx-sidebar]:not([data-bs-fx-sidebar="default"]) .bs-home-hero,
+html[data-bs-fx-buttons]:not([data-bs-fx-buttons="default"]) .bs-home-hero,
+html[data-bs-fx-borders]:not([data-bs-fx-borders="default"]) .bs-home-hero {
   background: none !important;
 }
 
@@ -494,14 +501,7 @@ html[data-bs-fx-sidebar="black-smoke"] .backdrop-blur-md {
   animation-play-state: running !important;
 }
 
-/* Keep Home hero transparent in BLACK SMOKE and the 3 Anime themes so the themed atmospheric stage shines cleanly */
-html[data-bs-fx-panels="black-smoke"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
-html[data-bs-fx-sidebar="black-smoke"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
-html[data-bs-fx-panels="one-piece"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
-html[data-bs-fx-panels="demon-slayer"]:not([data-bs-custom-bg="true"]) .bs-home-hero,
-html[data-bs-fx-panels="jujutsu-kaisen"]:not([data-bs-custom-bg="true"]) .bs-home-hero {
-  background: none;
-}
+/* Note: .bs-home-hero is suppressed universally for all personalizations via data-bs-theme-personalized and data-bs-fx-* rules above. */
 
 /* ============================================================================
    ANIME THEMES — Full-Viewport Atmospheric Backdrops & Sidebar Auras
@@ -3963,3 +3963,28 @@ html[data-bs-motion="off"] .bs-mascot-alert-eye-glow,
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Desktop Electron frameless window dragging: allow dragging from any free area
+   while strictly keeping interactive controls, scrollbars, and selectable text non-draggable. */
+.bs-window-drag {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+.bs-window-drag button,
+.bs-window-drag input,
+.bs-window-drag select,
+.bs-window-drag textarea,
+.bs-window-drag a,
+.bs-window-drag label,
+.bs-window-drag [role="button"],
+.bs-window-drag [role="tab"],
+.bs-window-drag [role="slider"],
+.bs-window-drag [role="listbox"],
+.bs-window-drag [role="option"],
+.bs-window-drag .select-text,
+.bs-no-drag {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+

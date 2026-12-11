@@ -252,6 +252,10 @@ function toPublicStream(
     roomName: record.roomName,
     title: record.title,
     hostName: record.hostName,
+    hostUserId:
+      record.streamMode === 'friends' && record.hostUserId
+        ? record.hostUserId
+        : null,
     quality: record.quality,
     fps: record.fps,
     actualWidth: record.actualWidth,
@@ -2018,11 +2022,13 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   function broadcastPresenceChange(userId: string): void {
     const friendIds = accountStore.getFriendIds(userId);
     const selfPresence = accountStore.getVisiblePresenceForViewer(userId, userId);
+    const now = Date.now();
     pushToUser(userId, {
       type: 'presence:update',
       userId,
       presenceStatus: selfPresence,
       isOnline: selfPresence !== 'offline',
+      lastSeenAt: selfPresence !== 'offline' ? now : null,
     });
     for (const fid of friendIds) {
       const visible = accountStore.getVisiblePresenceForViewer(userId, fid);
@@ -2031,6 +2037,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         userId,
         presenceStatus: visible,
         isOnline: visible !== 'offline',
+        lastSeenAt: visible !== 'offline' ? now : null,
       });
     }
   }
@@ -2800,6 +2807,10 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         return;
       }
       const prevFriends = new Set(accountStore.getFriendIds(userId));
+      const counterpartId = accountStore.getFriendRequestCounterpart(
+        userId,
+        body.requestId,
+      );
       const snapshot = accountStore.respondFriendRequest(
         userId,
         body.requestId,
@@ -2817,6 +2828,8 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
           }
         }
         broadcastPresenceChange(userId);
+      } else if (counterpartId) {
+        pushToUser(counterpartId, { type: 'friends:update' });
       }
       res.json(snapshot);
     } catch (err) {
@@ -2968,6 +2981,30 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       }
       res.status(500).json({ error: 'Erro ao atualizar presença.' });
     }
+  });
+
+  app.post('/api/presence/heartbeat', async (req: Request, res: Response) => {
+    const { fromBearer } = getRequestSessionToken(req);
+    if (!isTrustedMutationRequest(req, fromBearer)) {
+      res.status(403).json({ error: 'Solicitação inválida.' });
+      return;
+    }
+    const userId = await resolveRequestUserId(req);
+    if (!userId) {
+      res.status(401).json({ error: 'Sessão não autenticada.' });
+      return;
+    }
+    accountStore.touchUserActivity(userId);
+    broadcastPresenceChange(userId);
+    const effectivePresence = accountStore.getVisiblePresenceForViewer(
+      userId,
+      userId,
+    );
+    res.json({
+      ok: true,
+      effectivePresence,
+      lastSeenAt: Date.now(),
+    });
   });
 
   app.post('/api/presence/offline', async (req: Request, res: Response) => {
@@ -3944,6 +3981,64 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     return token.toJwt();
   }
 
+  function replaceExistingPrincipalViewerEntries(
+    stream: InternalStreamRecord,
+    principalKey: string,
+  ): void {
+    const staleIdentities: string[] = [];
+    for (const [identity, viewer] of stream.activeViewersByIdentity.entries()) {
+      if (viewer.principalKey === principalKey) {
+        staleIdentities.push(identity);
+      }
+    }
+    if (staleIdentities.length === 0) return;
+
+    const roomPeers =
+      stream.transport === 'p2p' && stream.p2pChannelId
+        ? p2pRelayRooms.get(stream.p2pChannelId)
+        : undefined;
+
+    for (const staleId of staleIdentities) {
+      stream.activeViewersByIdentity.delete(staleId);
+      stream.activeViewerIdentities.delete(staleId);
+      if (roomPeers) {
+        const staleWs = roomPeers.get(staleId);
+        if (staleWs) {
+          roomPeers.delete(staleId);
+          if (staleWs.readyState === WebSocket.OPEN) {
+            try {
+              staleWs.close(4008, 'Replaced by reconnect');
+            } catch {
+              // ignore socket close errors
+            }
+          }
+        }
+        const hostByePayload = JSON.stringify({
+          type: 'p2p:signal',
+          envelope: {
+            kind: 'peer-bye',
+            reason: 'replaced-by-reconnect',
+            roomName: stream.roomName,
+            channelId: stream.p2pChannelId,
+            fromPeerId: staleId,
+            fromRole: 'viewer',
+            sentAt: Date.now(),
+          },
+        });
+        for (const [otherPeerId, otherWs] of roomPeers.entries()) {
+          if (otherPeerId !== staleId && otherWs.readyState === WebSocket.OPEN) {
+            try {
+              otherWs.send(hostByePayload);
+            } catch {
+              // ignore socket send errors
+            }
+          }
+        }
+      }
+    }
+    stream.viewerCount = stream.activeViewerIdentities.size;
+  }
+
   async function issueViewerJoinPayload(
     cfg: ReturnType<typeof getLiveKitConfig>,
     stream: InternalStreamRecord,
@@ -3953,6 +4048,10 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     const viewerProfile = accountStore.getUserById(viewerAuth.userId);
     const viewerDisplayName = viewerProfile?.name || 'Espectador';
     const principalKey = `u:${viewerAuth.userId}`;
+
+    // Replace any stale viewer identity for the same user in this room so
+    // reconnects never leave duplicate participants or ghost P2P sockets.
+    replaceExistingPrincipalViewerEntries(stream, principalKey);
 
     // Track viewer ownership for real-time friendship re-verification and unfriend revocation
     stream.revokedUserIds.delete(viewerAuth.userId);
@@ -3970,10 +4069,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     if (stream.transport === 'p2p') {
       stream.activeViewerIdentities.add(viewerIdentity);
-      stream.viewerCount = Math.max(
-        stream.viewerCount,
-        stream.activeViewerIdentities.size,
-      );
+      stream.viewerCount = stream.activeViewerIdentities.size;
       const publicStream = toPublicStream(stream, principalKey);
       if (!stream.isPrivate) {
         void broadcastStreamEventForRecord(stream, 'stream:updated');
@@ -4013,10 +4109,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     const jwt = await token.toJwt();
     stream.activeViewerIdentities.add(viewerIdentity);
-    stream.viewerCount = Math.max(
-      stream.viewerCount,
-      stream.activeViewerIdentities.size,
-    );
+    stream.viewerCount = stream.activeViewerIdentities.size;
     const publicStream = toPublicStream(stream, principalKey);
     if (!stream.isPrivate) {
       void broadcastStreamEventForRecord(stream, 'stream:updated');
@@ -4049,6 +4142,8 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         ? `g:${principal.principalId}`
         : `u:${principal.principalId}`;
 
+    replaceExistingPrincipalViewerEntries(stream, principalKey);
+
     stream.revokedPrincipalKeys.delete(principalKey);
     stream.activeViewersByIdentity.set(viewerIdentity, {
       viewerIdentity,
@@ -4064,10 +4159,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     if (stream.transport === 'p2p') {
       stream.activeViewerIdentities.add(viewerIdentity);
-      stream.viewerCount = Math.max(
-        stream.viewerCount,
-        stream.activeViewerIdentities.size,
-      );
+      stream.viewerCount = stream.activeViewerIdentities.size;
       const publicStream = toPublicStream(stream, principalKey);
       void broadcastStreamEventForRecord(stream, 'stream:updated');
       return {
@@ -4106,10 +4198,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
     const jwt = await token.toJwt();
     stream.activeViewerIdentities.add(viewerIdentity);
-    stream.viewerCount = Math.max(
-      stream.viewerCount,
-      stream.activeViewerIdentities.size,
-    );
+    stream.viewerCount = stream.activeViewerIdentities.size;
     const publicStream = toPublicStream(stream, principalKey);
     void broadcastStreamEventForRecord(stream, 'stream:updated');
 
@@ -4880,6 +4969,45 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       await revokeStreamAccessBetweenUsers(auth.userId, otherUserId);
     }
     res.json({ ok: true, revoked: !stillFriends });
+  });
+
+  // Server-authoritative stream visibility sync after a Supabase friendship acceptance.
+  // Never trusts the client: always verifies active friendships server-side with cache bypass.
+  app.post('/api/streams/sync-friendship', async (req: Request, res: Response) => {
+    const { fromBearer } = getRequestSessionToken(req);
+    if (!isTrustedMutationRequest(req, fromBearer)) {
+      res.status(403).json({ error: 'Solicitação inválida.' });
+      return;
+    }
+    const auth = await resolveRequestAuthContext(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Sessão não autenticada.' });
+      return;
+    }
+    for (const stream of activeStreams.values()) {
+      if (
+        !stream.isLiveConfirmed ||
+        stream.streamMode !== 'friends' ||
+        stream.isPrivate ||
+        stream.hostUserId === auth.userId
+      ) {
+        continue;
+      }
+      invalidateFriendshipCacheForPair(auth.userId, stream.hostUserId);
+      const allowed = await canUserAccessHostStream(
+        auth,
+        stream.hostUserId,
+        accountStore,
+        {
+          bypassCache: true,
+          fallbackSupabaseToken: stream.hostSupabaseToken,
+        },
+      );
+      if (allowed) {
+        await syncSseVisibilityForNewFriendship(auth.userId, stream.hostUserId);
+      }
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/streams/join-by-code', async (req: Request, res: Response) => {

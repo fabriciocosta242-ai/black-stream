@@ -23,6 +23,7 @@ import {
   supabaseFetchNotifications,
   supabaseMarkAllNotificationsRead,
   supabaseMarkNotificationRead,
+  supabaseSendPresenceHeartbeat,
   supabaseUpdateNotificationSettings,
   supabaseUpdatePresence,
 } from './supabaseData';
@@ -78,6 +79,30 @@ export async function updatePresenceStatus(
     effectivePresence: data.user.effectivePresence,
     user: data.user,
   };
+}
+
+export async function sendPresenceHeartbeat(options?: {
+  activityState?: 'streaming' | 'active' | 'background';
+  reason?: string;
+}): Promise<boolean> {
+  if (isSupabaseConfigured()) {
+    return supabaseSendPresenceHeartbeat();
+  }
+  if (!isBackendApiAvailable()) return false;
+  try {
+    const res = await apiFetch('/api/presence/heartbeat', {
+      method: 'POST',
+      credentials: 'include',
+      headers: await buildAuthHeaders(JSON_HEADERS),
+      body: JSON.stringify({
+        activityState: options?.activityState ?? 'active',
+        reason: options?.reason ?? 'interval',
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export function sendOfflineBeacon(): void {

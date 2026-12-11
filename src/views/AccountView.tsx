@@ -59,10 +59,13 @@ import type {
   ProfileBannerPresetId,
   ProfileBannerTransform,
   ProfileCustomizationConfig,
+  JoinStreamResponse,
   ProfileElementStyle,
   ProfilePrivacyConfig,
   ProfileVisualThemeId,
+  PublicStream,
   PublicUser,
+  StreamMode,
 } from '../shared/types';
 
 export type ProfileSectionTab =
@@ -84,6 +87,13 @@ interface AccountViewProps {
   incomingRealtimeMessage?: DirectMessage | null;
   presenceUpdates?: PresenceUpdateMap;
   friendsRefreshKey?: number;
+  streams?: PublicStream[];
+  onWatchStream?: (
+    roomName: string,
+    prejoined?: JoinStreamResponse,
+    streamMode?: StreamMode,
+  ) => void;
+  onFriendsChanged?: () => void;
   onChangePresenceStatus?: (status: PresenceStatus) => void;
   onToggleMutePeer?: (peerId: string) => void;
   onPasswordResetCompleted?: () => void;
@@ -239,6 +249,9 @@ export function AccountView({
   incomingRealtimeMessage = null,
   presenceUpdates,
   friendsRefreshKey = 0,
+  streams = [],
+  onWatchStream,
+  onFriendsChanged,
   onChangePresenceStatus,
   onToggleMutePeer,
   onPasswordResetCompleted,
@@ -1503,8 +1516,12 @@ export function AccountView({
         {/* SECTION 3: Amigos */}
         {activeSection === 'friends' && (
           <ProfileFriendsPanel
+            key={user.id}
             presenceUpdates={presenceUpdates}
             refreshKey={friendsRefreshKey}
+            streams={streams}
+            onWatchStream={onWatchStream}
+            onFriendsChanged={onFriendsChanged}
             onOpenChatWithFriend={(friend) => {
               setChatTargetPeer(friend);
               setRequestedChatPeerId(friend.id);

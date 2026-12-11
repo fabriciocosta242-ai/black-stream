@@ -1,5 +1,6 @@
 import { memo, useMemo, type CSSProperties } from 'react';
 import {
+  Download,
   Home,
   Palette,
   PanelLeftClose,
@@ -9,6 +10,7 @@ import {
   User,
   UserPlus,
 } from 'lucide-react';
+import { isWebBrowserEnvironment } from '../lib/platform';
 import {
   SECTION_DEFAULT_COLORS,
   hexToRgbTuple,
@@ -30,6 +32,11 @@ import {
 } from './AnimeThemeEngine';
 import { PresenceBadge, PresenceStatusSelector } from './PresenceBadge';
 import { ResolvedMediaImg } from './ResolvedMedia';
+
+export const BLACK_STREAM_WINDOWS_INSTALLER_FILENAME =
+  'BLACK-STREAM-Setup-1.0.3-x64.exe';
+export const BLACK_STREAM_WINDOWS_DOWNLOAD_URL =
+  'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.3/BLACK-STREAM-Setup-1.0.3-x64.exe';
 
 export type SidebarTab =
   | 'home'
@@ -116,6 +123,7 @@ export const Sidebar = memo(function Sidebar({
   onChangePresenceStatus,
 }: SidebarProps) {
   const isAuthenticated = Boolean(user);
+  const showWebDesktopDownload = isWebBrowserEnvironment();
   const sidebarStyleId = resolveEffectiveElementStyle(
     preferences.visualTheme,
     'sidebar',
@@ -380,6 +388,19 @@ export const Sidebar = memo(function Sidebar({
             <Radio className="w-4 h-4" />
             TRANSMITIR
           </button>
+          {showWebDesktopDownload && (
+            <a
+              href={BLACK_STREAM_WINDOWS_DOWNLOAD_URL}
+              download={BLACK_STREAM_WINDOWS_INSTALLER_FILENAME}
+              rel="noopener noreferrer"
+              data-web-desktop-download="true"
+              aria-label="Baixar BLACK STREAM para Windows"
+              className="bs-fx-btn w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bs-accent-bg active:scale-[0.98] text-white font-semibold text-[13px] tracking-wide inline-flex items-center justify-center gap-2 transition-all duration-150 cursor-pointer bs-red-glow whitespace-nowrap border border-white/15"
+            >
+              <Download className="w-4 h-4 shrink-0 relative z-10" aria-hidden="true" />
+              <span className="relative z-10">BAIXAR BLACK STREAM</span>
+            </a>
+          )}
           <p className="text-[11px] text-[#71717A] text-center">
             Baixa latência via WebRTC
           </p>

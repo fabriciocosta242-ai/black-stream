@@ -19,6 +19,7 @@ const {
   session,
   shell,
   Tray,
+  utilityProcess,
 } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -58,15 +59,26 @@ const {
 } = require('./desktopSettings.cjs');
 const { buildTrayMenuTemplate, getTrayTooltip } = require('./trayController.cjs');
 const {
+  MINI_BLACK_DEFAULT_HEIGHT,
+  MINI_BLACK_DEFAULT_WIDTH,
+  MINI_BLACK_MIN_HEIGHT,
+  MINI_BLACK_MIN_WIDTH,
+  createMiniBlackWindowController,
+} = require('./miniBlackWindowState.cjs');
+const {
   DEFAULT_DESKTOP_PERFORMANCE_CONFIG,
   buildWindowsCaptureFeatureFlags,
   loadDesktopPerformanceConfig,
+  mergeNativeVideoHardwareTelemetry,
   parseGpuTelemetry,
   resolveDesktopPerformanceConfigPath,
   saveDesktopPerformanceConfig,
   summarizeAppMetrics,
   summarizeDisplays,
 } = require('./performanceTelemetry.cjs');
+const {
+  probeWindowsNativeVideoHardware,
+} = require('../native/windows-video-accel/index.cjs');
 const { validateDesktopGlobalAccelerator } = require('./globalShortcutGuard.cjs');
 const { createDesktopOAuthLoopbackController } = require('./desktopOAuthServer.cjs');
 const { createDesktopApiProxy } = require('./desktopApiProxy.cjs');
@@ -79,6 +91,12 @@ const {
   createWindowForegroundController,
   registerDesktopProtocolClient,
 } = require('./desktopWindowFocus.cjs');
+const { createWindowsAudioService } = require('./windowsAudioService.cjs');
+const {
+  DESKTOP_PUBLIC_CONFIG_FILENAME,
+  createDesktopPublicConfigController,
+  injectDesktopPublicConfigIntoHtml,
+} = require('./desktopPublicConfig.cjs');
 
 const DEFAULT_ACCELERATOR = 'F10';
 const FAST_ENUM_TIMEOUT_MS = 2500;
@@ -186,6 +204,11 @@ if (process.platform === 'win32') {
       launchedCaptureFlags.disableFeatures.join(','),
     );
   }
+  const hasDisableGpuFlag = process.argv.some((a) => a === '--disable-gpu');
+  if (!hasDisableGpuFlag) {
+    app.commandLine.appendSwitch('enable-gpu-rasterization');
+    app.commandLine.appendSwitch('enable-zero-copy');
+  }
 }
 
 let mainWindow = null;
@@ -211,8 +234,17 @@ let cachedGpuTelemetryAt = 0;
 const windowFocusController = createWindowForegroundController({
   platform: process.platform,
 });
+const miniBlackWindowController = createMiniBlackWindowController();
 
 const desktopApiProxy = createDesktopApiProxy({
+  onDiagnostic: (category, eventName, details) => {
+    desktopDiagnostics.record(category, eventName, details);
+  },
+});
+const desktopPublicConfig = createDesktopPublicConfigController({
+  apiBaseUrl: runtimeConfig.apiBaseUrl,
+  env: process.env,
+  allowDefaultProductionFallback: app.isPackaged,
   onDiagnostic: (category, eventName, details) => {
     desktopDiagnostics.record(category, eventName, details);
   },
@@ -573,6 +605,25 @@ function setupLocalDistProtocol() {
     }
 
     try {
+      const isHtmlFile =
+        path.extname(resolved.filePath).toLowerCase() === '.html';
+      if (isHtmlFile) {
+        if (!IS_SMOKE_TEST) {
+          await desktopPublicConfig.ensureLoaded({ timeoutMs: 4500 });
+        }
+        const rawHtml = await fs.promises.readFile(resolved.filePath, 'utf8');
+        const hydratedHtml = injectDesktopPublicConfigIntoHtml(
+          rawHtml,
+          desktopPublicConfig.getPublicConfig(),
+        );
+        return new Response(hydratedHtml, {
+          status: 200,
+          headers: {
+            'content-type': resolved.contentType,
+            'cache-control': resolved.cacheControl || 'no-store',
+          },
+        });
+      }
       const data = await fs.promises.readFile(resolved.filePath);
       return new Response(data, {
         status: 200,
@@ -600,31 +651,120 @@ function isInternalBlackStreamWindow(src) {
   if (miniBlackMediaId && src.id === miniBlackMediaId) return true;
   if (src.name === 'BLACK STREAM Overlay Control') return true;
   if (src.name === 'BLACK STREAM Mini Black') return true;
+  if (src.name === 'BLACK STREAM Mini Tela') return true;
   return false;
 }
+
+let overlayCustomPosition = null;
+let suppressOverlayMoveCapture = false;
 
 function positionOverlayOnRight(win) {
   if (!win || win.isDestroyed()) return;
   const display = screen.getPrimaryDisplay();
   const { x, y, width, height } = display.workArea;
-  const panelWidth = 336;
-  const panelHeight = 560;
-  const posX = Math.round(x + width - panelWidth - 16);
-  const posY = Math.round(y + Math.max(20, (height - panelHeight) / 2));
-  win.setBounds({ x: posX, y: posY, width: panelWidth, height: panelHeight });
+  const panelWidth = 356;
+  const panelHeight = Math.min(680, Math.max(540, height - 32));
+  let posX = Math.round(x + width - panelWidth - 16);
+  let posY = Math.round(y + Math.max(16, (height - panelHeight) / 2));
+
+  if (
+    overlayCustomPosition &&
+    Number.isFinite(overlayCustomPosition.x) &&
+    Number.isFinite(overlayCustomPosition.y)
+  ) {
+    let targetArea = display.workArea;
+    try {
+      const matched = screen.getDisplayNearestPoint({
+        x: Math.round(overlayCustomPosition.x),
+        y: Math.round(overlayCustomPosition.y),
+      });
+      if (matched && matched.workArea) {
+        targetArea = matched.workArea;
+      }
+    } catch {
+      targetArea = display.workArea;
+    }
+    const maxX = targetArea.x + Math.max(0, targetArea.width - panelWidth);
+    const maxY = targetArea.y + Math.max(0, targetArea.height - panelHeight);
+    posX = Math.round(Math.min(maxX, Math.max(targetArea.x, overlayCustomPosition.x)));
+    posY = Math.round(Math.min(maxY, Math.max(targetArea.y, overlayCustomPosition.y)));
+  }
+
+  suppressOverlayMoveCapture = true;
+  try {
+    win.setBounds({ x: posX, y: posY, width: panelWidth, height: panelHeight });
+  } finally {
+    suppressOverlayMoveCapture = false;
+  }
+}
+
+function getMiniBlackDisplayWorkArea(win) {
+  try {
+    if (win && !win.isDestroyed()) {
+      const bounds = win.getBounds();
+      if (bounds && bounds.width > 0 && bounds.height > 0) {
+        const display = screen.getDisplayMatching(bounds);
+        if (display && display.workArea) {
+          return display.workArea;
+        }
+      }
+    }
+  } catch {
+    // Fallback to primary display
+  }
+  return screen.getPrimaryDisplay().workArea;
+}
+
+let miniBlackResizeBroadcastTimer = null;
+
+function broadcastMiniBlackWindowState() {
+  let bounds = null;
+  let scaleFactor = 1;
+  try {
+    if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+      const b = miniBlackWindow.getBounds();
+      if (b && b.width > 0 && b.height > 0) {
+        bounds = { width: b.width, height: b.height };
+        const disp = screen.getDisplayMatching(b);
+        if (disp && Number.isFinite(disp.scaleFactor) && disp.scaleFactor > 0) {
+          scaleFactor = disp.scaleFactor;
+        }
+      }
+    }
+  } catch {
+    // Ignore bounds inspection error
+  }
+  const payload = {
+    visible: miniBlackVisible,
+    windowMode: miniBlackWindowController.getMode(),
+    ...(bounds ? { bounds } : {}),
+    scaleFactor,
+  };
+  try {
+    if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+      miniBlackWindow.webContents.send('blackstream:mini-black-window-state', payload);
+    }
+  } catch {
+    // Ignore teardown send errors
+  }
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('blackstream:mini-black-window-state', payload);
+    }
+  } catch {
+    // Ignore teardown send errors
+  }
 }
 
 function positionMiniBlackCorner(win) {
   if (!win || win.isDestroyed()) return;
-  const display = screen.getPrimaryDisplay();
-  const { x, y, width, height } = display.workArea;
-  const bounds = win.getBounds();
-  const miniWidth = bounds.width >= 260 ? bounds.width : 390;
-  const miniHeight = bounds.height >= 180 ? bounds.height : 260;
-  if (bounds.x === 0 && bounds.y === 0) {
-    const posX = Math.round(x + width - miniWidth - 20);
-    const posY = Math.round(y + height - miniHeight - 20);
-    win.setBounds({ x: posX, y: posY, width: miniWidth, height: miniHeight });
+  const workArea = getMiniBlackDisplayWorkArea(win);
+  const targetBounds = miniBlackWindowController.resolveShowBounds(workArea);
+  miniBlackWindowController.setSuppressBoundsCapture(true);
+  try {
+    win.setBounds(targetBounds);
+  } finally {
+    miniBlackWindowController.setSuppressBoundsCapture(false);
   }
 }
 
@@ -755,9 +895,9 @@ function ensureOverlayWindow() {
   }
 
   overlayWindow = new BrowserWindow({
-    width: 336,
-    height: 560,
-    title: 'BLACK STREAM Overlay Control',
+    width: 356,
+    height: 640,
+    title: 'BLACK STREAM Mini Black',
     frame: false,
     transparent: true,
     resizable: false,
@@ -786,6 +926,18 @@ function ensureOverlayWindow() {
     }
   });
 
+  overlayWindow.on('move', () => {
+    if (suppressOverlayMoveCapture || !overlayWindow || overlayWindow.isDestroyed()) return;
+    try {
+      const b = overlayWindow.getBounds();
+      if (b && Number.isFinite(b.x) && Number.isFinite(b.y)) {
+        overlayCustomPosition = { x: b.x, y: b.y };
+      }
+    } catch {
+      // Ignore transient bounds read errors
+    }
+  });
+
   // Never destroy the overlay window when hidden/closed unless quitting
   overlayWindow.on('close', (event) => {
     if (!isQuitting) {
@@ -803,19 +955,21 @@ function ensureMiniBlackWindow() {
   }
 
   miniBlackWindow = new BrowserWindow({
-    width: 390,
-    height: 260,
-    minWidth: 280,
-    minHeight: 190,
-    title: 'BLACK STREAM Mini Black',
+    width: MINI_BLACK_DEFAULT_WIDTH,
+    height: MINI_BLACK_DEFAULT_HEIGHT,
+    minWidth: MINI_BLACK_MIN_WIDTH,
+    minHeight: MINI_BLACK_MIN_HEIGHT,
+    title: 'BLACK STREAM Mini Tela',
+    icon: resolveWindowIconPath(__dirname),
     frame: false,
     transparent: false,
     resizable: true,
-    minimizable: false,
-    maximizable: false,
-    skipTaskbar: true,
+    minimizable: true,
+    maximizable: true,
+    fullscreenable: true,
+    skipTaskbar: false,
     alwaysOnTop: true,
-    focusable: false,
+    focusable: true,
     show: false,
     backgroundColor: '#060608',
     webPreferences: {
@@ -834,12 +988,52 @@ function ensureMiniBlackWindow() {
     if (latestMiniBlackState && miniBlackWindow && !miniBlackWindow.isDestroyed()) {
       miniBlackWindow.webContents.send('blackstream:mini-black-state', latestMiniBlackState);
     }
+    broadcastMiniBlackWindowState();
+  });
+
+  const captureUserBounds = () => {
+    if (!miniBlackVisible || !miniBlackWindow || miniBlackWindow.isDestroyed()) return;
+    if (miniBlackWindow.isFullScreen() || miniBlackWindow.isMinimized()) return;
+    miniBlackWindowController.recordBounds(
+      miniBlackWindow.getBounds(),
+      getMiniBlackDisplayWorkArea(miniBlackWindow),
+    );
+  };
+  miniBlackWindow.on('move', captureUserBounds);
+  miniBlackWindow.on('resize', () => {
+    captureUserBounds();
+    if (miniBlackResizeBroadcastTimer) {
+      clearTimeout(miniBlackResizeBroadcastTimer);
+    }
+    miniBlackResizeBroadcastTimer = setTimeout(() => {
+      miniBlackResizeBroadcastTimer = null;
+      broadcastMiniBlackWindowState();
+    }, 90);
+  });
+
+  miniBlackWindow.on('enter-full-screen', () => {
+    miniBlackWindowController.syncExternalFullscreenChange(true);
+    if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+      miniBlackWindow.setAlwaysOnTop(false);
+    }
+    broadcastMiniBlackWindowState();
+  });
+
+  miniBlackWindow.on('leave-full-screen', () => {
+    miniBlackWindowController.syncExternalFullscreenChange(false);
+    if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+      miniBlackWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+    }
+    broadcastMiniBlackWindowState();
   });
 
   miniBlackWindow.on('close', (event) => {
     if (!isQuitting) {
       event.preventDefault();
       hideMiniBlackWindow();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('blackstream:mini-black-command', { type: 'close' });
+      }
     }
   });
 
@@ -869,25 +1063,48 @@ function hideOverlayWindow() {
   }
 }
 
-function showMiniBlackWindow() {
+function showMiniBlackWindow(options = {}) {
   const win = ensureMiniBlackWindow();
-  positionMiniBlackCorner(win);
-  win.setAlwaysOnTop(true, 'screen-saver', 1);
-  win.showInactive();
+  const wasVisible = miniBlackVisible;
+  if (!wasVisible) {
+    positionMiniBlackCorner(win);
+  }
+  if (!win.isFullScreen()) {
+    win.setAlwaysOnTop(true, 'screen-saver', 1);
+  }
+  if (!wasVisible) {
+    if (options.focus === false) {
+      win.showInactive();
+    } else {
+      win.show();
+      win.focus();
+    }
+  } else if (options.focus === true) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
   miniBlackVisible = true;
+  broadcastMiniBlackWindowState();
 }
 
 function hideMiniBlackWindow() {
+  const prep = miniBlackWindowController.prepareHide();
   if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+    if (prep.wasFullscreen || miniBlackWindow.isFullScreen()) {
+      try {
+        miniBlackWindow.setFullScreen(false);
+      } catch {
+        // ignore fullscreen exit error during hide
+      }
+    }
     miniBlackWindow.hide();
   }
   miniBlackVisible = false;
+  broadcastMiniBlackWindowState();
 }
 
 function toggleOverlayFromShortcut() {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('blackstream:overlay-shortcut-triggered');
-  }
   if (overlayVisible) {
     hideOverlayWindow();
   } else {
@@ -914,15 +1131,25 @@ function unregisterAllManagedShortcuts() {
   }
 }
 
+const lastGlobalShortcutTriggerAt = new Map();
+const GLOBAL_SHORTCUT_DEBOUNCE_MS = 160;
+
 function handleManagedShortcutAction(actionId) {
+  const now = Date.now();
+  const prevAt = lastGlobalShortcutTriggerAt.get(actionId) || 0;
+  if (now - prevAt < GLOBAL_SHORTCUT_DEBOUNCE_MS) {
+    return;
+  }
+  lastGlobalShortcutTriggerAt.set(actionId, now);
+
   if (actionId === 'floatingPanelToggle') {
+    // Toggle ONLY the single independent Electron Mini Black (F10) window.
+    // showOverlayWindow / hideOverlayWindow already broadcasts `blackstream:overlay-visibility`
+    // to mainWindow — do NOT emit a second legacy trigger event.
     if (overlayVisible) {
       hideOverlayWindow();
     } else {
       showOverlayWindow();
-    }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('blackstream:overlay-shortcut-triggered');
     }
     return;
   }
@@ -1062,8 +1289,31 @@ ipcMain.on('blackstream:get-api-base-url-sync', (event) => {
   event.returnValue = runtimeConfig.apiBaseUrl || null;
 });
 
+ipcMain.on('blackstream:get-public-config-sync', (event) => {
+  const cfg = desktopPublicConfig.getPublicConfig();
+  event.returnValue = {
+    apiBaseUrl: cfg.apiBaseUrl || runtimeConfig.apiBaseUrl || null,
+    supabaseUrl: cfg.supabaseUrl || '',
+    supabasePublishableKey: cfg.supabasePublishableKey || '',
+  };
+});
+
+ipcMain.handle('blackstream:refresh-public-config', async () => {
+  const cfg = await desktopPublicConfig.ensureLoaded({
+    forceRefresh: true,
+    timeoutMs: 6000,
+  });
+  return {
+    apiBaseUrl: cfg.apiBaseUrl || runtimeConfig.apiBaseUrl || null,
+    supabaseUrl: cfg.supabaseUrl || '',
+    supabasePublishableKey: cfg.supabasePublishableKey || '',
+    supabaseConfigured: Boolean(cfg.supabaseConfigured),
+  };
+});
+
 ipcMain.handle('blackstream:get-runtime-info', () => {
   const updaterState = desktopUpdater ? desktopUpdater.getState() : null;
+  const publicCfg = desktopPublicConfig.getPublicConfig();
   return {
     appName: APP_NAME,
     appVersion: app.getVersion(),
@@ -1072,6 +1322,7 @@ ipcMain.handle('blackstream:get-runtime-info', () => {
     platform: process.platform,
     apiBaseUrl: runtimeConfig.apiBaseUrl,
     apiHost: extractSafeHostname(runtimeConfig.apiBaseUrl),
+    supabaseConfigured: Boolean(publicCfg.supabaseConfigured),
     protocolRegistered: protocolRegistrationResult.registered,
     isUpdaterSupported: Boolean(updaterState && updaterState.supported),
   };
@@ -1265,7 +1516,12 @@ ipcMain.handle('blackstream:get-desktop-performance-telemetry', async () => {
     } catch {
       featureStatus = null;
     }
-    cachedGpuTelemetry = parseGpuTelemetry(rawGpuInfo, featureStatus);
+    const parsedGpu = parseGpuTelemetry(rawGpuInfo, featureStatus);
+    const nativeVideoProbe = probeWindowsNativeVideoHardware();
+    cachedGpuTelemetry = mergeNativeVideoHardwareTelemetry(
+      parsedGpu,
+      nativeVideoProbe,
+    );
     cachedGpuTelemetryAt = now;
   }
 
@@ -1395,9 +1651,9 @@ ipcMain.on('blackstream:overlay-command', (_event, cmd) => {
       showAndFocusMainWindow('settings');
     } else if (cmd.type === 'open-account') {
       showAndFocusMainWindow('account');
-    } else if (cmd.type === 'start-stream') {
-      showAndFocusMainWindow('broadcast');
     }
+    // Note: start-stream, set-source, switch-source, set-quality, set-fps, set-bitrate,
+    // and set-audio-bitrate run directly from Mini Black without forcing mainWindow open.
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('blackstream:overlay-command', cmd);
@@ -1407,7 +1663,9 @@ ipcMain.on('blackstream:overlay-command', (_event, cmd) => {
 ipcMain.on('blackstream:toggle-mini-black', (_event, state) => {
   latestMiniBlackState = state || null;
   if (state && state.active) {
-    showMiniBlackWindow();
+    showMiniBlackWindow({
+      focus: typeof state.focusWindow === 'boolean' ? state.focusWindow : undefined,
+    });
     if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
       miniBlackWindow.webContents.send('blackstream:mini-black-state', state);
     }
@@ -1422,12 +1680,83 @@ ipcMain.on('blackstream:mini-black-frame', (_event, dataUrl) => {
   }
 });
 
-ipcMain.on('blackstream:mini-black-command', (_event, cmd) => {
-  if (cmd && cmd.type === 'return-focus' && mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+ipcMain.on('blackstream:mini-black-frame-binary', (_event, packet) => {
+  if (
+    miniBlackVisible &&
+    miniBlackWindow &&
+    !miniBlackWindow.isDestroyed() &&
+    packet &&
+    typeof packet === 'object'
+  ) {
+    miniBlackWindow.webContents.send('blackstream:mini-black-frame-binary', packet);
   }
+});
+
+ipcMain.on('blackstream:mini-black-command', (_event, cmd) => {
+  if (!cmd || typeof cmd.type !== 'string') return;
+
+  if (cmd.type === 'toggle-expand' && miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+    const workArea = getMiniBlackDisplayWorkArea(miniBlackWindow);
+    const res = miniBlackWindowController.toggleExpand(workArea, miniBlackWindow.getBounds());
+    miniBlackWindowController.setSuppressBoundsCapture(true);
+    try {
+      if (res.exitFullscreen || miniBlackWindow.isFullScreen()) {
+        miniBlackWindow.setFullScreen(false);
+        miniBlackWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+      }
+      if (res.targetBounds) {
+        miniBlackWindow.setBounds(res.targetBounds, true);
+      }
+    } finally {
+      miniBlackWindowController.setSuppressBoundsCapture(false);
+    }
+    broadcastMiniBlackWindowState();
+    return;
+  }
+
+  if (
+    (cmd.type === 'toggle-fullscreen' || cmd.type === 'exit-fullscreen') &&
+    miniBlackWindow &&
+    !miniBlackWindow.isDestroyed()
+  ) {
+    const workArea = getMiniBlackDisplayWorkArea(miniBlackWindow);
+    const forceValue = cmd.type === 'exit-fullscreen' ? false : undefined;
+    const res = miniBlackWindowController.toggleFullscreen(
+      workArea,
+      miniBlackWindow.getBounds(),
+      forceValue,
+    );
+    miniBlackWindowController.setSuppressBoundsCapture(true);
+    try {
+      if (res.enterFullscreen) {
+        miniBlackWindow.setAlwaysOnTop(false);
+        miniBlackWindow.setFullScreen(true);
+      } else {
+        miniBlackWindow.setFullScreen(false);
+        miniBlackWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+        if (res.restoreBounds) {
+          miniBlackWindow.setBounds(res.restoreBounds, true);
+        }
+      }
+    } finally {
+      miniBlackWindowController.setSuppressBoundsCapture(false);
+    }
+    broadcastMiniBlackWindowState();
+    return;
+  }
+
+  if (cmd.type === 'close') {
+    hideMiniBlackWindow();
+  } else if (cmd.type === 'return-focus' || cmd.type === 'open-main-app') {
+    hideMiniBlackWindow();
+    showAndFocusMainWindow();
+  } else if (cmd.type === 'open-account') {
+    showAndFocusMainWindow('account');
+  } else if (cmd.type === 'open-settings') {
+    showAndFocusMainWindow('settings');
+  }
+  // All broadcast-* commands execute silently in the shared BroadcastView without forcing mainWindow open.
+
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('blackstream:mini-black-command', cmd);
   }
@@ -1554,6 +1883,19 @@ ipcMain.handle('blackstream:select-desktop-source', (_event, payload) => {
     typeof payload.processHint === 'string' && payload.processHint.trim()
       ? payload.processHint.trim()
       : extractProcessHint(sourceName);
+  const audioMode =
+    payload.audioMode === 'app-exclusive' ||
+    payload.audioMode === 'screen-mixer' ||
+    payload.audioMode === 'muted'
+      ? payload.audioMode
+      : null;
+  // Etapa 6: when Windows Smart Audio (WASAPI Process Loopback) is active,
+  // NEVER attach Electron's system-wide `'loopback'` audio to getDisplayMedia.
+  const allowDisplayMediaLoopback =
+    audioMode === 'app-exclusive' || audioMode === 'screen-mixer' || audioMode === 'muted'
+      ? false
+      : Boolean(payload.includeAudio);
+
   pendingDesktopSourceSelection = {
     sourceId,
     sourceName,
@@ -1562,11 +1904,65 @@ ipcMain.handle('blackstream:select-desktop-source', (_event, payload) => {
       payload.sourceKind === 'screen' || payload.sourceKind === 'window'
         ? payload.sourceKind
         : inferredKind,
-    includeAudio: Boolean(payload.includeAudio),
+    includeAudio: allowDisplayMediaLoopback,
+    audioMode,
     selectedAt: Date.now(),
   };
   return { ok: true };
 });
+
+const windowsAudioService = createWindowsAudioService({
+  utilityProcess,
+  onPcmFrame: (packet) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('blackstream:windows-audio-pcm', packet);
+      }
+    } catch {
+      // Ignore IPC send failure during window teardown
+    }
+  },
+  onStateChange: (state) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('blackstream:windows-audio-state', state);
+      }
+    } catch {
+      // Ignore IPC send failure during window teardown
+    }
+  },
+  onLog: (event, details) => {
+    try {
+      desktopDiagnostics.recordEvent(event, details || {});
+    } catch {
+      // Ignore diagnostics logging failure
+    }
+  },
+});
+
+ipcMain.handle('blackstream:windows-audio-capabilities', async () =>
+  windowsAudioService.getCapabilities(),
+);
+
+ipcMain.handle('blackstream:windows-audio-list-apps', async () =>
+  windowsAudioService.listAudioApps(),
+);
+
+ipcMain.handle('blackstream:windows-audio-resolve-window', async (_event, payload) =>
+  windowsAudioService.resolveWindowProcess(payload),
+);
+
+ipcMain.handle('blackstream:windows-audio-start', async (_event, config) =>
+  windowsAudioService.startSession(config),
+);
+
+ipcMain.handle('blackstream:windows-audio-update-mixer', async (_event, update) =>
+  windowsAudioService.updateMixer(update),
+);
+
+ipcMain.handle('blackstream:windows-audio-stop', async () =>
+  windowsAudioService.stopSession(),
+);
 
 function emitDesktopSelectionResolved(payload) {
   try {
@@ -1692,9 +2088,17 @@ app.on('second-instance', (_event, commandLine) => {
 if (hasSingleInstanceLock) {
   app.whenReady().then(() => {
     try {
+      const userDataDir = app.getPath('userData');
       desktopDiagnostics.setLogFilePath(
-        path.join(app.getPath('userData'), 'logs', 'desktop-diagnostics.log'),
+        path.join(userDataDir, 'logs', 'desktop-diagnostics.log'),
       );
+      desktopPublicConfig.setCacheFilePath(
+        path.join(userDataDir, DESKTOP_PUBLIC_CONFIG_FILENAME),
+      );
+      desktopPublicConfig.loadFromCache();
+      if (!IS_SMOKE_TEST && runtimeConfig.useLocalProtocol) {
+        desktopPublicConfig.refreshInBackground(4500);
+      }
     } catch {
       // Keep in-memory diagnostics if userData path is unavailable
     }
@@ -1758,6 +2162,7 @@ if (hasSingleInstanceLock) {
 app.on('before-quit', () => {
   isQuitting = true;
   windowFocusController.clearPendingPulse();
+  windowsAudioService.shutdown();
   if (desktopOAuthLoopback) {
     desktopOAuthLoopback.stopSession();
   }
@@ -1769,6 +2174,7 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  windowsAudioService.shutdown();
   if (desktopOAuthLoopback) {
     desktopOAuthLoopback.stopSession();
   }

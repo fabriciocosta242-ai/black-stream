@@ -1,5 +1,14 @@
 import { memo } from 'react';
-import { Bell, Heart, MessageSquareWarning, PanelLeftOpen, Sparkles } from 'lucide-react';
+import {
+  Bell,
+  Heart,
+  MessageSquareWarning,
+  PanelLeftOpen,
+  PictureInPicture2,
+  SlidersHorizontal,
+  Sparkles,
+} from 'lucide-react';
+import { getPlatformCapabilities } from '../lib/platform';
 import { BrandMascot } from './BrandMascot';
 
 interface TopActionBarProps {
@@ -14,6 +23,13 @@ interface TopActionBarProps {
   onOpenNotifications: () => void;
   onOpenPixSupport: () => void;
   onOpenAnnouncements: () => void;
+  miniBlackOpen?: boolean;
+  miniBlackShortcutLabel?: string;
+  miniBlackLiveCount?: number;
+  onToggleMiniBlack?: () => void;
+  miniBlackControlOpen?: boolean;
+  miniBlackControlShortcutLabel?: string;
+  onToggleMiniBlackControl?: () => void;
 }
 
 export const TopActionBar = memo(function TopActionBar({
@@ -27,7 +43,20 @@ export const TopActionBar = memo(function TopActionBar({
   onOpenNotifications,
   onOpenPixSupport,
   onOpenAnnouncements,
+  miniBlackOpen = false,
+  miniBlackShortcutLabel = 'F9',
+  miniBlackLiveCount = 0,
+  onToggleMiniBlack,
+  miniBlackControlOpen = false,
+  miniBlackControlShortcutLabel = 'F10',
+  onToggleMiniBlackControl,
 }: TopActionBarProps) {
+  const platformCaps = getPlatformCapabilities();
+  const showDesktopMiniTelaButton =
+    platformCaps.supportsMiniBlack && Boolean(onToggleMiniBlack);
+  const showDesktopMiniBlackControlButton =
+    platformCaps.supportsGlobalF10MiniPanel && Boolean(onToggleMiniBlackControl);
+
   return (
     <div
       className="relative z-20 overflow-visible flex items-center justify-between gap-2 px-4 sm:px-8 lg:px-10 pt-4 pb-1"
@@ -60,8 +89,71 @@ export const TopActionBar = memo(function TopActionBar({
         </button>
       </div>
 
-      {/* Top-right: Novidades, Apoiar via Pix, Notificações + Mascote Oficial à direita */}
+      {/* Top-right: Mini Tela & Mini Black (Desktop-only), Novidades, Apoiar via Pix, Notificações + Mascote Oficial à direita */}
       <div className="flex items-center justify-end gap-2 overflow-visible">
+        {showDesktopMiniTelaButton && (
+          <button
+            type="button"
+            onClick={onToggleMiniBlack}
+            data-testid="desktop-mini-black-trigger"
+            title={
+              miniBlackShortcutLabel
+                ? `Abrir ou fechar Mini Tela (${miniBlackShortcutLabel})`
+                : 'Abrir ou fechar Mini Tela'
+            }
+            aria-label={
+              miniBlackOpen ? 'Fechar Mini Tela' : 'Abrir Mini Tela'
+            }
+            className={`bs-fx-btn relative min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+              miniBlackOpen
+                ? 'border-[#DC2626] bg-[#DC2626] text-white shadow-[0_4px_14px_rgba(220,38,38,0.32)]'
+                : 'border-white/[0.12] bg-[#0B090D]/90 hover:bg-white/[0.08] text-[#E4E4E7] hover:text-white'
+            }`}
+          >
+            <PictureInPicture2 className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
+            <span className="hidden sm:inline">Mini Tela</span>
+            {miniBlackLiveCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-[#DC2626]/25 border border-[#EF4444]/40 text-[10px] font-mono-tabular text-[#FCA5A5]">
+                {miniBlackLiveCount}
+              </span>
+            )}
+            {miniBlackShortcutLabel && (
+              <span className="hidden lg:inline px-1 py-0.5 rounded bg-black/30 text-[10px] font-mono-tabular text-[#D4D4D8]">
+                {miniBlackShortcutLabel}
+              </span>
+            )}
+          </button>
+        )}
+
+        {showDesktopMiniBlackControlButton && (
+          <button
+            type="button"
+            onClick={onToggleMiniBlackControl}
+            data-testid="desktop-mini-black-control-trigger"
+            title={
+              miniBlackControlShortcutLabel
+                ? `Abrir ou fechar Mini Black (${miniBlackControlShortcutLabel})`
+                : 'Abrir ou fechar Mini Black'
+            }
+            aria-label={
+              miniBlackControlOpen ? 'Fechar Mini Black' : 'Abrir Mini Black'
+            }
+            className={`bs-fx-btn relative min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+              miniBlackControlOpen
+                ? 'border-[#DC2626] bg-[#DC2626] text-white shadow-[0_4px_14px_rgba(220,38,38,0.32)]'
+                : 'border-white/[0.12] bg-[#0B090D]/90 hover:bg-white/[0.08] text-[#E4E4E7] hover:text-white'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
+            <span className="hidden sm:inline">Mini Black</span>
+            {miniBlackControlShortcutLabel && (
+              <span className="hidden lg:inline px-1 py-0.5 rounded bg-black/30 text-[10px] font-mono-tabular text-[#D4D4D8]">
+                {miniBlackControlShortcutLabel}
+              </span>
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onOpenAnnouncements}

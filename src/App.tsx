@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { Columns2, LayoutGrid, Radio, Square, Tv, X } from 'lucide-react';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import type { PresenceUpdateMap } from './components/ProfileFriendsPanel';
 import { Sidebar, type SidebarTab } from './components/Sidebar';
@@ -35,8 +36,24 @@ import {
 } from './lib/guestMediaStore';
 import type { HardwareCapabilitiesReport } from './lib/hardwareAcceleration';
 import {
+  loadDesktopPerformanceProfile,
+  saveDesktopPerformanceProfile,
+} from './lib/desktopPerformanceEngine';
+import {
+  loadDesktopAudioBitrateKbps,
+  saveDesktopAudioBitrateKbps,
+  sanitizeDesktopAudioBitrateKbps,
+  type DesktopAudioBitrateKbps,
+} from './lib/audioOptimization';
+import {
+  buildMiniBlackWatchDirectory,
+  type MiniBlackActiveTab,
+  type MiniBlackPlaybackSnapshot,
+  type MiniBlackWindowMode,
+} from './lib/miniBlackState';
+import {
   isEditableKeyboardTarget,
-  type OverlayHotkeyConfig,
+  type ElectronOverlaySyncState,
 } from './lib/overlayHotkey';
 import {
   getPlatformCapabilities,
@@ -49,9 +66,14 @@ import {
   fetchPublishedAnnouncements,
   markAllNotificationsRead,
   markNotificationRead,
+  sendPresenceHeartbeat,
   updateNotificationSettings,
   updatePresenceStatus,
 } from './lib/platformClient';
+import {
+  createPresenceHeartbeatController,
+  registerPresenceHeartbeatListener,
+} from './lib/presenceHeartbeat';
 import {
   applyPreferencesToDocument,
   clearAccountThemeCache,
@@ -59,6 +81,7 @@ import {
   getPreferencesDocumentSignature,
   getStoredBlackBoostConfig,
   hasAccountThemeCache,
+  hasActiveVisualPersonalization,
   hasCustomGuestPreferences,
   loadGuestPreferences,
   loadInitialPreferences,
@@ -75,16 +98,29 @@ import {
   findMatchingShortcutsInMap,
   getEnabledDesktopGlobalShortcuts,
   loadShortcutMap,
-  resetSingleShortcutInMap,
   sanitizeShortcutMap,
   saveShortcutMap,
   SHORTCUT_DEFINITION_BY_ID,
-  updateShortcutInMap,
+  SHORTCUT_DESKTOP_STORAGE_KEY,
   type ShortcutActionId,
-  type ShortcutBinding,
   type ShortcutMap,
   type ShortcutRegistrationStatus,
 } from './lib/shortcuts';
+import {
+  closePublishSession,
+  closeWatchSession,
+  createInitialSimultaneousState,
+  openPublishWorkspace,
+  openWatchSession,
+  setSimultaneousLayoutMode,
+  shouldKeepLiveStreamsSubscriptionActive,
+  showShellSurface,
+  transitionAccountSessions,
+  updatePublishSessionMeta,
+  updateWatchSessionMeta,
+  type SimultaneousLayoutMode,
+  type SimultaneousSessionsState,
+} from './lib/simultaneousSessions';
 import {
   fetchConfigStatus,
   joinGuestStreamByInvite,
@@ -234,7 +270,10 @@ const ViewLoadingFallback = memo(function ViewLoadingFallback() {
   );
 });
 import {
+  getBitrateForPreset,
   getNotificationAutoCleanMs,
+  MAX_DESKTOP_MANUAL_BITRATE_MBPS,
+  MIN_MANUAL_BITRATE_MBPS,
   type BlackBoostConfig,
   type ConfigStatus,
   type DirectMessage,
@@ -246,7 +285,9 @@ import {
   type PresenceStatus,
   type PublicUser,
   type RealtimeServerEvent,
+  type StreamFps,
   type StreamMode,
+  type StreamQuality,
   type UserNotification,
   type UserPreferences,
 } from './shared/types';
@@ -316,17 +357,6 @@ function loadPendingPrefsSessionBackup(userId: string): UserPreferences | null {
   } catch {
     return null;
   }
-}
-
-function toLegacyOverlayHotkey(binding: ShortcutBinding): OverlayHotkeyConfig {
-  return {
-    code: binding.code,
-    key: binding.key,
-    ctrlKey: binding.ctrlKey,
-    altKey: binding.altKey,
-    shiftKey: binding.shiftKey,
-    label: binding.label,
-  };
 }
 
 function getElectronHudMode(): 'overlay' | 'mini-black' | null {
@@ -523,14 +553,37 @@ export default function App() {
 }
 
 function MainBlackStreamApp() {
-  const [route, setRoute] = useState<ActiveRoute>(getInitialRoute);
+  const initialRoute = useMemo(() => getInitialRoute(), []);
+  const [route, setRoute] = useState<ActiveRoute>(initialRoute);
+  const [activeShellTab, setActiveShellTab] = useState<SidebarTab>(() =>
+    initialRoute.view === 'streams' ||
+    initialRoute.view === 'personalization' ||
+    initialRoute.view === 'account' ||
+    initialRoute.view === 'settings'
+      ? initialRoute.view
+      : 'home',
+  );
+  const watchSessionSeqRef = useRef(0);
+  const [simultaneousState, setSimultaneousState] =
+    useState<SimultaneousSessionsState>(() => {
+      let base = createInitialSimultaneousState('friends');
+      if (initialRoute.view === 'broadcast') {
+        base = openPublishWorkspace(base, null);
+      } else if (initialRoute.view === 'watch') {
+        base = openWatchSession(base, {
+          roomName: initialRoute.roomName,
+          streamMode: initialRoute.streamMode,
+          prejoined: initialRoute.prejoined,
+          accountUserId: null,
+          sessionId: 'watch-initial',
+        }).state;
+      }
+      return base;
+    });
+  const simultaneousStateRef = useRef<SimultaneousSessionsState>(simultaneousState);
+  simultaneousStateRef.current = simultaneousState;
   const [configStatus, setConfigStatus] = useState<ConfigStatus | null>(null);
-  const isShellTab =
-    route.view === 'home' ||
-    route.view === 'streams' ||
-    route.view === 'personalization' ||
-    route.view === 'account' ||
-    route.view === 'settings';
+  const isShellTab = simultaneousState.visibleSurface === 'shell';
 
   const [user, setUser] = useState<PublicUser | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
@@ -607,13 +660,36 @@ function MainBlackStreamApp() {
   const [guestSessionVersion, setGuestSessionVersion] = useState(0);
   const [streamsTabRefreshTrigger, setStreamsTabRefreshTrigger] = useState(0);
   useEffect(() => {
-    if (route.view === 'streams') {
+    if (isShellTab && activeShellTab === 'streams') {
       setStreamsTabRefreshTrigger((v) => v + 1);
     }
-  }, [route.view]);
+  }, [isShellTab, activeShellTab]);
+  const [desktopMiniBlackOpen, setDesktopMiniBlackOpen] = useState(false);
+  const desktopMiniBlackOpenRef = useRef(false);
+  desktopMiniBlackOpenRef.current = desktopMiniBlackOpen;
+  const miniBlackEverOpenedRef = useRef(false);
+  const [desktopMiniBlackTab, setDesktopMiniBlackTab] =
+    useState<MiniBlackActiveTab>('watch');
+  const [desktopMiniBlackWindowMode, setDesktopMiniBlackWindowMode] =
+    useState<MiniBlackWindowMode>('compact');
+  const [desktopMiniBlackViewport, setDesktopMiniBlackViewport] = useState<{
+    width: number;
+    height: number;
+    scaleFactor: number;
+  } | null>(null);
+  const lastDesktopWindowShortcutAtRef = useRef<Record<string, number>>({});
+  const [desktopMiniBlackNotice, setDesktopMiniBlackNotice] = useState<
+    string | null
+  >(null);
+  const [watchMiniBlackSnapshot, setWatchMiniBlackSnapshot] =
+    useState<MiniBlackPlaybackSnapshot | null>(null);
   const liveStreamsAuthKey = user ? `${user.id}:${friendsRefreshKey}` : null;
+  const keepLiveStreamsActive = shouldKeepLiveStreamsSubscriptionActive(
+    simultaneousState,
+    desktopMiniBlackOpen,
+  );
   const { streams, loading } = useLiveStreams(
-    isShellTab,
+    keepLiveStreamsActive,
     liveStreamsAuthKey,
     guestSessionVersion,
     streamsTabRefreshTrigger,
@@ -621,6 +697,85 @@ function MainBlackStreamApp() {
   const handleGuestStreamAuthorized = useCallback(() => {
     setGuestSessionVersion((v) => v + 1);
   }, []);
+  const miniBlackDirectory = useMemo(
+    () =>
+      buildMiniBlackWatchDirectory({
+        friends: friendsForNotifications,
+        presenceUpdates,
+        streams,
+        ownPublishRoomName: simultaneousState.publish.isLive
+          ? simultaneousState.publish.roomName
+          : null,
+        ownUserId: user?.id ?? null,
+      }),
+    [
+      friendsForNotifications,
+      presenceUpdates,
+      streams,
+      simultaneousState.publish.isLive,
+      simultaneousState.publish.roomName,
+      user?.id,
+    ],
+  );
+  const miniBlackLiveCount =
+    miniBlackDirectory.streamingFriends.length +
+    miniBlackDirectory.extraLiveStreams.length;
+  const refreshMiniBlackFriendsSnapshot = useCallback(() => {
+    setStreamsTabRefreshTrigger((v) => v + 1);
+    if (!userRef.current) return;
+    void fetchFriendsSnapshot()
+      .then((snap) => {
+        setFriendsForNotifications(snap.friends);
+      })
+      .catch(() => null);
+  }, []);
+  const handleToggleDesktopMiniBlack = useCallback(() => {
+    if (!getPlatformCapabilities().supportsMiniBlack) return;
+    if (desktopMiniBlackOpenRef.current) {
+      desktopMiniBlackOpenRef.current = false;
+      setDesktopMiniBlackOpen(false);
+      setDesktopMiniBlackNotice(null);
+      return;
+    }
+    const hasWatch = Boolean(simultaneousStateRef.current.watch);
+    miniBlackEverOpenedRef.current = true;
+    setDesktopMiniBlackTab(hasWatch ? 'player' : 'watch');
+    setDesktopMiniBlackNotice(null);
+    desktopMiniBlackOpenRef.current = true;
+    setDesktopMiniBlackOpen(true);
+    refreshMiniBlackFriendsSnapshot();
+  }, [refreshMiniBlackFriendsSnapshot]);
+  const handleReturnFromDesktopMiniBlack = useCallback(() => {
+    if (!getPlatformCapabilities().supportsMiniBlack) return;
+    desktopMiniBlackOpenRef.current = false;
+    setDesktopMiniBlackOpen(false);
+    setDesktopMiniBlackNotice(null);
+    const current = simultaneousStateRef.current;
+    if (current.watch) {
+      const next = setSimultaneousLayoutMode(
+        current,
+        current.publish.mounted ? 'split' : 'focus-watch',
+      );
+      simultaneousStateRef.current = next;
+      setSimultaneousState(next);
+    }
+    try {
+      window.focus();
+    } catch {
+      // ignore
+    }
+  }, []);
+  const handleMiniBlackPlaybackStateChange = useCallback(
+    (snapshot: MiniBlackPlaybackSnapshot) => {
+      setWatchMiniBlackSnapshot(snapshot);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!simultaneousState.watch) {
+      setWatchMiniBlackSnapshot(null);
+    }
+  }, [simultaneousState.watch]);
   const [accountSectionRequest, setAccountSectionRequest] = useState<{
     section: ProfileSectionTab;
     peerId?: string | null;
@@ -628,15 +783,6 @@ function MainBlackStreamApp() {
   } | null>(null);
   const bellPulseTimerRef = useRef<number | null>(null);
   const presenceSeqRef = useRef(0);
-
-  const overlayHotkey = useMemo(
-    () => toLegacyOverlayHotkey(shortcutMap.floatingPanelToggle),
-    [shortcutMap.floatingPanelToggle],
-  );
-  const miniBlackHotkey = useMemo(
-    () => toLegacyOverlayHotkey(shortcutMap.miniBlackToggle),
-    [shortcutMap.miniBlackToggle],
-  );
 
   const routeRef = useRef<ActiveRoute>(route);
   routeRef.current = route;
@@ -650,12 +796,62 @@ function MainBlackStreamApp() {
   desktopRegRef.current = desktopRegistrationStatuses;
   const isBroadcastLiveRef = useRef(false);
   const [isBroadcastLive, setIsBroadcastLive] = useState(false);
+  const [desktopOverlayOpen, setDesktopOverlayOpen] = useState(false);
+  const desktopOverlayOpenRef = useRef(false);
+  desktopOverlayOpenRef.current = desktopOverlayOpen;
   const [desktopOverlayMode, setDesktopOverlayMode] = useState<StreamMode>('friends');
   const desktopOverlayModeTouchedRef = useRef(false);
+  const [desktopOverlayQuality, setDesktopOverlayQuality] = useState<StreamQuality>(
+    () =>
+      getPlatformCapabilities().supportsDesktopPerformanceEngine
+        ? loadDesktopPerformanceProfile().quality
+        : '1080p',
+  );
+  const [desktopOverlayFps, setDesktopOverlayFps] = useState<StreamFps>(() =>
+    getPlatformCapabilities().supportsDesktopPerformanceEngine
+      ? loadDesktopPerformanceProfile().fps
+      : 60,
+  );
+  const [desktopOverlayManualBitrateMbps, setDesktopOverlayManualBitrateMbps] =
+    useState<number | null>(() => {
+      if (!getPlatformCapabilities().supportsDesktopPerformanceEngine) return null;
+      const prof = loadDesktopPerformanceProfile();
+      return prof.bitrateMode === 'manual' ? prof.manualBitrateMbps : null;
+    });
+  const [desktopOverlayAudioBitrateKbps, setDesktopOverlayAudioBitrateKbps] =
+    useState<DesktopAudioBitrateKbps>(() => loadDesktopAudioBitrateKbps());
+  const [desktopOverlaySelectedSource, setDesktopOverlaySelectedSource] =
+    useState<{
+      id: string;
+      name: string;
+      kind: 'window' | 'screen';
+      processHint?: string | null;
+    } | null>(null);
+  const desktopOverlaySelectedSourceRef = useRef(desktopOverlaySelectedSource);
+  desktopOverlaySelectedSourceRef.current = desktopOverlaySelectedSource;
+  const [desktopOverlayShareAudio, setDesktopOverlayShareAudio] =
+    useState<boolean>(true);
+  const desktopOverlayShareAudioRef = useRef(desktopOverlayShareAudio);
+  desktopOverlayShareAudioRef.current = desktopOverlayShareAudio;
+  const [broadcastOverlaySnapshot, setBroadcastOverlaySnapshot] =
+    useState<ElectronOverlaySyncState | null>(null);
+  const handleToggleDesktopMiniBlackControl = useCallback(() => {
+    if (!getPlatformCapabilities().supportsGlobalF10MiniPanel) return;
+    const nextOpen = !desktopOverlayOpenRef.current;
+    desktopOverlayOpenRef.current = nextOpen;
+    setDesktopOverlayOpen(nextOpen);
+    window.blackStreamDesktop?.toggleAlwaysOnTopOverlay?.(nextOpen);
+  }, []);
   const [pendingBroadcastRequest, setPendingBroadcastRequest] = useState<{
     mode: StreamMode;
     autoStart: boolean;
     nonce: number;
+    silentDesktopStart?: boolean;
+    sourceId?: string | null;
+    sourceName?: string | null;
+    sourceKind?: 'window' | 'screen' | null;
+    processHint?: string | null;
+    shareAudio?: boolean;
   } | null>(null);
   const broadcastRequestSeqRef = useRef(0);
   const watchHandlersRef = useRef<Partial<Record<ShortcutActionId, () => void>>>(
@@ -706,6 +902,18 @@ function MainBlackStreamApp() {
       .then((joined) => {
         if (cancelled) return;
         setGuestSessionVersion((v) => v + 1);
+        const nextWatchSessionId = `watch-${++watchSessionSeqRef.current}`;
+        setSimultaneousState((prev) => {
+          const opened = openWatchSession(prev, {
+            roomName: joined.stream.roomName,
+            prejoined: joined,
+            streamMode: 'guest-private',
+            accountUserId: userRef.current?.id ?? null,
+            sessionId: nextWatchSessionId,
+          });
+          simultaneousStateRef.current = opened.state;
+          return opened.state;
+        });
         setRoute({
           view: 'watch',
           roomName: joined.stream.roomName,
@@ -798,9 +1006,50 @@ function MainBlackStreamApp() {
       setStoredHardwareModeLocal(ps.hwMode);
     }
     if (ps.shortcutMap) {
-      const normalizedMap = sanitizeShortcutMap(ps.shortcutMap);
-      setShortcutMap(normalizedMap);
-      saveShortcutMap(normalizedMap);
+      if (isElectronDesktopEnvironment()) {
+        // Keep Desktop Player shortcuts (Mini Tela F9, Mini Black F10, and unassigned Player controls)
+        // isolated from older Web account snapshots that still carry P/M/F defaults.
+        let hasLocalDesktopShortcuts = false;
+        try {
+          hasLocalDesktopShortcuts = Boolean(
+            localStorage.getItem(SHORTCUT_DESKTOP_STORAGE_KEY),
+          );
+        } catch {
+          hasLocalDesktopShortcuts = false;
+        }
+        if (!hasLocalDesktopShortcuts) {
+          const rawMap = ps.shortcutMap as Record<string, unknown>;
+          const isNewDesktopSchema = Boolean(rawMap.floatingPanelToggle);
+          if (isNewDesktopSchema) {
+            const normalizedMap = sanitizeShortcutMap(ps.shortcutMap, {
+              isDesktop: true,
+            });
+            setShortcutMap(normalizedMap);
+            saveShortcutMap(normalizedMap, { isDesktop: true });
+          } else {
+            const desktopDefaults = createDefaultShortcutMap({ isDesktop: true });
+            const parsedCloud = sanitizeShortcutMap(ps.shortcutMap, {
+              isDesktop: true,
+            });
+            const merged: ShortcutMap = {
+              ...parsedCloud,
+              miniBlackToggle: desktopDefaults.miniBlackToggle,
+              floatingPanelToggle: desktopDefaults.floatingPanelToggle,
+              playerPlayPause: desktopDefaults.playerPlayPause,
+              playerMuteToggle: desktopDefaults.playerMuteToggle,
+              playerFullscreenToggle: desktopDefaults.playerFullscreenToggle,
+            };
+            setShortcutMap(merged);
+            saveShortcutMap(merged, { isDesktop: true });
+          }
+        }
+      } else {
+        const normalizedMap = sanitizeShortcutMap(ps.shortcutMap, {
+          isDesktop: false,
+        });
+        setShortcutMap(normalizedMap);
+        saveShortcutMap(normalizedMap, { isDesktop: false });
+      }
     }
   }, []);
 
@@ -809,6 +1058,23 @@ function MainBlackStreamApp() {
 
     const hydrateAuthenticatedUser = (me: PublicUser) => {
       if (!active) return;
+      const previousUserId = userRef.current?.id ?? null;
+      if (previousUserId && previousUserId !== me.id) {
+        const transitioned = transitionAccountSessions(
+          simultaneousStateRef.current,
+          previousUserId,
+          me.id,
+        );
+        if (transitioned.terminatedPublish) {
+          isBroadcastLiveRef.current = false;
+          setIsBroadcastLive(false);
+          window.blackStreamDesktop?.setDesktopLiveState?.(false);
+        }
+        if (transitioned.terminatedPublish || transitioned.terminatedWatch) {
+          simultaneousStateRef.current = transitioned.state;
+          setSimultaneousState(transitioned.state);
+        }
+      }
       void syncSupabaseBackendSession();
       applyAccountPlayerSettings(me);
       const serverPrefs = migrateUserPreferences(
@@ -957,6 +1223,25 @@ function MainBlackStreamApp() {
       },
       onSignedOut: () => {
         if (!active) return;
+        const previousId = userRef.current?.id ?? null;
+        if (previousId) {
+          const transitioned = transitionAccountSessions(
+            simultaneousStateRef.current,
+            previousId,
+            null,
+          );
+          if (transitioned.terminatedPublish) {
+            isBroadcastLiveRef.current = false;
+            setIsBroadcastLive(false);
+            window.blackStreamDesktop?.setDesktopLiveState?.(false);
+          }
+          if (transitioned.terminatedPublish || transitioned.terminatedWatch) {
+            simultaneousStateRef.current = transitioned.state;
+            setSimultaneousState(transitioned.state);
+            setRoute({ view: 'home' });
+            setActiveShellTab('home');
+          }
+        }
         void clearSupabaseBackendSession();
         clearAccountThemeCache();
         clearSignedUrlCache();
@@ -1060,11 +1345,22 @@ function MainBlackStreamApp() {
   // keeping the initial Home/Streams/Personalization/Profile bundle ~1.07 MB lighter and skipping startup WebGL/WebCodecs work.
   useEffect(() => {
     if (hwProbeTriggeredRef.current) return undefined;
-    if (route.view === 'broadcast' || route.view === 'settings' || settingsOpen) {
+    if (
+      simultaneousState.publish.mounted ||
+      route.view === 'broadcast' ||
+      activeShellTab === 'settings' ||
+      settingsOpen
+    ) {
       void refreshHardwareCapabilities();
     }
     return undefined;
-  }, [route.view, settingsOpen, refreshHardwareCapabilities]);
+  }, [
+    simultaneousState.publish.mounted,
+    route.view,
+    activeShellTab,
+    settingsOpen,
+    refreshHardwareCapabilities,
+  ]);
 
   // Pause decorative background animations when the browser tab is hidden
   useEffect(() => {
@@ -1085,7 +1381,7 @@ function MainBlackStreamApp() {
   // Give WebRTC video decode/encode full GPU headroom by pausing ambient waves during live video
   useEffect(() => {
     const videoActive =
-      route.view === 'watch' || (route.view === 'broadcast' && isBroadcastLive);
+      Boolean(simultaneousState.watch) || isBroadcastLive;
     document.documentElement.setAttribute(
       'data-bs-video-active',
       videoActive ? 'true' : 'false',
@@ -1093,7 +1389,7 @@ function MainBlackStreamApp() {
     return () => {
       document.documentElement.removeAttribute('data-bs-video-active');
     };
-  }, [route.view, isBroadcastLive]);
+  }, [simultaneousState.watch, isBroadcastLive]);
 
   useEffect(() => {
     return () => {
@@ -1184,10 +1480,17 @@ function MainBlackStreamApp() {
         case 'presence:update':
           setPresenceUpdates((prev) => {
             const existing = prev[event.userId];
+            const nextLastSeen =
+              event.lastSeenAt !== undefined
+                ? event.lastSeenAt
+                : event.isOnline
+                  ? Date.now()
+                  : null;
             if (
               existing &&
               existing.presenceStatus === event.presenceStatus &&
-              existing.isOnline === event.isOnline
+              existing.isOnline === event.isOnline &&
+              existing.lastSeenAt === nextLastSeen
             ) {
               return prev;
             }
@@ -1196,6 +1499,7 @@ function MainBlackStreamApp() {
               [event.userId]: {
                 presenceStatus: event.presenceStatus,
                 isOnline: event.isOnline,
+                lastSeenAt: nextLastSeen,
               },
             };
           });
@@ -1293,6 +1597,75 @@ function MainBlackStreamApp() {
 
   useRealtimeConnection(user, handleRealtimeEvent);
 
+  // Lightweight presence heartbeat (every 3.5 min + startup + stream confirmation +
+  // resume/reconnect). Skips unnecessary writes when invisible or showActivityStatus=false,
+  // and never marks the user offline on a single transient failure.
+  const activeUserId = user?.id ?? null;
+  useEffect(() => {
+    if (!activeUserId) return undefined;
+
+    const controller = createPresenceHeartbeatController({
+      sendBeat: (ctx) =>
+        sendPresenceHeartbeat({
+          activityState: ctx.activityState,
+          reason: ctx.reason,
+        }),
+      canSend: () => {
+        const current = userRef.current;
+        if (!current || current.id !== activeUserId) return false;
+        if (current.presenceStatus === 'invisible') return false;
+        if (current.privacy && current.privacy.showActivityStatus === false) {
+          return false;
+        }
+        return true;
+      },
+      isNetworkOnline: () =>
+        typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+      getActivityState: () => {
+        if (isBroadcastLiveRef.current) return 'streaming';
+        if (
+          typeof document !== 'undefined' &&
+          document.visibilityState === 'visible'
+        ) {
+          return 'active';
+        }
+        return 'background';
+      },
+    });
+
+    controller.start();
+
+    const unregisterExternal = registerPresenceHeartbeatListener(
+      (reason, opts) => {
+        void controller.trigger(reason, opts);
+      },
+    );
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void controller.trigger('resume');
+      }
+    };
+    const handleFocus = () => {
+      void controller.trigger('resume');
+    };
+    const handleOnline = () => {
+      void controller.trigger('reconnect', { force: true });
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      unregisterExternal();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+      controller.stop();
+    };
+  }, [activeUserId]);
+
   // Verify exclusive owner/admin permission against backend whenever user changes
   useEffect(() => {
     let active = true;
@@ -1342,7 +1715,35 @@ function MainBlackStreamApp() {
 
   useEffect(() => {
     function handlePopState() {
-      setRoute(getInitialRoute());
+      const next = getInitialRoute();
+      setRoute(next);
+      if (next.view === 'broadcast') {
+        setSimultaneousState((prev) => {
+          const updated = openPublishWorkspace(prev, userRef.current?.id ?? null);
+          simultaneousStateRef.current = updated;
+          return updated;
+        });
+      } else if (next.view === 'watch') {
+        const nextWatchSessionId = `watch-${++watchSessionSeqRef.current}`;
+        setSimultaneousState((prev) => {
+          const opened = openWatchSession(prev, {
+            roomName: next.roomName,
+            streamMode: next.streamMode,
+            prejoined: next.prejoined,
+            accountUserId: userRef.current?.id ?? null,
+            sessionId: nextWatchSessionId,
+          });
+          simultaneousStateRef.current = opened.state;
+          return opened.state;
+        });
+      } else {
+        setActiveShellTab(next.view);
+        setSimultaneousState((prev) => {
+          const updated = showShellSurface(prev);
+          simultaneousStateRef.current = updated;
+          return updated;
+        });
+      }
     }
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -1412,30 +1813,63 @@ function MainBlackStreamApp() {
     };
   }, [shortcutMap, isTypingInEditable]);
 
-  const navigateTo = useCallback((next: ActiveRoute) => {
-    setRoute(next);
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.delete('watch');
-      url.searchParams.delete('broadcast');
-      url.searchParams.delete('tab');
-      if (next.view === 'watch') {
-        url.searchParams.set('watch', next.roomName);
-      } else if (next.view === 'broadcast') {
-        url.searchParams.set('broadcast', '1');
-      } else if (
-        next.view === 'streams' ||
-        next.view === 'personalization' ||
-        next.view === 'account' ||
-        next.view === 'settings'
-      ) {
-        url.searchParams.set('tab', next.view);
+  const navigateTo = useCallback(
+    (next: ActiveRoute) => {
+      if (next.view === 'broadcast') {
+        setSimultaneousState((prev) => {
+          const updated = openPublishWorkspace(prev, userRef.current?.id ?? null);
+          simultaneousStateRef.current = updated;
+          return updated;
+        });
+      } else if (next.view === 'watch') {
+        const nextWatchSessionId = `watch-${++watchSessionSeqRef.current}`;
+        const opened = openWatchSession(simultaneousStateRef.current, {
+          roomName: next.roomName,
+          streamMode: next.streamMode,
+          prejoined: next.prejoined,
+          accountUserId: userRef.current?.id ?? null,
+          sessionId: nextWatchSessionId,
+        });
+        if (opened.blockedReason === 'self-broadcast') {
+          showToast('Você já está transmitindo esta sala.');
+          return;
+        }
+        simultaneousStateRef.current = opened.state;
+        setSimultaneousState(opened.state);
+      } else {
+        setActiveShellTab(next.view);
+        setSimultaneousState((prev) => {
+          const updated = showShellSurface(prev);
+          simultaneousStateRef.current = updated;
+          return updated;
+        });
       }
-      window.history.pushState({}, '', url.toString());
-    } catch {
-      // ignore
-    }
-  }, []);
+
+      setRoute(next);
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('watch');
+        url.searchParams.delete('broadcast');
+        url.searchParams.delete('tab');
+        if (next.view === 'watch') {
+          url.searchParams.set('watch', next.roomName);
+        } else if (next.view === 'broadcast') {
+          url.searchParams.set('broadcast', '1');
+        } else if (
+          next.view === 'streams' ||
+          next.view === 'personalization' ||
+          next.view === 'account' ||
+          next.view === 'settings'
+        ) {
+          url.searchParams.set('tab', next.view);
+        }
+        window.history.pushState({}, '', url.toString());
+      } catch {
+        // ignore
+      }
+    },
+    [showToast],
+  );
 
   function handleChangeHwMode(nextMode: HardwareAccelerationMode) {
     setHwMode(nextMode);
@@ -1446,43 +1880,18 @@ function MainBlackStreamApp() {
   }
 
   function handleChangeShortcutMap(next: ShortcutMap) {
+    const isDesktop = isElectronDesktopEnvironment();
     setShortcutMap(next);
-    saveShortcutMap(next);
-    if (userRef.current) {
+    saveShortcutMap(next, { isDesktop });
+    if (userRef.current && !isDesktop) {
       void saveAccountPlayerSettings({ shortcutMap: next }).catch(() => null);
     }
   }
 
   function handleResetAllShortcuts() {
-    const defaults = createDefaultShortcutMap();
+    const isDesktop = isElectronDesktopEnvironment();
+    const defaults = createDefaultShortcutMap({ isDesktop });
     handleChangeShortcutMap(defaults);
-  }
-
-  function handleChangeOverlayHotkey(next: OverlayHotkeyConfig) {
-    const res = updateShortcutInMap(shortcutMap, 'floatingPanelToggle', {
-      ...next,
-      enabled: true,
-    });
-    if (res.ok) {
-      handleChangeShortcutMap(res.map);
-    }
-  }
-
-  function handleChangeMiniBlackHotkey(next: OverlayHotkeyConfig) {
-    const res = updateShortcutInMap(shortcutMap, 'miniBlackToggle', {
-      ...next,
-      enabled: true,
-    });
-    if (res.ok) {
-      handleChangeShortcutMap(res.map);
-    }
-  }
-
-  function handleResetMiniBlackHotkey() {
-    const res = resetSingleShortcutInMap(shortcutMap, 'miniBlackToggle');
-    if (res.ok) {
-      handleChangeShortcutMap(res.map);
-    }
   }
 
   function handleChangeBlackBoostConfig(next: BlackBoostConfig) {
@@ -1656,9 +2065,9 @@ function MainBlackStreamApp() {
 
   const dispatchShortcutAction = useCallback(
     (actionId: ShortcutActionId) => {
-      const currentRoute = routeRef.current;
+      const currentSim = simultaneousStateRef.current;
 
-      // Navigation actions
+      // Navigation actions — allowed even while broadcasting or watching (sessions stay alive)
       if (
         actionId === 'navHome' ||
         actionId === 'navStreams' ||
@@ -1666,12 +2075,6 @@ function MainBlackStreamApp() {
         actionId === 'navAccount' ||
         actionId === 'navSettings'
       ) {
-        if (currentRoute.view === 'broadcast' && isBroadcastLiveRef.current) {
-          showToast(
-            'Encerre a transmissão atual antes de sair desta tela.',
-          );
-          return;
-        }
         const tabMap: Record<
           'navHome' | 'navStreams' | 'navPersonalization' | 'navAccount' | 'navSettings',
           SidebarTab
@@ -1691,62 +2094,10 @@ function MainBlackStreamApp() {
         return;
       }
 
-      // Accessibility actions
-      if (actionId === 'uiDensityToggle') {
-        const nextDensity =
-          preferencesRef.current.uiDensity === 'compact'
-            ? 'comfortable'
-            : 'compact';
-        handleUpdatePreferences({ uiDensity: nextDensity });
-        showToast(
-          `Densidade visual: ${nextDensity === 'compact' ? 'Compacta' : 'Confortável'}`,
-        );
-        return;
-      }
-
-      if (actionId === 'reducedMotionToggle') {
-        const currentVisual = preferencesRef.current.visualTheme;
-        const currentlyReduced =
-          !currentVisual.animationsEnabled ||
-          currentVisual.motionLevel === 'off';
-        handleUpdatePreferences({
-          visualTheme: {
-            ...currentVisual,
-            animationsEnabled: currentlyReduced,
-            motionLevel: currentlyReduced ? 'dynamic' : 'off',
-          },
-        });
-        showToast(
-          currentlyReduced
-            ? 'Animações visuais reativadas'
-            : 'Movimento reduzido ativado',
-        );
-        return;
-      }
-
-      // Broadcast & Desktop F10 Mini Panel actions
-      const desktopCaps = getPlatformCapabilities();
-      if (actionId === 'floatingPanelToggle') {
-        if (!desktopCaps.supportsGlobalF10MiniPanel) {
-          return;
-        }
-        if (currentRoute.view === 'watch') {
-          watchHandlersRef.current.miniBlackToggle?.();
-          return;
-        }
-      }
-
-      if (
-        actionId === 'floatingPanelToggle' ||
-        actionId === 'broadcastPanelToggle' ||
-        actionId === 'broadcastStart' ||
-        actionId === 'broadcastStopRequest' ||
-        actionId === 'broadcastSelectSource' ||
-        actionId === 'broadcastSwitchSource' ||
-        actionId === 'broadcastAudioToggle'
-      ) {
-        if (currentRoute.view !== 'broadcast') {
-          if (actionId === 'broadcastStart' || actionId === 'broadcastPanelToggle') {
+      // Broadcast actions
+      if (actionId === 'broadcastStart' || actionId === 'broadcastStopRequest') {
+        if (!currentSim.publish.mounted) {
+          if (actionId === 'broadcastStart') {
             navigateTo({ view: 'broadcast' });
           }
           return;
@@ -1755,12 +2106,47 @@ function MainBlackStreamApp() {
         return;
       }
 
-      // Watch / Player & Scale actions
-      if (currentRoute.view === 'watch') {
+      // Desktop-only: Mini Black (F10) broadcast control overlay window
+      if (actionId === 'floatingPanelToggle') {
+        if (!getPlatformCapabilities().supportsGlobalF10MiniPanel) {
+          return;
+        }
+        const now = Date.now();
+        if (now - (lastDesktopWindowShortcutAtRef.current.floatingPanelToggle ?? 0) < 160) {
+          return;
+        }
+        lastDesktopWindowShortcutAtRef.current.floatingPanelToggle = now;
+        handleToggleDesktopMiniBlackControl();
+        return;
+      }
+
+      // Desktop-only: Mini Tela (F9) independent friends watch window
+      if (actionId === 'miniBlackToggle') {
+        if (!getPlatformCapabilities().supportsMiniBlack) {
+          return;
+        }
+        const now = Date.now();
+        if (now - (lastDesktopWindowShortcutAtRef.current.miniBlackToggle ?? 0) < 160) {
+          return;
+        }
+        lastDesktopWindowShortcutAtRef.current.miniBlackToggle = now;
+        if (window.blackStreamDesktop?.toggleElectronMiniBlack) {
+          handleToggleDesktopMiniBlack();
+        } else if (currentSim.watch) {
+          watchHandlersRef.current.miniBlackToggle?.();
+        }
+        return;
+      }
+
+      if (currentSim.watch) {
         watchHandlersRef.current[actionId]?.();
       }
     },
-    [handleUpdatePreferences, navigateTo, showToast],
+    [
+      navigateTo,
+      handleToggleDesktopMiniBlack,
+      handleToggleDesktopMiniBlackControl,
+    ],
   );
 
   // Listen to Electron OS-global shortcut triggers
@@ -1781,10 +2167,15 @@ function MainBlackStreamApp() {
     const handleWindowKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       const editing = isEditableKeyboardTarget(e.target);
-      const matches = findMatchingShortcutsInMap(e, shortcutMapRef.current);
+      const desktopCaps = getPlatformCapabilities();
+      const matches = findMatchingShortcutsInMap(
+        e,
+        shortcutMapRef.current,
+        undefined,
+        { includeDesktopOnly: desktopCaps.supportsMiniBlack },
+      );
       if (matches.length === 0) return;
 
-      const desktopCaps = getPlatformCapabilities();
       const hasDesktopGlobalBridge = Boolean(
         desktopCaps.isDesktop && window.blackStreamDesktop?.syncGlobalShortcuts,
       );
@@ -1850,11 +2241,121 @@ function MainBlackStreamApp() {
     }
   }, [user?.id]);
 
-  // Keep Electron Overlay HUD synchronized even when idle or outside BroadcastView
+  // Keep Mini Black (F10) overlay visibility state synced with Electron main process
+  useEffect(() => {
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.onOverlayVisibilityChanged) return undefined;
+    return bridge.onOverlayVisibilityChanged((visible) => {
+      desktopOverlayOpenRef.current = Boolean(visible);
+      setDesktopOverlayOpen(Boolean(visible));
+    });
+  }, []);
+
+  const triggerSilentDesktopBroadcastStart = useCallback(
+    (rawPayload?: unknown) => {
+      if (isBroadcastLiveRef.current) return;
+      const payloadObj =
+        rawPayload && typeof rawPayload === 'object'
+          ? (rawPayload as {
+              mode?: unknown;
+              sourceId?: unknown;
+              sourceName?: unknown;
+              sourceKind?: unknown;
+              processHint?: unknown;
+              shareAudio?: unknown;
+            })
+          : {};
+      const requestedMode: StreamMode =
+        payloadObj.mode === 'friends' && userRef.current
+          ? 'friends'
+          : payloadObj.mode === 'guest-private'
+            ? 'guest-private'
+            : userRef.current
+              ? desktopOverlayMode
+              : 'guest-private';
+      desktopOverlayModeTouchedRef.current = true;
+      setDesktopOverlayMode(requestedMode);
+
+      const explicitSourceId =
+        typeof payloadObj.sourceId === 'string' && payloadObj.sourceId.trim()
+          ? payloadObj.sourceId.trim()
+          : desktopOverlaySelectedSourceRef.current?.id ?? null;
+      const explicitSourceName =
+        typeof payloadObj.sourceName === 'string' &&
+        payloadObj.sourceName.trim()
+          ? payloadObj.sourceName.trim()
+          : desktopOverlaySelectedSourceRef.current?.name ?? null;
+      const explicitSourceKind: 'window' | 'screen' | null =
+        payloadObj.sourceKind === 'window'
+          ? 'window'
+          : payloadObj.sourceKind === 'screen'
+            ? 'screen'
+            : desktopOverlaySelectedSourceRef.current?.kind ?? null;
+      const explicitProcessHint =
+        typeof payloadObj.processHint === 'string'
+          ? payloadObj.processHint
+          : desktopOverlaySelectedSourceRef.current?.processHint ?? null;
+      const shareAudio =
+        typeof payloadObj.shareAudio === 'boolean'
+          ? payloadObj.shareAudio
+          : desktopOverlayShareAudioRef.current;
+
+      if (explicitSourceId && explicitSourceName && explicitSourceKind) {
+        const nextSrc = {
+          id: explicitSourceId,
+          name: explicitSourceName,
+          kind: explicitSourceKind,
+          processHint: explicitProcessHint,
+        };
+        setDesktopOverlaySelectedSource(nextSrc);
+        desktopOverlaySelectedSourceRef.current = nextSrc;
+      }
+      setDesktopOverlayShareAudio(shareAudio);
+      desktopOverlayShareAudioRef.current = shareAudio;
+
+      const nextNonce = ++broadcastRequestSeqRef.current;
+      setPendingBroadcastRequest({
+        mode: requestedMode,
+        autoStart: true,
+        nonce: nextNonce,
+        silentDesktopStart: true,
+        sourceId: explicitSourceId,
+        sourceName: explicitSourceName,
+        sourceKind: explicitSourceKind,
+        processHint: explicitProcessHint,
+        shareAudio,
+      });
+
+      // Mount the single shared BroadcastView silently without switching visibleSurface
+      // or forcing the main Electron window open/focused.
+      setSimultaneousState((prev) => {
+        if (prev.publish.mounted) return prev;
+        const updated: SimultaneousSessionsState = {
+          ...prev,
+          publish: {
+            ...prev.publish,
+            mounted: true,
+            streamMode: requestedMode,
+            accountUserId: prev.publish.isLive
+              ? prev.publish.accountUserId
+              : (userRef.current?.id ?? null),
+          },
+        };
+        simultaneousStateRef.current = updated;
+        return updated;
+      });
+    },
+    [desktopOverlayMode],
+  );
+
+  // Keep Electron Mini Black (F10) HUD synchronized even when BroadcastView is not mounted
   useEffect(() => {
     const bridge = window.blackStreamDesktop;
     if (!bridge?.updateElectronOverlayState) return;
-    if (route.view === 'broadcast' && isBroadcastLive) return;
+    if (isBroadcastLive || simultaneousState.publish.mounted) return;
+    const hotkeyLabel = shortcutMap.floatingPanelToggle.enabled
+      ? shortcutMap.floatingPanelToggle.label
+      : '';
     bridge.updateElectronOverlayState({
       live: false,
       connecting: false,
@@ -1862,31 +2363,51 @@ function MainBlackStreamApp() {
       userName: user?.name ?? null,
       selectedMode: desktopOverlayMode,
       activeMode: desktopOverlayMode,
+      quality: desktopOverlayQuality,
+      supportedQualities: ['480p', '720p', '1080p', '1440p', '2160p'],
+      fps: desktopOverlayFps,
+      supportedFps: [30, 60, 90, 120],
+      manualBitrateMbps: desktopOverlayManualBitrateMbps,
+      autoBitrateBps: getBitrateForPreset(
+        desktopOverlayQuality,
+        desktopOverlayFps,
+      ),
+      minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
+      maxManualBitrateMbps: MAX_DESKTOP_MANUAL_BITRATE_MBPS,
+      currentBitrateBps: null,
+      audioBitrateKbps: desktopOverlayAudioBitrateKbps,
+      selectedSourceId: desktopOverlaySelectedSource?.id ?? null,
+      selectedSourceName: desktopOverlaySelectedSource?.name ?? null,
+      selectedSourceKind: desktopOverlaySelectedSource?.kind ?? null,
+      shareAudio: desktopOverlayShareAudio,
       inviteCode: null,
       viewerCount: 0,
-      hotkeyLabel: shortcutMap.floatingPanelToggle.label,
+      hotkeyLabel,
     });
   }, [
-    route.view,
     isBroadcastLive,
+    simultaneousState.publish.mounted,
     user?.id,
     user?.name,
     desktopOverlayMode,
+    desktopOverlayQuality,
+    desktopOverlayFps,
+    desktopOverlayManualBitrateMbps,
+    desktopOverlayAudioBitrateKbps,
+    desktopOverlaySelectedSource,
+    desktopOverlayShareAudio,
+    shortcutMap.floatingPanelToggle.enabled,
     shortcutMap.floatingPanelToggle.label,
   ]);
 
-  // Handle commands from Windows System Tray & Electron Overlay Mini Panel even when BroadcastView is not mounted
+  // Handle commands from Windows System Tray & Electron Mini Black (F10) even when BroadcastView is not mounted
   useEffect(() => {
     const bridge = window.blackStreamDesktop;
     const disposeShell = bridge?.onDesktopShellCommand?.((cmd) => {
       if (!cmd || typeof cmd.type !== 'string') return;
       if (cmd.type === 'navigate' && typeof cmd.view === 'string') {
-        if (isBroadcastLiveRef.current && cmd.view !== 'broadcast') {
-          if (cmd.view === 'settings') {
-            setSettingsOpen(true);
-            return;
-          }
-          showToast('Transmissão ao vivo ativa. Encerre a live antes de mudar de tela.');
+        if (cmd.view === 'settings' && isBroadcastLiveRef.current) {
+          setSettingsOpen(true);
           return;
         }
         if (
@@ -1918,6 +2439,39 @@ function MainBlackStreamApp() {
       }
     });
 
+    const parseSourceCmd = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return null;
+      const obj = raw as {
+        sourceId?: unknown;
+        id?: unknown;
+        sourceName?: unknown;
+        name?: unknown;
+        sourceKind?: unknown;
+        kind?: unknown;
+        processHint?: unknown;
+      };
+      const id =
+        typeof obj.sourceId === 'string' && obj.sourceId.trim()
+          ? obj.sourceId.trim()
+          : typeof obj.id === 'string' && obj.id.trim()
+            ? obj.id.trim()
+            : '';
+      if (!id) return null;
+      const name =
+        typeof obj.sourceName === 'string' && obj.sourceName.trim()
+          ? obj.sourceName.trim()
+          : typeof obj.name === 'string' && obj.name.trim()
+            ? obj.name.trim()
+            : 'Tela principal';
+      const kind: 'window' | 'screen' =
+        obj.sourceKind === 'window' || obj.kind === 'window'
+          ? 'window'
+          : 'screen';
+      const processHint =
+        typeof obj.processHint === 'string' ? obj.processHint : null;
+      return { id, name, kind, processHint };
+    };
+
     const disposeOverlay = bridge?.onElectronOverlayCommand?.((cmd) => {
       if (!cmd || typeof cmd.type !== 'string') return;
       if (cmd.type === 'set-broadcast-mode') {
@@ -1925,25 +2479,78 @@ function MainBlackStreamApp() {
           cmd.payload === 'friends' ? 'friends' : 'guest-private';
         desktopOverlayModeTouchedRef.current = true;
         setDesktopOverlayMode(nextMode);
+      } else if (cmd.type === 'set-quality') {
+        const rawQuality = cmd.payload;
+        if (
+          rawQuality === '480p' ||
+          rawQuality === '720p' ||
+          rawQuality === '1080p' ||
+          rawQuality === '1440p' ||
+          rawQuality === '2160p'
+        ) {
+          setDesktopOverlayQuality(rawQuality);
+          if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
+            const currentProf = loadDesktopPerformanceProfile();
+            saveDesktopPerformanceProfile({
+              ...currentProf,
+              quality: rawQuality,
+            });
+          }
+        }
+      } else if (cmd.type === 'set-fps') {
+        const rawFps = Number(cmd.payload);
+        if (
+          rawFps === 30 ||
+          rawFps === 60 ||
+          rawFps === 90 ||
+          rawFps === 120
+        ) {
+          setDesktopOverlayFps(rawFps);
+          if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
+            const currentProf = loadDesktopPerformanceProfile();
+            saveDesktopPerformanceProfile({
+              ...currentProf,
+              fps: rawFps,
+            });
+          }
+        }
+      } else if (cmd.type === 'set-bitrate') {
+        const nextManual =
+          cmd.payload === null || cmd.payload === undefined
+            ? null
+            : typeof cmd.payload === 'number' && Number.isFinite(cmd.payload)
+              ? Math.min(
+                  MAX_DESKTOP_MANUAL_BITRATE_MBPS,
+                  Math.max(MIN_MANUAL_BITRATE_MBPS, Math.round(cmd.payload)),
+                )
+              : null;
+        setDesktopOverlayManualBitrateMbps(nextManual);
+        if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
+          const currentProf = loadDesktopPerformanceProfile();
+          saveDesktopPerformanceProfile({
+            ...currentProf,
+            bitrateMode: nextManual === null ? 'auto' : 'manual',
+            manualBitrateMbps:
+              nextManual !== null ? nextManual : currentProf.manualBitrateMbps,
+          });
+        }
+      } else if (cmd.type === 'set-audio-bitrate') {
+        const cleanAudio = saveDesktopAudioBitrateKbps(
+          sanitizeDesktopAudioBitrateKbps(cmd.payload),
+        );
+        setDesktopOverlayAudioBitrateKbps(cleanAudio);
+      } else if (cmd.type === 'set-share-audio') {
+        const nextShare = Boolean(cmd.payload);
+        setDesktopOverlayShareAudio(nextShare);
+        desktopOverlayShareAudioRef.current = nextShare;
+      } else if (cmd.type === 'set-source') {
+        const src = parseSourceCmd(cmd.payload);
+        if (src) {
+          setDesktopOverlaySelectedSource(src);
+          desktopOverlaySelectedSourceRef.current = src;
+        }
       } else if (cmd.type === 'start-stream') {
-        if (isBroadcastLiveRef.current) return;
-        const payloadObj =
-          cmd.payload && typeof cmd.payload === 'object'
-            ? (cmd.payload as { mode?: unknown })
-            : {};
-        const requestedMode: StreamMode =
-          payloadObj.mode === 'friends' && userRef.current
-            ? 'friends'
-            : 'guest-private';
-        desktopOverlayModeTouchedRef.current = true;
-        setDesktopOverlayMode(requestedMode);
-        const nextNonce = ++broadcastRequestSeqRef.current;
-        setPendingBroadcastRequest({
-          mode: requestedMode,
-          autoStart: true,
-          nonce: nextNonce,
-        });
-        navigateTo({ view: 'broadcast' });
+        triggerSilentDesktopBroadcastStart(cmd.payload);
       } else if (cmd.type === 'open-settings') {
         if (isBroadcastLiveRef.current) {
           setSettingsOpen(true);
@@ -1951,11 +2558,7 @@ function MainBlackStreamApp() {
           navigateTo({ view: 'settings' });
         }
       } else if (cmd.type === 'open-account') {
-        if (isBroadcastLiveRef.current) {
-          showToast('Encerre a transmissão atual para gerenciar sua conta.');
-        } else {
-          navigateTo({ view: 'account' });
-        }
+        navigateTo({ view: 'account' });
       }
     });
 
@@ -1963,7 +2566,388 @@ function MainBlackStreamApp() {
       disposeShell?.();
       disposeOverlay?.();
     };
-  }, [desktopOverlayMode, navigateTo, showToast]);
+  }, [desktopOverlayMode, navigateTo, triggerSilentDesktopBroadcastStart]);
+
+  // Desktop-only: independent Mini Tela (F9) window state & command channel
+  useEffect(() => {
+    if (!getPlatformCapabilities().supportsMiniBlack) return undefined;
+    const bridge = window.blackStreamDesktop;
+    const disposeWindowState = bridge?.onElectronMiniBlackWindowState?.(
+      (winState) => {
+        if (!winState) return;
+        if (
+          winState.windowMode === 'compact' ||
+          winState.windowMode === 'expanded' ||
+          winState.windowMode === 'fullscreen'
+        ) {
+          setDesktopMiniBlackWindowMode(winState.windowMode);
+        }
+        if (
+          winState.bounds &&
+          winState.bounds.width > 0 &&
+          winState.bounds.height > 0
+        ) {
+          const nextScale =
+            typeof winState.scaleFactor === 'number' &&
+            Number.isFinite(winState.scaleFactor) &&
+            winState.scaleFactor > 0
+              ? winState.scaleFactor
+              : 1;
+          setDesktopMiniBlackViewport((prev) => {
+            if (
+              prev &&
+              prev.width === winState.bounds!.width &&
+              prev.height === winState.bounds!.height &&
+              prev.scaleFactor === nextScale
+            ) {
+              return prev;
+            }
+            return {
+              width: winState.bounds!.width,
+              height: winState.bounds!.height,
+              scaleFactor: nextScale,
+            };
+          });
+        }
+        if (winState.visible === false && desktopMiniBlackOpenRef.current) {
+          desktopMiniBlackOpenRef.current = false;
+          setDesktopMiniBlackOpen(false);
+        }
+      },
+    );
+
+    const disposeCommands = bridge?.onElectronMiniBlackCommand?.((cmd) => {
+      if (!cmd || typeof cmd.type !== 'string') return;
+      if (cmd.type === 'close') {
+        desktopMiniBlackOpenRef.current = false;
+        setDesktopMiniBlackOpen(false);
+        setDesktopMiniBlackNotice(null);
+      } else if (cmd.type === 'return-focus' || cmd.type === 'open-main-app') {
+        handleReturnFromDesktopMiniBlack();
+      } else if (cmd.type === 'open-account') {
+        navigateTo({ view: 'account' });
+      } else if (cmd.type === 'open-settings') {
+        if (isBroadcastLiveRef.current) {
+          setSettingsOpen(true);
+        } else {
+          navigateTo({ view: 'settings' });
+        }
+      } else if (cmd.type === 'set-tab') {
+        const nextTab: MiniBlackActiveTab =
+          cmd.payload === 'broadcast'
+            ? 'broadcast'
+            : cmd.payload === 'watch'
+              ? 'watch'
+              : 'player';
+        setDesktopMiniBlackTab(nextTab);
+        if (nextTab === 'watch') {
+          refreshMiniBlackFriendsSnapshot();
+        }
+      } else if (cmd.type === 'refresh-directory') {
+        refreshMiniBlackFriendsSnapshot();
+      } else if (cmd.type === 'broadcast-set-mode') {
+        const nextMode: StreamMode =
+          cmd.payload === 'friends' ? 'friends' : 'guest-private';
+        desktopOverlayModeTouchedRef.current = true;
+        setDesktopOverlayMode(nextMode);
+      } else if (cmd.type === 'broadcast-set-quality') {
+        const rawQuality = cmd.payload;
+        if (
+          rawQuality === '480p' ||
+          rawQuality === '720p' ||
+          rawQuality === '1080p' ||
+          rawQuality === '1440p' ||
+          rawQuality === '2160p'
+        ) {
+          setDesktopOverlayQuality(rawQuality);
+          if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
+            const currentProf = loadDesktopPerformanceProfile();
+            saveDesktopPerformanceProfile({
+              ...currentProf,
+              quality: rawQuality,
+            });
+          }
+        }
+      } else if (cmd.type === 'broadcast-set-fps') {
+        const rawFps = Number(cmd.payload);
+        if (
+          rawFps === 30 ||
+          rawFps === 60 ||
+          rawFps === 90 ||
+          rawFps === 120
+        ) {
+          setDesktopOverlayFps(rawFps);
+          if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
+            const currentProf = loadDesktopPerformanceProfile();
+            saveDesktopPerformanceProfile({
+              ...currentProf,
+              fps: rawFps,
+            });
+          }
+        }
+      } else if (cmd.type === 'broadcast-set-bitrate') {
+        const nextManual =
+          cmd.payload === null || cmd.payload === undefined
+            ? null
+            : typeof cmd.payload === 'number' && Number.isFinite(cmd.payload)
+              ? Math.min(
+                  MAX_DESKTOP_MANUAL_BITRATE_MBPS,
+                  Math.max(MIN_MANUAL_BITRATE_MBPS, Math.round(cmd.payload)),
+                )
+              : null;
+        setDesktopOverlayManualBitrateMbps(nextManual);
+        if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
+          const currentProf = loadDesktopPerformanceProfile();
+          saveDesktopPerformanceProfile({
+            ...currentProf,
+            bitrateMode: nextManual === null ? 'auto' : 'manual',
+            manualBitrateMbps:
+              nextManual !== null ? nextManual : currentProf.manualBitrateMbps,
+          });
+        }
+      } else if (cmd.type === 'broadcast-set-audio-bitrate') {
+        const cleanAudio = saveDesktopAudioBitrateKbps(
+          sanitizeDesktopAudioBitrateKbps(cmd.payload),
+        );
+        setDesktopOverlayAudioBitrateKbps(cleanAudio);
+      } else if (cmd.type === 'broadcast-set-share-audio') {
+        const nextShare = Boolean(cmd.payload);
+        setDesktopOverlayShareAudio(nextShare);
+        desktopOverlayShareAudioRef.current = nextShare;
+      } else if (cmd.type === 'broadcast-set-source') {
+        if (cmd.payload && typeof cmd.payload === 'object') {
+          const obj = cmd.payload as {
+            sourceId?: unknown;
+            id?: unknown;
+            sourceName?: unknown;
+            name?: unknown;
+            sourceKind?: unknown;
+            kind?: unknown;
+            processHint?: unknown;
+          };
+          const id =
+            typeof obj.sourceId === 'string' && obj.sourceId.trim()
+              ? obj.sourceId.trim()
+              : typeof obj.id === 'string' && obj.id.trim()
+                ? obj.id.trim()
+                : '';
+          if (id) {
+            const nextSrc = {
+              id,
+              name:
+                typeof obj.sourceName === 'string' && obj.sourceName.trim()
+                  ? obj.sourceName.trim()
+                  : typeof obj.name === 'string' && obj.name.trim()
+                    ? obj.name.trim()
+                    : 'Tela principal',
+              kind: (obj.sourceKind === 'window' || obj.kind === 'window'
+                ? 'window'
+                : 'screen') as 'window' | 'screen',
+              processHint:
+                typeof obj.processHint === 'string' ? obj.processHint : null,
+            };
+            setDesktopOverlaySelectedSource(nextSrc);
+            desktopOverlaySelectedSourceRef.current = nextSrc;
+          }
+        }
+      } else if (cmd.type === 'broadcast-start') {
+        triggerSilentDesktopBroadcastStart(cmd.payload);
+      } else if (cmd.type === 'watch-stream') {
+        const payload =
+          cmd.payload && typeof cmd.payload === 'object'
+            ? (cmd.payload as { roomName?: unknown; streamMode?: unknown })
+            : {};
+        const targetRoom =
+          typeof payload.roomName === 'string' ? payload.roomName.trim() : '';
+        if (!targetRoom) return;
+        const targetMode: StreamMode =
+          payload.streamMode === 'guest-private' ? 'guest-private' : 'friends';
+        const nextSessionId = `watch-${++watchSessionSeqRef.current}`;
+        const opened = openWatchSession(simultaneousStateRef.current, {
+          roomName: targetRoom,
+          streamMode: targetMode,
+          accountUserId: userRef.current?.id ?? null,
+          sessionId: nextSessionId,
+          preserveVisibleSurface: true,
+        });
+        if (opened.blockedReason === 'self-broadcast') {
+          setDesktopMiniBlackNotice(
+            'Você já está transmitindo esta sala — escolha a transmissão de um amigo.',
+          );
+          return;
+        }
+        simultaneousStateRef.current = opened.state;
+        setSimultaneousState(opened.state);
+        setDesktopMiniBlackNotice(null);
+        setDesktopMiniBlackTab('player');
+      } else if (cmd.type === 'stop-watching') {
+        setWatchMiniBlackSnapshot(null);
+        setDesktopMiniBlackNotice(null);
+        setDesktopMiniBlackTab('watch');
+        setSimultaneousState((prev) => {
+          const updated = closeWatchSession(prev);
+          simultaneousStateRef.current = updated;
+          return updated;
+        });
+      }
+    });
+
+    return () => {
+      disposeWindowState?.();
+      disposeCommands?.();
+    };
+  }, [
+    handleReturnFromDesktopMiniBlack,
+    navigateTo,
+    refreshMiniBlackFriendsSnapshot,
+    triggerSilentDesktopBroadcastStart,
+  ]);
+
+  // Desktop-only: keep independent Mini Tela (F9) window synced with friends directory,
+  // active watch playback state, simultaneous shared broadcast state, and custom shortcuts.
+  useEffect(() => {
+    if (!getPlatformCapabilities().supportsMiniBlack) return;
+    const bridge = window.blackStreamDesktop;
+    if (!bridge?.toggleElectronMiniBlack) return;
+
+    if (!desktopMiniBlackOpen) {
+      if (miniBlackEverOpenedRef.current) {
+        bridge.toggleElectronMiniBlack({ active: false });
+      }
+      return;
+    }
+
+    miniBlackEverOpenedRef.current = true;
+    const watchSession = simultaneousState.watch;
+    const snapshotMatchesWatch =
+      watchSession &&
+      watchMiniBlackSnapshot &&
+      watchMiniBlackSnapshot.roomName === watchSession.roomName
+        ? watchMiniBlackSnapshot
+        : null;
+
+    const effectiveBroadcastSnapshot: ElectronOverlaySyncState =
+      simultaneousState.publish.mounted && broadcastOverlaySnapshot
+        ? broadcastOverlaySnapshot
+        : {
+            live: simultaneousState.publish.isLive,
+            connecting: false,
+            title: simultaneousState.publish.title ?? undefined,
+            isAuthenticated: Boolean(user),
+            userName: user?.name ?? null,
+            selectedMode: desktopOverlayMode,
+            activeMode: desktopOverlayMode,
+            quality: desktopOverlayQuality,
+            supportedQualities: ['480p', '720p', '1080p', '1440p', '2160p'],
+            fps: desktopOverlayFps,
+            supportedFps: [30, 60, 90, 120],
+            manualBitrateMbps: desktopOverlayManualBitrateMbps,
+            autoBitrateBps: getBitrateForPreset(
+              desktopOverlayQuality,
+              desktopOverlayFps,
+            ),
+            minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
+            maxManualBitrateMbps: MAX_DESKTOP_MANUAL_BITRATE_MBPS,
+            currentBitrateBps: null,
+            audioBitrateKbps: desktopOverlayAudioBitrateKbps,
+            selectedSourceId: desktopOverlaySelectedSource?.id ?? null,
+            selectedSourceName: desktopOverlaySelectedSource?.name ?? null,
+            selectedSourceKind: desktopOverlaySelectedSource?.kind ?? null,
+            shareAudio: desktopOverlayShareAudio,
+            inviteCode: null,
+            viewerCount: 0,
+            hotkeyLabel: shortcutMap.floatingPanelToggle.enabled
+              ? shortcutMap.floatingPanelToggle.label
+              : '',
+          };
+
+    const resolvedMiniTab: MiniBlackActiveTab =
+      desktopMiniBlackTab === 'broadcast'
+        ? 'broadcast'
+        : watchSession
+          ? desktopMiniBlackTab
+          : 'watch';
+
+    bridge.toggleElectronMiniBlack({
+      active: true,
+      windowMode: desktopMiniBlackWindowMode,
+      activeTab: resolvedMiniTab,
+      hasWatchSession: Boolean(watchSession),
+      roomName: watchSession?.roomName ?? null,
+      title: snapshotMatchesWatch?.title ?? watchSession?.title ?? 'Mini Tela',
+      hostName:
+        snapshotMatchesWatch?.hostName ?? watchSession?.hostName ?? null,
+      hotkeyLabel: shortcutMap.miniBlackToggle.enabled
+        ? shortcutMap.miniBlackToggle.label
+        : '',
+      miniBlackToggleRegisteredGlobally:
+        desktopRegistrationStatuses.miniBlackToggle?.ok === true,
+      shortcutBindings: {
+        miniBlackToggle: shortcutMap.miniBlackToggle,
+        playerPlayPause: shortcutMap.playerPlayPause,
+        playerMuteToggle: shortcutMap.playerMuteToggle,
+        playerFullscreen: shortcutMap.playerFullscreenToggle,
+      },
+      muted: snapshotMatchesWatch?.muted ?? preferences.viewerStartMuted,
+      volume: snapshotMatchesWatch?.volume ?? 1,
+      localPaused: snapshotMatchesWatch?.localPaused ?? false,
+      canPlaybackAudio: snapshotMatchesWatch?.canPlaybackAudio ?? true,
+      hasAudioTrack: snapshotMatchesWatch?.hasAudioTrack ?? false,
+      selectedQuality: snapshotMatchesWatch?.selectedQuality ?? 'auto',
+      availableQualities: snapshotMatchesWatch?.availableQualities ?? [
+        { value: 'auto', label: 'Automático' },
+      ],
+      resolutionText: snapshotMatchesWatch?.resolutionText ?? '--',
+      fpsText: snapshotMatchesWatch?.fpsText ?? '--',
+      connectionState:
+        snapshotMatchesWatch?.connectionState ??
+        (watchSession ? 'connecting' : 'disconnected'),
+      connectionLabel:
+        snapshotMatchesWatch?.connectionLabel ??
+        (watchSession ? 'Conectando...' : 'Nenhuma transmissão ativa'),
+      isReconnecting: snapshotMatchesWatch?.isReconnecting ?? false,
+      endedReason: snapshotMatchesWatch?.endedReason ?? null,
+      isOwnBroadcastLive: simultaneousState.publish.isLive,
+      ownBroadcastTitle: simultaneousState.publish.title,
+      broadcast: effectiveBroadcastSnapshot,
+      isAuthenticated: Boolean(user),
+      streamsLoading: loading,
+      friends: miniBlackDirectory.friends,
+      extraLiveStreams: miniBlackDirectory.extraLiveStreams,
+      liveStreamsCount: miniBlackLiveCount,
+      statusNotice: desktopMiniBlackNotice,
+    });
+  }, [
+    desktopMiniBlackOpen,
+    desktopMiniBlackWindowMode,
+    desktopMiniBlackTab,
+    desktopMiniBlackNotice,
+    simultaneousState.watch,
+    simultaneousState.publish.mounted,
+    simultaneousState.publish.isLive,
+    simultaneousState.publish.title,
+    watchMiniBlackSnapshot,
+    broadcastOverlaySnapshot,
+    desktopOverlayMode,
+    desktopOverlayQuality,
+    desktopOverlayFps,
+    desktopOverlayManualBitrateMbps,
+    desktopOverlayAudioBitrateKbps,
+    desktopOverlaySelectedSource,
+    desktopOverlayShareAudio,
+    shortcutMap.miniBlackToggle,
+    shortcutMap.floatingPanelToggle,
+    shortcutMap.playerPlayPause,
+    shortcutMap.playerMuteToggle,
+    shortcutMap.playerFullscreenToggle,
+    desktopRegistrationStatuses.miniBlackToggle?.ok,
+    preferences.viewerStartMuted,
+    user,
+    loading,
+    miniBlackDirectory.friends,
+    miniBlackDirectory.extraLiveStreams,
+    miniBlackLiveCount,
+  ]);
 
   function clearPendingAccountSyncState(previousUserId?: string | null) {
     syncSeqRef.current += 1;
@@ -1981,7 +2965,33 @@ function MainBlackStreamApp() {
     }
   }
 
-  function resetTransientAccountStateForSwitch() {
+  function teardownSessionsForAccountChange(
+    previousUserId: string | null,
+    nextUserId: string | null,
+  ) {
+    const transitioned = transitionAccountSessions(
+      simultaneousStateRef.current,
+      previousUserId,
+      nextUserId,
+    );
+    if (transitioned.terminatedPublish) {
+      isBroadcastLiveRef.current = false;
+      setIsBroadcastLive(false);
+      window.blackStreamDesktop?.setDesktopLiveState?.(false);
+    }
+    if (transitioned.terminatedPublish || transitioned.terminatedWatch) {
+      simultaneousStateRef.current = transitioned.state;
+      setSimultaneousState(transitioned.state);
+    }
+  }
+
+  function resetTransientAccountStateForSwitch(
+    previousUserId?: string | null,
+    nextUserId?: string | null,
+  ) {
+    if (previousUserId) {
+      teardownSessionsForAccountChange(previousUserId, nextUserId ?? null);
+    }
     clearSignedUrlCache();
     setIsVerifiedAdmin(false);
     setNotifications([]);
@@ -2011,7 +3021,7 @@ function MainBlackStreamApp() {
     });
     clearPendingAccountSyncState(prevUserId);
     if (prevUserId && prevUserId !== created.id) {
-      resetTransientAccountStateForSwitch();
+      resetTransientAccountStateForSwitch(prevUserId, created.id);
     }
     const nextPrefs = migrateUserPreferences(
       created.preferences,
@@ -2046,7 +3056,7 @@ function MainBlackStreamApp() {
     });
     clearPendingAccountSyncState(prevUserId);
     if (prevUserId && prevUserId !== logged.id) {
-      resetTransientAccountStateForSwitch();
+      resetTransientAccountStateForSwitch(prevUserId, logged.id);
     }
     const nextPrefs = migrateUserPreferences(
       logged.preferences,
@@ -2078,7 +3088,7 @@ function MainBlackStreamApp() {
     if (result.mode === 'popup') {
       clearPendingAccountSyncState(prevUserId);
       if (prevUserId && prevUserId !== result.user.id) {
-        resetTransientAccountStateForSwitch();
+        resetTransientAccountStateForSwitch(prevUserId, result.user.id);
       }
       const nextPrefs = migrateUserPreferences(
         result.user.preferences,
@@ -2098,14 +3108,19 @@ function MainBlackStreamApp() {
   }
 
   async function handleLogout() {
-    const prevUserId = userRef.current?.id;
+    const prevUserId = userRef.current?.id ?? null;
+    // Tear down active broadcast & watch sessions BEFORE revoking backend auth session
+    // so /end and /leave cleanups execute cleanly for the outgoing account.
+    if (prevUserId) {
+      teardownSessionsForAccountChange(prevUserId, null);
+    }
     setIsVerifiedAdmin(false);
     try {
       await logoutAccount();
     } catch (err) {
       console.error('[BLACK STREAM] Erro ao encerrar sessão no servidor:', err);
     }
-    clearPendingAccountSyncState(prevUserId);
+    clearPendingAccountSyncState(prevUserId ?? undefined);
     clearAccountThemeCache();
     clearSignedUrlCache();
     setUser(null);
@@ -2115,6 +3130,8 @@ function MainBlackStreamApp() {
     setPresenceUpdates({});
     setIncomingRealtimeMessage(null);
     setAccountSectionRequest(null);
+    setActiveShellTab('home');
+    setRoute({ view: 'home' });
     const guestPrefs = loadGuestPreferences();
     preferencesRef.current = guestPrefs;
     setPreferences(guestPrefs);
@@ -2314,11 +3331,77 @@ function MainBlackStreamApp() {
     },
     [handleChangePresenceStatus],
   );
-  const handleBackHomeFromBroadcast = useCallback(() => {
+  const handlePublishMetaChange = useCallback(
+    (info: {
+      isLive: boolean;
+      roomName: string | null;
+      title: string | null;
+      streamMode: StreamMode;
+    }) => {
+      setSimultaneousState((prev) => {
+        const updated = updatePublishSessionMeta(prev, {
+          ...info,
+          accountUserId: userRef.current?.id ?? prev.publish.accountUserId,
+        });
+        simultaneousStateRef.current = updated;
+        return updated;
+      });
+    },
+    [],
+  );
+  const handleWatchMetaChange = useCallback(
+    (info: {
+      roomName: string;
+      title: string | null;
+      hostName: string | null;
+      streamMode: StreamMode;
+    }) => {
+      setSimultaneousState((prev) => {
+        const updated = updateWatchSessionMeta(prev, info);
+        simultaneousStateRef.current = updated;
+        return updated;
+      });
+    },
+    [],
+  );
+  const handleClosePublishSessionOnly = useCallback(() => {
     isBroadcastLiveRef.current = false;
     setIsBroadcastLive(false);
-    navigateTo({ view: 'home' });
-  }, [navigateTo]);
+    setBroadcastOverlaySnapshot(null);
+    window.blackStreamDesktop?.setDesktopLiveState?.(false);
+    setSimultaneousState((prev) => {
+      const updated = closePublishSession(prev);
+      simultaneousStateRef.current = updated;
+      return updated;
+    });
+    if (!simultaneousStateRef.current.watch) {
+      setRoute({ view: activeShellTab });
+    }
+  }, [activeShellTab]);
+  const handleCloseWatchSessionOnly = useCallback(() => {
+    setSimultaneousState((prev) => {
+      const updated = closeWatchSession(prev);
+      simultaneousStateRef.current = updated;
+      return updated;
+    });
+    if (
+      !simultaneousStateRef.current.publish.mounted &&
+      !simultaneousStateRef.current.publish.isLive
+    ) {
+      setActiveShellTab('streams');
+      setRoute({ view: 'streams' });
+    }
+  }, []);
+  const handleSetSimultaneousLayout = useCallback(
+    (layout: SimultaneousLayoutMode) => {
+      setSimultaneousState((prev) => {
+        const updated = setSimultaneousLayoutMode(prev, layout);
+        simultaneousStateRef.current = updated;
+        return updated;
+      });
+    },
+    [],
+  );
   const handleBackToHome = useCallback(
     () => navigateTo({ view: 'home' }),
     [navigateTo],
@@ -2423,6 +3506,7 @@ function MainBlackStreamApp() {
   const customBgActive =
     preferences.backgroundPreset === 'image' &&
     Boolean(preferences.backgroundImageDataUrl);
+  const hasVisualPersonalization = hasActiveVisualPersonalization(preferences);
 
   const panelsStyleId = resolveEffectiveElementStyle(
     preferences.visualTheme,
@@ -2476,148 +3560,415 @@ function MainBlackStreamApp() {
     );
   }
 
-  if (route.view === 'broadcast') {
-    return (
-      <div className="relative min-h-screen bg-[var(--bs-bg)] text-[#F7F7F8]">
-        {backgroundBackdropLayer}
-        <div className="relative z-10">
-          <Suspense fallback={<ViewLoadingFallback />}>
-            <BroadcastView
-              hwMode={hwMode}
-              hwCapabilities={hwCapabilities}
-              overlayHotkey={overlayHotkey}
-              shortcutMap={shortcutMap}
-              blackBoostConfig={blackBoostConfig}
-              autoOpenFloatingPanel={preferences.autoOpenFloatingPanel}
-              showPreLivePreview={preferences.showPreLivePreview}
-              isAuthenticated={Boolean(user)}
-              authLoading={authLoading}
-              userName={user?.name}
-              initialBroadcastMode={desktopOverlayMode}
-              externalStartRequest={pendingBroadcastRequest}
-              onBroadcastModeChange={(mode) => {
-                desktopOverlayModeTouchedRef.current = true;
-                setDesktopOverlayMode(mode);
-              }}
-              onOpenAccount={handleOpenAccount}
-              onGuestStreamCreated={handleGuestStreamAuthorized}
-              onRefreshCapabilities={refreshHardwareCapabilities}
-              onChangeHardwareMode={handleChangeHwMode}
-              onOpenSettings={handleOpenSettingsModal}
-              onRegisterShortcutHandlers={registerBroadcastHandlers}
-              onLiveStatusChange={handleBroadcastLiveStatusChange}
-              onBackHome={handleBackHomeFromBroadcast}
-            />
-          </Suspense>
-          {settingsOpen && (
-            <Suspense fallback={null}>
-              <SettingsModal
-                open={settingsOpen}
-                mode={hwMode}
-                capabilities={hwCapabilities}
-                detecting={detectingHw}
-                overlayHotkey={overlayHotkey}
-                miniBlackHotkey={miniBlackHotkey}
-                shortcutMap={shortcutMap}
-                desktopRegistrationStatuses={desktopRegistrationStatuses}
-                blackBoostConfig={blackBoostConfig}
-                onChangeMode={handleChangeHwMode}
-                onRefreshDetection={() => {
-                  void refreshHardwareCapabilities();
-                }}
-                onChangeOverlayHotkey={handleChangeOverlayHotkey}
-                onChangeMiniBlackHotkey={handleChangeMiniBlackHotkey}
-                onResetMiniBlackHotkey={handleResetMiniBlackHotkey}
-                onChangeShortcutMap={handleChangeShortcutMap}
-                onResetAllShortcuts={handleResetAllShortcuts}
-                onChangeBlackBoostConfig={handleChangeBlackBoostConfig}
-                onClose={handleCloseSettingsModal}
-              />
-            </Suspense>
-          )}
-        </div>
-        {toastBanner}
-      </div>
-    );
-  }
+  const activeTab: SidebarTab = activeShellTab;
+  const hasPublishMounted = simultaneousState.publish.mounted;
+  const hasWatchActive = Boolean(simultaneousState.watch);
+  const hasBothSimultaneous = hasPublishMounted && hasWatchActive;
+  const visibleSurface = simultaneousState.visibleSurface;
+  const layoutMode = simultaneousState.layoutMode;
 
-  if (route.view === 'watch') {
-    return (
-      <div className="relative min-h-screen bg-[var(--bs-bg)] text-[#F7F7F8]">
-        {backgroundBackdropLayer}
-        <div className="relative z-10">
-          <Suspense fallback={<ViewLoadingFallback />}>
-            <WatchView
-              roomName={route.roomName}
-              initialJoinResponse={route.prejoined}
-              streamMode={route.streamMode}
-              authLoading={authLoading}
-              authUserId={user?.id ?? null}
-              defaultMuted={preferences.viewerStartMuted}
-              miniBlackHotkey={miniBlackHotkey}
-              shortcutMap={shortcutMap}
-              onRegisterShortcutHandlers={registerWatchHandlers}
-              onOpenAccount={handleOpenAccount}
-              onBackHome={handleOpenStreams}
-            />
-          </Suspense>
-        </div>
-        {toastBanner}
-      </div>
-    );
-  }
-
-  const activeTab: SidebarTab =
-    route.view === 'streams'
-      ? 'streams'
-      : route.view === 'personalization'
-        ? 'personalization'
-        : route.view === 'account'
-          ? 'account'
-          : route.view === 'settings'
-            ? 'settings'
-            : 'home';
+  const isSplitViewVisible =
+    visibleSurface === 'simultaneous' &&
+    hasBothSimultaneous &&
+    layoutMode === 'split';
+  const showBroadcastPane =
+    hasPublishMounted &&
+    (visibleSurface === 'broadcast' ||
+      (visibleSurface === 'simultaneous' &&
+        (layoutMode === 'split' || layoutMode === 'focus-broadcast')));
+  const showWatchPane =
+    hasWatchActive &&
+    (visibleSurface === 'watch' ||
+      (visibleSurface === 'simultaneous' &&
+        (layoutMode === 'split' || layoutMode === 'focus-watch')));
+  const showShellSurfaceNow = visibleSurface === 'shell';
+  const keepWatchOffscreenForMiniBlack =
+    getPlatformCapabilities().supportsMiniBlack &&
+    desktopMiniBlackOpen &&
+    hasWatchActive &&
+    !showWatchPane;
 
   return (
     <div
-      className={`relative min-h-screen bg-[var(--bs-bg)] text-[#F7F7F8] flex flex-col md:flex-row ${
+      className={`relative min-h-screen bg-[var(--bs-bg)] text-[#F7F7F8] flex flex-col ${
         preferences.uiDensity === 'compact' ? 'text-[14px]' : ''
       }`}
     >
       {backgroundBackdropLayer}
 
-      <Sidebar
-        activeTab={activeTab}
-        activeStreamsCount={streams.length}
-        user={user}
-        preferences={preferences}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={handleToggleSidebar}
-        onSelectTab={handleSelectTab}
-        onPrefetchTab={prefetchTabChunk}
-        onStartBroadcast={handleOpenBroadcast}
-        onPrefetchBroadcast={prefetchBroadcastChunk}
-        onChangePresenceStatus={handlePresenceStatusChange}
-      />
+      {/* Minimal Simultaneous Session Bar when both Publish and Watch sessions are active */}
+      {!showShellSurfaceNow && hasBothSimultaneous && (
+        <div
+          aria-label="Controle de sessões simultâneas"
+          className="relative z-30 border-b border-white/[0.1] bg-[#0B080A]/95 backdrop-blur-md px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#DC2626]/45 bg-[#260B11] px-2.5 py-1 text-xs font-semibold text-white">
+              <Radio className="w-3.5 h-3.5 text-[#EF4444]" />
+              <span className="truncate max-w-[160px] sm:max-w-[220px]">
+                {simultaneousState.publish.isLive
+                  ? `Transmitindo: ${simultaneousState.publish.title || 'Ao vivo'}`
+                  : 'Preparando transmissão'}
+              </span>
+            </span>
+            {simultaneousState.publish.isLive && (
+              <button
+                type="button"
+                onClick={() =>
+                  broadcastHandlersRef.current.broadcastStopRequest?.()
+                }
+                title="Encerrar somente sua transmissão — a visualização ativa continua aberta"
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-[11px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                Encerrar minha live
+              </button>
+            )}
 
-      <div
-        className={`relative z-10 flex-1 flex flex-col min-w-0 transition-[padding] duration-200 ${
-          sidebarCollapsed ? 'md:pl-0' : 'md:pl-[284px]'
-        }`}
-      >
-        <TopActionBar
-          unreadNotificationsCount={unreadNotificationsCount}
-          pulseBell={pulseBell}
-          hasAnnouncementsBadge={announcements.length > 0 && unreadNotificationsCount > 0}
-          sidebarCollapsed={sidebarCollapsed}
-          isBlackSmokeActive={isBlackSmokeActive}
-          expandSidebarTitle={`Mostrar menu lateral (${shortcutMap.sidebarToggle.label})`}
-          onExpandSidebar={handleToggleSidebar}
-          onOpenFeedback={handleOpenFeedback}
-          onOpenNotifications={handleOpenNotifications}
-          onOpenPixSupport={handleOpenPixSupport}
-          onOpenAnnouncements={handleOpenAnnouncements}
-        />
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.14] bg-[#141013] px-2.5 py-1 text-xs font-medium text-[#E4E4E7]">
+              <Tv className="w-3.5 h-3.5 text-[#EF4444]" />
+              <span className="truncate max-w-[160px] sm:max-w-[220px]">
+                Assistindo:{' '}
+                {simultaneousState.watch?.hostName ||
+                  simultaneousState.watch?.title ||
+                  'Live'}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={handleCloseWatchSessionOnly}
+              title="Fechar somente a visualização — sua transmissão continua ao vivo"
+              className="min-h-[30px] px-2.5 rounded-lg border border-white/[0.14] bg-white/[0.05] hover:bg-white/[0.12] text-[11px] font-medium text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              <X className="w-3 h-3" />
+              Fechar visualização
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleSetSimultaneousLayout('split')}
+              className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                layoutMode === 'split'
+                  ? 'border-[#DC2626] bg-[#260B11] text-white'
+                  : 'border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-[#D4D4D8]'
+              }`}
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              Lado a lado
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetSimultaneousLayout('focus-broadcast')}
+              className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-medium cursor-pointer ${
+                layoutMode === 'focus-broadcast'
+                  ? 'border-[#DC2626] bg-[#260B11] text-white'
+                  : 'border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-[#D4D4D8]'
+              }`}
+            >
+              Minha live
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetSimultaneousLayout('focus-watch')}
+              className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-medium cursor-pointer ${
+                layoutMode === 'focus-watch'
+                  ? 'border-[#DC2626] bg-[#260B11] text-white'
+                  : 'border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-[#D4D4D8]'
+              }`}
+            >
+              Live do amigo
+            </button>
+            {getPlatformCapabilities().supportsMiniBlack && (
+              <button
+                type="button"
+                onClick={handleToggleDesktopMiniBlack}
+                title={`Mini Tela${shortcutMap.miniBlackToggle.enabled && shortcutMap.miniBlackToggle.label ? ` (${shortcutMap.miniBlackToggle.label})` : ''}`}
+                className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-medium cursor-pointer ${
+                  desktopMiniBlackOpen
+                    ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                    : 'border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-[#D4D4D8]'
+                }`}
+              >
+                Mini Tela
+              </button>
+            )}
+            {getPlatformCapabilities().supportsGlobalF10MiniPanel && (
+              <button
+                type="button"
+                onClick={handleToggleDesktopMiniBlackControl}
+                title={`Mini Black${shortcutMap.floatingPanelToggle.enabled && shortcutMap.floatingPanelToggle.label ? ` (${shortcutMap.floatingPanelToggle.label})` : ''}`}
+                className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-medium cursor-pointer ${
+                  desktopOverlayOpen
+                    ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                    : 'border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-[#D4D4D8]'
+                }`}
+              >
+                Mini Black
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleOpenStreams}
+              className="min-h-[30px] px-2.5 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-[#D4D4D8] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              Menu
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Persistent Independent Broadcast & Watch Session Layer (NEVER unmounted by switching tabs/sessions) */}
+      {(hasPublishMounted || hasWatchActive) && (
+        <div
+          className={
+            showShellSurfaceNow
+              ? keepWatchOffscreenForMiniBlack
+                ? 'fixed -left-[9999px] top-0 w-[1280px] h-[720px] opacity-0 pointer-events-none overflow-hidden'
+                : 'hidden'
+              : `relative z-10 flex-1 ${
+                  isSplitViewVisible
+                    ? 'grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-white/[0.08] min-h-0'
+                    : 'flex flex-col min-h-0'
+                }`
+          }
+        >
+          {hasPublishMounted && (
+            <div
+              data-session-pane="publish"
+              className={
+                showBroadcastPane
+                  ? isSplitViewVisible
+                    ? 'min-w-0 min-h-0 overflow-y-auto'
+                    : 'flex-1 min-w-0'
+                  : 'hidden'
+              }
+            >
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <BroadcastView
+                  hwMode={hwMode}
+                  hwCapabilities={hwCapabilities}
+                  shortcutMap={shortcutMap}
+                  blackBoostConfig={blackBoostConfig}
+                  autoOpenFloatingPanel={preferences.autoOpenFloatingPanel}
+                  showPreLivePreview={preferences.showPreLivePreview}
+                  isAuthenticated={Boolean(user)}
+                  authLoading={authLoading}
+                  userName={user?.name}
+                  initialBroadcastMode={desktopOverlayMode}
+                  externalStartRequest={pendingBroadcastRequest}
+                  compactMode={isSplitViewVisible}
+                  hasActiveWatchSession={hasWatchActive}
+                  activeWatchRoomName={simultaneousState.watch?.roomName ?? null}
+                  liveAvailableStreams={streams}
+                  onBroadcastModeChange={(mode) => {
+                    desktopOverlayModeTouchedRef.current = true;
+                    setDesktopOverlayMode(mode);
+                  }}
+                  onPublishMetaChange={handlePublishMetaChange}
+                  onBrowseStreams={handleOpenStreams}
+                  onWatchStream={handleWatchStream}
+                  onOpenAccount={handleOpenAccount}
+                  onGuestStreamCreated={handleGuestStreamAuthorized}
+                  onRefreshCapabilities={refreshHardwareCapabilities}
+                  onChangeHardwareMode={handleChangeHwMode}
+                  onOpenSettings={handleOpenSettingsModal}
+                  onRegisterShortcutHandlers={registerBroadcastHandlers}
+                  onLiveStatusChange={handleBroadcastLiveStatusChange}
+                  onBroadcastSnapshotChange={setBroadcastOverlaySnapshot}
+                  onBackHome={handleClosePublishSessionOnly}
+                />
+              </Suspense>
+            </div>
+          )}
+
+          {simultaneousState.watch && (
+            <div
+              data-session-pane="watch"
+              className={
+                showWatchPane
+                  ? isSplitViewVisible
+                    ? 'min-w-0 min-h-0 overflow-y-auto'
+                    : 'flex-1 min-w-0'
+                  : keepWatchOffscreenForMiniBlack
+                    ? 'fixed -left-[9999px] top-0 w-[1280px] h-[720px] opacity-0 pointer-events-none overflow-hidden'
+                    : 'hidden'
+              }
+            >
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <WatchView
+                  key={simultaneousState.watch.sessionId}
+                  roomName={simultaneousState.watch.roomName}
+                  initialJoinResponse={simultaneousState.watch.prejoined}
+                  streamMode={simultaneousState.watch.streamMode}
+                  authLoading={authLoading}
+                  authUserId={user?.id ?? null}
+                  defaultMuted={preferences.viewerStartMuted}
+                  shortcutMap={shortcutMap}
+                  compactMode={isSplitViewVisible}
+                  isSimultaneousBroadcastActive={simultaneousState.publish.isLive}
+                  externalMiniBlackActive={
+                    getPlatformCapabilities().supportsMiniBlack
+                      ? desktopMiniBlackOpen
+                      : undefined
+                  }
+                  externalMiniBlackWindowMode={desktopMiniBlackWindowMode}
+                  externalMiniBlackViewport={desktopMiniBlackViewport}
+                  onRequestToggleDesktopMiniBlack={
+                    getPlatformCapabilities().supportsMiniBlack
+                      ? handleToggleDesktopMiniBlack
+                      : undefined
+                  }
+                  onRequestReturnFromDesktopMiniBlack={
+                    getPlatformCapabilities().supportsMiniBlack
+                      ? handleReturnFromDesktopMiniBlack
+                      : undefined
+                  }
+                  onMiniBlackPlaybackStateChange={
+                    getPlatformCapabilities().supportsMiniBlack
+                      ? handleMiniBlackPlaybackStateChange
+                      : undefined
+                  }
+                  onStreamMetadataChange={handleWatchMetaChange}
+                  onRegisterShortcutHandlers={registerWatchHandlers}
+                  onOpenAccount={handleOpenAccount}
+                  onBackHome={handleCloseWatchSessionOnly}
+                />
+              </Suspense>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main App Shell (kept mounted when browsing tabs; hidden while focused on Broadcast/Watch/Simultaneous) */}
+      {showShellSurfaceNow && (
+        <div className="relative z-10 flex-1 flex flex-col md:flex-row">
+          <Sidebar
+            activeTab={activeTab}
+            activeStreamsCount={streams.length}
+            user={user}
+            preferences={preferences}
+            collapsed={sidebarCollapsed}
+            onToggleCollapse={handleToggleSidebar}
+            onSelectTab={handleSelectTab}
+            onPrefetchTab={prefetchTabChunk}
+            onStartBroadcast={handleOpenBroadcast}
+            onPrefetchBroadcast={prefetchBroadcastChunk}
+            onChangePresenceStatus={handlePresenceStatusChange}
+          />
+
+          <div
+            className={`relative z-10 flex-1 flex flex-col min-w-0 transition-[padding] duration-200 ${
+              sidebarCollapsed ? 'md:pl-0' : 'md:pl-[284px]'
+            }`}
+          >
+            <TopActionBar
+              unreadNotificationsCount={unreadNotificationsCount}
+              pulseBell={pulseBell}
+              hasAnnouncementsBadge={announcements.length > 0 && unreadNotificationsCount > 0}
+              sidebarCollapsed={sidebarCollapsed}
+              isBlackSmokeActive={isBlackSmokeActive}
+              expandSidebarTitle={`Mostrar menu lateral (${shortcutMap.sidebarToggle.label})`}
+              onExpandSidebar={handleToggleSidebar}
+              onOpenFeedback={handleOpenFeedback}
+              onOpenNotifications={handleOpenNotifications}
+              onOpenPixSupport={handleOpenPixSupport}
+              onOpenAnnouncements={handleOpenAnnouncements}
+              miniBlackOpen={desktopMiniBlackOpen}
+              miniBlackShortcutLabel={
+                shortcutMap.miniBlackToggle.enabled
+                  ? shortcutMap.miniBlackToggle.label
+                  : ''
+              }
+              miniBlackLiveCount={miniBlackLiveCount}
+              onToggleMiniBlack={
+                getPlatformCapabilities().supportsMiniBlack
+                  ? handleToggleDesktopMiniBlack
+                  : undefined
+              }
+              miniBlackControlOpen={desktopOverlayOpen}
+              miniBlackControlShortcutLabel={
+                shortcutMap.floatingPanelToggle.enabled
+                  ? shortcutMap.floatingPanelToggle.label
+                  : ''
+              }
+              onToggleMiniBlackControl={
+                getPlatformCapabilities().supportsGlobalF10MiniPanel
+                  ? handleToggleDesktopMiniBlackControl
+                  : undefined
+              }
+            />
+
+            {/* Persistent compact active-sessions strip while browsing shell tabs */}
+            {(simultaneousState.publish.isLive || hasWatchActive) && (
+              <div
+                aria-label="Sessões ativas em segundo plano"
+                className="mx-4 sm:mx-8 lg:mx-10 mt-3 rounded-xl border border-[#DC2626]/35 bg-[#160A0E]/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-2 text-xs text-white">
+                  {simultaneousState.publish.isLive && (
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#FCA5A5]">
+                      <span className="w-2 h-2 rounded-full bg-[#EF4444]" />
+                      Transmitindo: {simultaneousState.publish.title || 'Ao vivo'}
+                    </span>
+                  )}
+                  {simultaneousState.publish.isLive && hasWatchActive && (
+                    <span className="text-[#71717A]">·</span>
+                  )}
+                  {hasWatchActive && (
+                    <span className="inline-flex items-center gap-1.5 text-[#E4E4E7]">
+                      <Tv className="w-3.5 h-3.5 text-[#EF4444]" />
+                      Assistindo:{' '}
+                      {simultaneousState.watch?.hostName ||
+                        simultaneousState.watch?.title ||
+                        'Live'}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {simultaneousState.publish.isLive && hasWatchActive ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSetSimultaneousLayout('split')}
+                      className="min-h-[30px] px-3 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Voltar às duas lives
+                    </button>
+                  ) : simultaneousState.publish.isLive ? (
+                    <button
+                      type="button"
+                      onClick={handleOpenBroadcast}
+                      className="min-h-[30px] px-3 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Voltar para minha live
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (simultaneousState.watch) {
+                          handleSetSimultaneousLayout('focus-watch');
+                        }
+                      }}
+                      className="min-h-[30px] px-3 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white cursor-pointer"
+                    >
+                      Voltar para visualização
+                    </button>
+                  )}
+                  {hasWatchActive && (
+                    <button
+                      type="button"
+                      onClick={handleCloseWatchSessionOnly}
+                      className="min-h-[30px] px-2.5 rounded-lg border border-white/[0.14] bg-white/[0.05] hover:bg-white/[0.1] text-xs font-medium text-[#E4E4E7] cursor-pointer"
+                    >
+                      Fechar visualização
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
         <AppErrorBoundary
           fallbackTitle="Não foi possível exibir esta seção"
@@ -2656,6 +4007,9 @@ function MainBlackStreamApp() {
                 incomingRealtimeMessage={incomingRealtimeMessage}
                 presenceUpdates={presenceUpdates}
                 friendsRefreshKey={friendsRefreshKey}
+                streams={streams}
+                onWatchStream={handleWatchStream}
+                onFriendsChanged={() => setFriendsRefreshKey((prev) => prev + 1)}
                 onChangePresenceStatus={handlePresenceStatusChange}
                 onToggleMutePeer={handleToggleMutePeer}
                 onPasswordResetCompleted={() => {
@@ -2685,8 +4039,6 @@ function MainBlackStreamApp() {
                 mode={hwMode}
                 capabilities={hwCapabilities}
                 detecting={detectingHw}
-                overlayHotkey={overlayHotkey}
-                miniBlackHotkey={miniBlackHotkey}
                 shortcutMap={shortcutMap}
                 desktopRegistrationStatuses={desktopRegistrationStatuses}
                 blackBoostConfig={blackBoostConfig}
@@ -2698,9 +4050,6 @@ function MainBlackStreamApp() {
                 onRefreshDetection={() => {
                   void refreshHardwareCapabilities();
                 }}
-                onChangeOverlayHotkey={handleChangeOverlayHotkey}
-                onChangeMiniBlackHotkey={handleChangeMiniBlackHotkey}
-                onResetMiniBlackHotkey={handleResetMiniBlackHotkey}
                 onChangeShortcutMap={handleChangeShortcutMap}
                 onResetAllShortcuts={handleResetAllShortcuts}
                 onChangeBlackBoostConfig={handleChangeBlackBoostConfig}
@@ -2711,6 +4060,7 @@ function MainBlackStreamApp() {
                 loading={loading}
                 configStatus={configStatus}
                 hasCustomBackground={customBgActive}
+                hasPersonalization={hasVisualPersonalization}
                 animeTheme={activeAnimeTheme}
                 isAuthenticated={Boolean(user)}
                 onOpenAccount={handleOpenAccount}
@@ -2739,6 +4089,30 @@ function MainBlackStreamApp() {
           </div>
         </footer>
       </div>
+      </div>
+      )}
+
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            mode={hwMode}
+            capabilities={hwCapabilities}
+            detecting={detectingHw}
+            shortcutMap={shortcutMap}
+            desktopRegistrationStatuses={desktopRegistrationStatuses}
+            blackBoostConfig={blackBoostConfig}
+            onChangeMode={handleChangeHwMode}
+            onRefreshDetection={() => {
+              void refreshHardwareCapabilities();
+            }}
+            onChangeShortcutMap={handleChangeShortcutMap}
+            onResetAllShortcuts={handleResetAllShortcuts}
+            onChangeBlackBoostConfig={handleChangeBlackBoostConfig}
+            onClose={handleCloseSettingsModal}
+          />
+        </Suspense>
+      )}
 
       {notificationsOpen && (
         <Suspense fallback={null}>

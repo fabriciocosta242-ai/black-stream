@@ -7,10 +7,23 @@ import {
 } from '../shared/types';
 import { apiFetch } from './apiBase';
 import { buildAuthHeaders, syncSupabaseBackendSession } from './authClient';
+import { isElectronDesktopEnvironment } from './platform';
 import { isSupabaseConfigured } from './supabaseClient';
 
 const GUEST_STREAM_TOKEN_STORAGE_KEY = 'bs_guest_stream_token_v1';
 let inMemoryGuestStreamToken: string | null = null;
+
+function extractCaseInsensitiveQueryParam(
+  params: URLSearchParams,
+  names: readonly string[],
+): string {
+  for (const [key, value] of params.entries()) {
+    if (names.includes(key.toLowerCase()) && value.trim()) {
+      return value.trim();
+    }
+  }
+  return '';
+}
 
 /**
  * Extracts and normalizes an invite/access code from raw mobile/desktop input,
@@ -24,14 +37,20 @@ export function normalizeStreamAccessCodeInput(raw: string): string {
     .replace(/\u00A0/g, ' ')
     .trim();
 
-  const urlMatch = candidate.match(/https?:\/\/[^\s"'<>]+/i);
+  const isDesktop = isElectronDesktopEnvironment();
+  const urlMatch = candidate.match(
+    isDesktop
+      ? /(?:https?|blackstream):\/\/[^\s"'<>]+/i
+      : /https?:\/\/[^\s"'<>]+/i,
+  );
   if (urlMatch) {
     try {
       const parsed = new URL(urlMatch[0]);
-      const fromUrl =
-        parsed.searchParams.get('invite') ||
-        parsed.searchParams.get('code') ||
-        '';
+      const fromUrl = isDesktop
+        ? extractCaseInsensitiveQueryParam(parsed.searchParams, ['invite', 'code'])
+        : parsed.searchParams.get('invite') ||
+          parsed.searchParams.get('code') ||
+          '';
       if (fromUrl.trim()) {
         candidate = fromUrl.trim();
       }
@@ -205,13 +224,22 @@ export async function joinGuestStreamByInvite(
   const headers = attachGuestSessionHeader(
     await buildAuthHeaders({ 'Content-Type': 'application/json' }),
   );
-  const res = await apiFetch('/api/guest/streams/join-by-invite', {
-    method: 'POST',
-    credentials: 'include',
-    headers,
-    body: JSON.stringify({ inviteCode: normalizedInput || inviteCode.trim() }),
-  });
-  const data = (await res.json()) as JoinStreamResponse & {
+  let res: Response;
+  try {
+    res = await apiFetch('/api/guest/streams/join-by-invite', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ inviteCode: normalizedInput || inviteCode.trim() }),
+    });
+  } catch {
+    throw new JoinStreamError(
+      'Sem conexão com o servidor. Verifique sua internet e tente novamente.',
+      0,
+      false,
+    );
+  }
+  const data = (await res.json().catch(() => ({}))) as JoinStreamResponse & {
     error?: string;
     accessDenied?: boolean;
   };
@@ -236,12 +264,21 @@ export async function joinStreamByCode(
   accessCode: string,
 ): Promise<JoinStreamResponse> {
   const normalizedInput = normalizeStreamAccessCodeInput(accessCode).replace(/-/g, '');
-  const res = await fetchWithAuthRetry('/api/streams/join-by-code', {
-    method: 'POST',
-    extraHeaders: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ accessCode: normalizedInput || accessCode.trim() }),
-  });
-  const data = (await res.json()) as JoinStreamResponse & {
+  let res: Response;
+  try {
+    res = await fetchWithAuthRetry('/api/streams/join-by-code', {
+      method: 'POST',
+      extraHeaders: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessCode: normalizedInput || accessCode.trim() }),
+    });
+  } catch {
+    throw new JoinStreamError(
+      'Sem conexão com o servidor. Verifique sua internet e tente novamente.',
+      0,
+      false,
+    );
+  }
+  const data = (await res.json().catch(() => ({}))) as JoinStreamResponse & {
     error?: string;
     requiresAuth?: boolean;
     accessDenied?: boolean;
@@ -356,11 +393,27 @@ export function subscribeStreamEvents(callbacks: {
     }
   }
 
+  const handleOnline = () => {
+    if (closed) return;
+    attempt = 0;
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+      void openStream();
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+  }
+
   void openStream();
 
   return {
     close() {
       closed = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+      }
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
         retryTimer = null;
@@ -386,6 +439,7 @@ function areStreamListsEqual(
     const b = next[i];
     if (
       a.roomName !== b.roomName ||
+      a.hostUserId !== b.hostUserId ||
       a.viewerCount !== b.viewerCount ||
       a.title !== b.title ||
       a.quality !== b.quality ||
@@ -589,7 +643,18 @@ export function useLiveStreams(
         }, 40 * 60_000)
       : null;
 
+    const handleOnline = () => {
+      if (!active) return;
+      if (authKey || guestSessionVersion > 0) {
+        if (!sub) {
+          openEvents();
+        }
+        void loadStreamsSnapshot(false);
+      }
+    };
+
     window.addEventListener('focus', handleFocusOrVisible);
+    window.addEventListener('online', handleOnline);
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleFocusOrVisible);
     }
@@ -601,6 +666,7 @@ export function useLiveStreams(
         window.clearInterval(sseRotateTimer);
       }
       window.removeEventListener('focus', handleFocusOrVisible);
+      window.removeEventListener('online', handleOnline);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleFocusOrVisible);
       }

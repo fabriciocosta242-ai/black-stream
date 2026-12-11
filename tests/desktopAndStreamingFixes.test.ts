@@ -715,7 +715,7 @@ test('Electron Windows System Tray menu adapts dynamically between idle and live
     'open-settings',
     'quit-app',
   ]);
-  assert.ok(idleMenu.find((i) => i.id === 'toggle-overlay')?.label?.includes('Abrir Mini Painel (F10)'));
+  assert.ok(idleMenu.find((i) => i.id === 'toggle-overlay')?.label?.includes('Abrir Mini Black (F10)'));
 
   const liveMenu = trayControllerMod.buildTrayMenuTemplate({
     isLive: true,
@@ -731,7 +731,7 @@ test('Electron Windows System Tray menu adapts dynamically between idle and live
     'open-settings',
     'quit-app',
   ]);
-  assert.ok(liveMenu.find((i) => i.id === 'toggle-overlay')?.label?.includes('Ocultar Mini Painel (F10)'));
+  assert.ok(liveMenu.find((i) => i.id === 'toggle-overlay')?.label?.includes('Ocultar Mini Black (F10)'));
 
   for (const item of idleMenu) item.click?.();
   liveMenu.find((i) => i.id === 'stop-stream')?.click?.();
@@ -746,11 +746,11 @@ test('Electron Windows System Tray menu adapts dynamically between idle and live
   ]);
 });
 
-test('Structural verification: Electron shell preserves auto-updater, exposes Tray/Startup/Overlay APIs, keeps version 1.0.0, and discloses Windows window-audio honestly', () => {
+test('Structural verification: Electron shell preserves auto-updater, exposes Tray/Startup/Overlay APIs, keeps version 1.0.3, and discloses Windows window-audio honestly', () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
     version: string;
   };
-  assert.equal(pkg.version, '1.0.0', 'App version must remain 1.0.0 until explicit release step');
+  assert.equal(pkg.version, '1.0.3', 'App version must remain 1.0.3');
 
   const mainSrc = fs.readFileSync(path.resolve('electron/main.cjs'), 'utf8');
   assert.ok(mainSrc.includes('new Tray('), 'electron/main.cjs must instantiate real Electron Tray');

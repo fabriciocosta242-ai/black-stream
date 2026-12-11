@@ -17,6 +17,7 @@ import {
   getSupabaseAccessToken,
   getSupabaseClient,
   getSupabaseConfigError,
+  hydrateDesktopPublicSupabaseConfig,
   isSupabaseConfigured,
   isSupabaseKeepSignedIn,
 } from './supabaseClient';
@@ -178,6 +179,9 @@ async function parseErrorMessage(
 }
 
 export async function fetchCurrentUser(): Promise<PublicUser | null> {
+  if (!isSupabaseConfigured()) {
+    await hydrateDesktopPublicSupabaseConfig();
+  }
   if (isSupabaseConfigured()) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -214,6 +218,9 @@ function assertSupabaseConfigHealthy(): void {
 export async function registerAccount(
   payload: RegisterRequest,
 ): Promise<PublicUser> {
+  if (!isSupabaseConfigured()) {
+    await hydrateDesktopPublicSupabaseConfig();
+  }
   assertSupabaseConfigHealthy();
   if (isSupabaseConfigured()) {
     await clearSupabaseBackendSession();
@@ -239,6 +246,9 @@ export async function registerAccount(
 }
 
 export async function loginAccount(payload: LoginRequest): Promise<PublicUser> {
+  if (!isSupabaseConfigured()) {
+    await hydrateDesktopPublicSupabaseConfig();
+  }
   assertSupabaseConfigHealthy();
   if (isSupabaseConfigured()) {
     await clearSupabaseBackendSession();
@@ -267,6 +277,9 @@ export async function loginWithGoogle(options?: {
   keepSignedIn?: boolean;
   importPreferences?: UserPreferences;
 }): Promise<GoogleSignInResult> {
+  if (!isSupabaseConfigured()) {
+    await hydrateDesktopPublicSupabaseConfig();
+  }
   assertSupabaseConfigHealthy();
   if (!isSupabaseConfigured()) {
     throw new Error(
@@ -312,6 +325,9 @@ export async function completeDesktopOAuthPayload(payload: {
   user: PublicUser | null;
   error: string | null;
 }> {
+  if (!isSupabaseConfigured()) {
+    await hydrateDesktopPublicSupabaseConfig();
+  }
   if (!isSupabaseConfigured() || isDesktopInteractiveOAuthInFlight()) {
     return { handled: false, user: null, error: null };
   }
@@ -340,6 +356,9 @@ export async function logoutAccount(): Promise<void> {
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await hydrateDesktopPublicSupabaseConfig();
+  }
   assertSupabaseConfigHealthy();
   if (!isSupabaseConfigured()) {
     throw new Error(
@@ -352,6 +371,9 @@ export async function requestPasswordReset(email: string): Promise<void> {
 export async function updateRecoveredPassword(
   newPassword: string,
 ): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await hydrateDesktopPublicSupabaseConfig();
+  }
   assertSupabaseConfigHealthy();
   if (!isSupabaseConfigured()) {
     throw new Error(
@@ -608,15 +630,28 @@ export async function respondFriendRequest(
   action: 'accept' | 'decline' | 'cancel',
 ): Promise<FriendsSnapshot> {
   if (isSupabaseConfigured()) {
-    return supabaseRespondFriendRequest(
+    const snapshot = await supabaseRespondFriendRequest(
       requestId,
       action === 'decline' ? 'reject' : action,
     );
+    if (action === 'accept' && isBackendApiAvailable()) {
+      void buildAuthHeaders(JSON_HEADERS)
+        .then((headers) =>
+          apiFetch('/api/streams/sync-friendship', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: JSON.stringify({}),
+          }),
+        )
+        .catch(() => undefined);
+    }
+    return snapshot;
   }
   const res = await apiFetch('/api/friends/respond', {
     method: 'POST',
     credentials: 'include',
-    headers: JSON_HEADERS,
+    headers: await buildAuthHeaders(JSON_HEADERS),
     body: JSON.stringify({ requestId, action }),
   });
   if (!res.ok) {
@@ -630,22 +665,24 @@ export async function respondFriendRequest(
 export async function removeFriend(friendId: string): Promise<FriendsSnapshot> {
   if (isSupabaseConfigured()) {
     const snapshot = await supabaseRemoveFriend(friendId);
-    void buildAuthHeaders({ 'Content-Type': 'application/json' })
-      .then((headers) =>
-        apiFetch('/api/streams/revoke-access', {
-          method: 'POST',
-          credentials: 'include',
-          headers,
-          body: JSON.stringify({ otherUserId: friendId }),
-        }),
-      )
-      .catch(() => undefined);
+    if (isBackendApiAvailable()) {
+      void buildAuthHeaders(JSON_HEADERS)
+        .then((headers) =>
+          apiFetch('/api/streams/revoke-access', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: JSON.stringify({ otherUserId: friendId }),
+          }),
+        )
+        .catch(() => undefined);
+    }
     return snapshot;
   }
   const res = await apiFetch(`/api/friends/${encodeURIComponent(friendId)}`, {
     method: 'DELETE',
     credentials: 'include',
-    headers: JSON_HEADERS,
+    headers: await buildAuthHeaders(JSON_HEADERS),
   });
   if (!res.ok) {
     throw new Error(

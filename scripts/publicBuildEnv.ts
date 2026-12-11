@@ -31,6 +31,9 @@ const ALLOWED_PUBLIC_KEYS = new Set([
   'VITE_SUPABASE_URL',
   'VITE_SUPABASE_PUBLISHABLE_KEY',
   'VITE_SUPABASE_ANON_KEY',
+  'SUPABASE_URL',
+  'SUPABASE_PUBLISHABLE_KEY',
+  'SUPABASE_ANON_KEY',
 ]);
 
 export function decodeEnvFileBuffer(buf: Buffer): string {
@@ -90,6 +93,22 @@ export function parsePublicEnvContent(content: string): Record<string, string> {
   return result;
 }
 
+export const OFFICIAL_PRODUCTION_API_URL = 'https://black-stream.ai.studio';
+
+const DEPRECATED_PUBLIC_API_HOSTS = new Set(['black-stream.onrender.com']);
+
+export function isDeprecatedPublicApiUrl(rawValue: unknown): boolean {
+  if (typeof rawValue !== 'string') return false;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return DEPRECATED_PUBLIC_API_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export function normalizePublicHttpBaseUrl(rawValue: unknown): string | null {
   if (typeof rawValue !== 'string') return null;
   const trimmed = rawValue.trim();
@@ -97,6 +116,9 @@ export function normalizePublicHttpBaseUrl(rawValue: unknown): string | null {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (DEPRECATED_PUBLIC_API_HOSTS.has(parsed.hostname.toLowerCase())) {
       return null;
     }
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
@@ -177,9 +199,13 @@ export function resolvePublicBuildEnv(
   return {
     apiBaseUrl: normalizePublicHttpBaseUrl(merged.VITE_BLACK_STREAM_API_URL),
     updateFeedUrl: normalizePublicHttpsUpdateUrl(merged.VITE_BLACK_STREAM_UPDATE_URL),
-    supabaseUrl: merged.VITE_SUPABASE_URL || null,
-    supabasePublishableKey: merged.VITE_SUPABASE_PUBLISHABLE_KEY || null,
-    supabaseAnonKey: merged.VITE_SUPABASE_ANON_KEY || null,
+    supabaseUrl: merged.VITE_SUPABASE_URL || merged.SUPABASE_URL || null,
+    supabasePublishableKey:
+      merged.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      merged.SUPABASE_PUBLISHABLE_KEY ||
+      null,
+    supabaseAnonKey:
+      merged.VITE_SUPABASE_ANON_KEY || merged.SUPABASE_ANON_KEY || null,
     loadedFromFiles,
   };
 }

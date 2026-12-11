@@ -23,10 +23,6 @@ import {
   getHardwareModeLabel,
   type HardwareCapabilitiesReport,
 } from '../lib/hardwareAcceleration';
-import {
-  DEFAULT_MINI_BLACK_HOTKEY,
-  type OverlayHotkeyConfig,
-} from '../lib/overlayHotkey';
 import { getPlatformCapabilities } from '../lib/platform';
 import { DEFAULT_BLACK_BOOST_CONFIG } from '../lib/preferences';
 import {
@@ -48,8 +44,6 @@ interface SettingsViewProps {
   mode: HardwareAccelerationMode;
   capabilities: HardwareCapabilitiesReport | null;
   detecting: boolean;
-  overlayHotkey: OverlayHotkeyConfig;
-  miniBlackHotkey?: OverlayHotkeyConfig;
   shortcutMap?: ShortcutMap;
   desktopRegistrationStatuses?: Record<string, ShortcutRegistrationStatus>;
   blackBoostConfig?: BlackBoostConfig;
@@ -59,9 +53,6 @@ interface SettingsViewProps {
   onAnnouncementsChanged?: () => void;
   onChangeMode: (mode: HardwareAccelerationMode) => void;
   onRefreshDetection: () => void;
-  onChangeOverlayHotkey: (next: OverlayHotkeyConfig) => void;
-  onChangeMiniBlackHotkey?: (next: OverlayHotkeyConfig) => void;
-  onResetMiniBlackHotkey?: () => void;
   onChangeShortcutMap?: (next: ShortcutMap) => void;
   onResetAllShortcuts?: () => void;
   onChangeBlackBoostConfig?: (next: BlackBoostConfig) => void;
@@ -135,8 +126,6 @@ export function SettingsView({
   mode,
   capabilities,
   detecting,
-  overlayHotkey,
-  miniBlackHotkey = DEFAULT_MINI_BLACK_HOTKEY,
   shortcutMap,
   desktopRegistrationStatuses,
   blackBoostConfig = DEFAULT_BLACK_BOOST_CONFIG,
@@ -146,9 +135,6 @@ export function SettingsView({
   onAnnouncementsChanged,
   onChangeMode,
   onRefreshDetection,
-  onChangeOverlayHotkey,
-  onChangeMiniBlackHotkey,
-  onResetMiniBlackHotkey,
   onChangeShortcutMap,
   onResetAllShortcuts,
   onChangeBlackBoostConfig,
@@ -230,43 +216,15 @@ export function SettingsView({
     }
   }
 
-  const effectiveShortcutMap: ShortcutMap = shortcutMap ?? {
-    ...createDefaultShortcutMap(),
-    floatingPanelToggle: { ...overlayHotkey, enabled: true },
-    miniBlackToggle: { ...miniBlackHotkey, enabled: true },
-  };
+  const effectiveShortcutMap: ShortcutMap =
+    shortcutMap ?? createDefaultShortcutMap();
 
   function handleShortcutMapUpdate(next: ShortcutMap) {
-    if (onChangeShortcutMap) {
-      onChangeShortcutMap(next);
-      return;
-    }
-    onChangeOverlayHotkey({
-      code: next.floatingPanelToggle.code,
-      key: next.floatingPanelToggle.key,
-      ctrlKey: next.floatingPanelToggle.ctrlKey,
-      altKey: next.floatingPanelToggle.altKey,
-      shiftKey: next.floatingPanelToggle.shiftKey,
-      label: next.floatingPanelToggle.label,
-    });
-    onChangeMiniBlackHotkey?.({
-      code: next.miniBlackToggle.code,
-      key: next.miniBlackToggle.key,
-      ctrlKey: next.miniBlackToggle.ctrlKey,
-      altKey: next.miniBlackToggle.altKey,
-      shiftKey: next.miniBlackToggle.shiftKey,
-      label: next.miniBlackToggle.label,
-    });
+    onChangeShortcutMap?.(next);
   }
 
   function handleResetAll() {
-    if (onResetAllShortcuts) {
-      onResetAllShortcuts();
-      return;
-    }
-    const defs = createDefaultShortcutMap();
-    onChangeOverlayHotkey(defs.floatingPanelToggle);
-    onResetMiniBlackHotkey?.();
+    onResetAllShortcuts?.();
   }
 
   const gpu = capabilities?.gpu;

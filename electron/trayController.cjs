@@ -31,8 +31,8 @@ function buildTrayMenuTemplate({
     {
       id: 'toggle-overlay',
       label: overlayVisible
-        ? `Ocultar Mini Painel (${safeHotkey})`
-        : `Abrir Mini Painel (${safeHotkey})`,
+        ? `Ocultar Mini Black (${safeHotkey})`
+        : `Abrir Mini Black (${safeHotkey})`,
       click: () => handlers.onToggleOverlay && handlers.onToggleOverlay(),
     },
     { type: 'separator' },

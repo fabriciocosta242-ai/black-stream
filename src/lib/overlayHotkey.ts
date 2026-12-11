@@ -20,6 +20,19 @@ export interface ElectronOverlaySyncState {
   title?: string;
   quality?: string;
   supportedQualities?: string[];
+  fps?: number;
+  supportedFps?: number[];
+  manualBitrateMbps?: number | null;
+  autoBitrateBps?: number;
+  minManualBitrateMbps?: number;
+  maxManualBitrateMbps?: number;
+  currentBitrateBps?: number | null;
+  audioBitrateKbps?: number;
+  selectedSourceId?: string | null;
+  selectedSourceName?: string | null;
+  selectedSourceKind?: 'window' | 'screen' | null;
+  shareAudio?: boolean;
+  isUpdatingSettings?: boolean;
   currentFps?: number | null;
   currentResolution?: string;
   hasAudioTrack?: boolean;
@@ -37,13 +50,93 @@ export interface ElectronOverlaySyncState {
   statusMessage?: string | null;
 }
 
+import type {
+  MiniBlackActiveTab,
+  MiniBlackAvailableStream,
+  MiniBlackFriendEntry,
+  MiniBlackWindowMode,
+} from './miniBlackState';
+import type { MiniBlackQualityValue } from '../components/MiniBlackDocumentPip';
+import type { ShortcutBinding } from './shortcuts';
+
+export interface ElectronMiniBlackWindowStatePayload {
+  visible: boolean;
+  windowMode: MiniBlackWindowMode;
+  bounds?: {
+    width: number;
+    height: number;
+  };
+  scaleFactor?: number;
+}
+
+export interface MiniBlackBinaryFramePacket {
+  bytes: Uint8Array;
+  mimeType: 'image/jpeg' | 'image/webp';
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  capturedAt: number;
+  encodeMs: number;
+  targetFps: number;
+  sequence: number;
+}
+
+export interface MiniBlackPipelineTelemetry {
+  sourceWidth: number;
+  sourceHeight: number;
+  deliveredWidth: number;
+  deliveredHeight: number;
+  deliveredFps: number;
+  targetFps: number;
+  encodeMs: number;
+  format: string;
+  transport: 'binary-canvas' | 'dataurl-img';
+  droppedFrames: number;
+}
+
 export interface ElectronMiniBlackSyncState {
   active: boolean;
+  focusWindow?: boolean;
+  windowMode?: MiniBlackWindowMode;
+  activeTab?: MiniBlackActiveTab;
+  hasWatchSession?: boolean;
+  roomName?: string | null;
   title?: string;
+  hostName?: string | null;
   hotkeyLabel?: string;
   returnHotkeyLabel?: string;
+  miniBlackToggleRegisteredGlobally?: boolean;
+  shortcutBindings?: {
+    miniBlackToggle?: ShortcutBinding;
+    miniBlackReturn?: ShortcutBinding;
+    playerPlayPause?: ShortcutBinding;
+    playerMuteToggle?: ShortcutBinding;
+    playerFullscreen?: ShortcutBinding;
+  };
   muted?: boolean;
   volume?: number;
+  localPaused?: boolean;
+  canPlaybackAudio?: boolean;
+  hasAudioTrack?: boolean;
+  selectedQuality?: MiniBlackQualityValue;
+  availableQualities?: Array<{ value: MiniBlackQualityValue; label: string }>;
+  resolutionText?: string;
+  fpsText?: string;
+  pipelineStats?: MiniBlackPipelineTelemetry | null;
+  connectionState?: 'connected' | 'connecting' | 'reconnecting' | 'disconnected' | 'ended';
+  connectionLabel?: string;
+  isReconnecting?: boolean;
+  endedReason?: string | null;
+  isOwnBroadcastLive?: boolean;
+  ownBroadcastTitle?: string | null;
+  broadcast?: ElectronOverlaySyncState | null;
+  isAuthenticated?: boolean;
+  streamsLoading?: boolean;
+  friends?: MiniBlackFriendEntry[];
+  extraLiveStreams?: MiniBlackAvailableStream[];
+  liveStreamsCount?: number;
+  statusNotice?: string | null;
 }
 
 import type { RawDesktopSource } from './windowSourceStability';
@@ -113,16 +206,23 @@ export interface BlackStreamDesktopBridge {
   ) => () => void;
   toggleElectronMiniBlack?: (state: ElectronMiniBlackSyncState) => void;
   sendElectronMiniBlackFrame?: (dataUrl: string) => void;
+  sendElectronMiniBlackFrameBinary?: (packet: MiniBlackBinaryFramePacket) => void;
   onElectronMiniBlackState?: (
     cb: (state: ElectronMiniBlackSyncState) => void,
   ) => () => void;
   onElectronMiniBlackFrame?: (cb: (dataUrl: string) => void) => () => void;
+  onElectronMiniBlackFrameBinary?: (
+    cb: (packet: MiniBlackBinaryFramePacket) => void,
+  ) => () => void;
   sendElectronMiniBlackCommand?: (cmd: {
     type: string;
     payload?: unknown;
   }) => void;
   onElectronMiniBlackCommand?: (
     cb: (cmd: { type: string; payload?: unknown }) => void,
+  ) => () => void;
+  onElectronMiniBlackWindowState?: (
+    cb: (state: ElectronMiniBlackWindowStatePayload) => void,
   ) => () => void;
   listDesktopSources?: (options?: {
     includeThumbnails?: boolean;
@@ -139,15 +239,76 @@ export interface BlackStreamDesktopBridge {
     sourceKind?: 'window' | 'screen';
     processHint?: string | null;
     includeAudio?: boolean;
+    audioMode?: 'app-exclusive' | 'screen-mixer' | 'muted' | null;
   }) => Promise<{ ok: boolean }>;
   onDesktopSelectionResolved?: (
     cb: (payload: DesktopSelectionResolutionPayload) => void,
+  ) => () => void;
+  isDesktopSmartAudioSupported?: boolean;
+  getWindowsAudioCapabilities?: () => Promise<DesktopWindowsAudioCapabilities>;
+  listWindowsAudioApps?: () => Promise<{
+    ok: boolean;
+    capabilities: DesktopWindowsAudioCapabilities;
+    apps: DesktopWindowsAudioAppSession[];
+  }>;
+  resolveWindowsWindowProcess?: (payload: {
+    hwnd?: number;
+    sourceId?: string;
+    sourceName?: string;
+    processHint?: string | null;
+  }) => Promise<DesktopWindowsWindowProcessResolution>;
+  startWindowsAudioSession?: (config: {
+    mode: 'app-exclusive' | 'screen-mixer' | 'muted';
+    hwnd?: number;
+    pid?: number;
+    sourceId?: string;
+    sourceName?: string;
+    processName?: string;
+    processHint?: string | null;
+    displayName?: string;
+    muted?: boolean;
+    volume?: number;
+    selectedApps?: DesktopWindowsAudioMixerSelection[];
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    state: DesktopWindowsAudioState;
+  }>;
+  updateWindowsAudioMixer?: (update: {
+    muted?: boolean;
+    volume?: number;
+    apps?: DesktopWindowsAudioMixerSelection[];
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    state: DesktopWindowsAudioState | null;
+  }>;
+  stopWindowsAudioSession?: () => Promise<{
+    ok: boolean;
+    state: DesktopWindowsAudioState | null;
+  }>;
+  onWindowsAudioPcm?: (
+    cb: (packet: DesktopWindowsAudioPcmPacket) => void,
+  ) => () => void;
+  onWindowsAudioState?: (
+    cb: (state: DesktopWindowsAudioState) => void,
   ) => () => void;
   isDesktopOAuthSupported?: boolean;
   isDesktopUpdaterSupported?: boolean;
   isDesktopTraySupported?: boolean;
   isDesktopPerformanceEngineSupported?: boolean;
   apiBaseUrl?: string | null;
+  publicConfig?: {
+    apiBaseUrl?: string | null;
+    supabaseUrl?: string;
+    supabasePublishableKey?: string;
+  } | null;
+  refreshDesktopPublicConfig?: () => Promise<{
+    apiBaseUrl?: string | null;
+    supabaseUrl?: string;
+    supabasePublishableKey?: string;
+    supabaseConfigured?: boolean;
+  }>;
   getDesktopRuntimeInfo?: () => Promise<{
     appName: string;
     appVersion: string;
@@ -155,6 +316,7 @@ export interface BlackStreamDesktopBridge {
     mode: string;
     platform: string;
     apiBaseUrl: string | null;
+    supabaseConfigured?: boolean;
     isUpdaterSupported?: boolean;
   }>;
   startDesktopOAuthSession?: () => Promise<{
@@ -314,6 +476,28 @@ export interface DesktopSystemTelemetryPayload {
     supportsAv1HardwareHint: boolean;
     supportsHevcHardwareHint: boolean;
     gpuCount: number;
+    vramMb?: number | null;
+    d3d11FeatureLevel?: string | null;
+    nativeVideoProbe?: {
+      nativeModuleLoaded: boolean;
+      dxgiReady: boolean;
+      d3d11Ready: boolean;
+      mediaFoundationReady: boolean;
+      hwEncoders: {
+        h264: boolean;
+        hevc: boolean;
+        av1: boolean;
+        vp9: boolean;
+        names: string[];
+      } | null;
+      hwDecoders: {
+        h264: boolean;
+        hevc: boolean;
+        av1: boolean;
+        vp9: boolean;
+      } | null;
+      fallbackReason: string | null;
+    };
   };
   displays: {
     count: number;
@@ -341,6 +525,99 @@ export interface DesktopSystemTelemetryPayload {
     totalMemoryGb: number;
     freeMemoryGb: number;
   };
+}
+
+export type DesktopWindowsAudioMode = 'app-exclusive' | 'screen-mixer' | 'muted';
+
+export interface DesktopWindowsAudioCapabilities {
+  supported: boolean;
+  platform: string;
+  nativeModuleLoaded: boolean;
+  processLoopbackSupported: boolean;
+  microphoneCaptureAllowed: boolean;
+  systemLoopbackFallbackAllowed: boolean;
+  windowsBuild: number | null;
+  reason: string | null;
+}
+
+export interface DesktopWindowsAudioAppSession {
+  appKey: string;
+  pid: number;
+  pids: number[];
+  processName: string;
+  displayName: string;
+  isPlaying: boolean;
+  peakLevel: number;
+  state: string;
+  isSharedProcess: boolean;
+  sharedProcessWarning: string | null;
+}
+
+export interface DesktopWindowsAudioMixerSelection {
+  appKey: string;
+  pid?: number | null;
+  pids?: number[];
+  processName: string;
+  displayName: string;
+  enabled: boolean;
+  muted: boolean;
+  volume: number;
+  status?: string;
+  peakLevel?: number;
+  isSharedProcess?: boolean;
+}
+
+export interface DesktopWindowsWindowProcessResolution {
+  ok: boolean;
+  hwnd?: number | null;
+  pid?: number | null;
+  processName?: string | null;
+  displayName?: string | null;
+  appKey?: string | null;
+  isSharedProcess?: boolean;
+  sharedProcessWarning?: string | null;
+  resolvedBy?: string;
+  error?: string;
+}
+
+export interface DesktopWindowsAudioState {
+  mode: DesktopWindowsAudioMode;
+  status:
+    | 'idle'
+    | 'active'
+    | 'waiting-audio'
+    | 'process-exited'
+    | 'unsupported'
+    | 'error';
+  capabilities: DesktopWindowsAudioCapabilities;
+  notice: string | null;
+  errorCode: string | null;
+  sharedProcessWarning: string | null;
+  targetApp: {
+    appKey: string;
+    pid: number;
+    processName: string;
+    displayName: string;
+    isSharedProcess: boolean;
+  } | null;
+  selectedApps: DesktopWindowsAudioMixerSelection[];
+  availableApps: DesktopWindowsAudioAppSession[];
+  activeCapturePids: number[];
+  sampleRate: number;
+  channels: number;
+  allowSystemLoopbackFallback: boolean;
+  capturesMicrophone: boolean;
+}
+
+export interface DesktopWindowsAudioPcmPacket {
+  sequence: number;
+  sampleRate: number;
+  channels: number;
+  frames: number;
+  peakLeft: number;
+  peakRight: number;
+  activeSourceCount: number;
+  pcmBuffer: ArrayBuffer | Uint8Array | Float32Array;
 }
 
 declare global {

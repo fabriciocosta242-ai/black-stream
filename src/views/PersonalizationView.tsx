@@ -592,14 +592,17 @@ export const PersonalizationView = memo(function PersonalizationView({
       ? draftTheme.globalStyle
       : draftTheme.elementStyles[activeTarget];
 
-  const showDesktopMiniPanelOptions =
-    getPlatformCapabilities().supportsGlobalF10MiniPanel;
+  const platformCaps = getPlatformCapabilities();
+  const showDesktopMiniPanelOptions = platformCaps.supportsGlobalF10MiniPanel;
+  const showDesktopMiniBlackOptions = platformCaps.supportsMiniBlack;
   const visibleVisualTargets = useMemo(
     () =>
-      showDesktopMiniPanelOptions
-        ? APP_VISUAL_ELEMENT_TARGETS
-        : APP_VISUAL_ELEMENT_TARGETS.filter((t) => t.id !== 'floatingPanel'),
-    [showDesktopMiniPanelOptions],
+      APP_VISUAL_ELEMENT_TARGETS.filter((t) => {
+        if (t.id === 'floatingPanel' && !showDesktopMiniPanelOptions) return false;
+        if (t.id === 'miniPlayer' && !showDesktopMiniBlackOptions) return false;
+        return true;
+      }),
+    [showDesktopMiniPanelOptions, showDesktopMiniBlackOptions],
   );
   const activeTargetDescriptor = visibleVisualTargets.find(
     (t) => t.id === activeTarget,
@@ -1141,9 +1144,9 @@ export const PersonalizationView = memo(function PersonalizationView({
                 >
                   <div className="flex items-center justify-between text-[10px]">
                     <span className="font-semibold uppercase tracking-wider text-white">
-                      Painel F10
+                      Mini Black
                     </span>
-                    <span className="font-mono-tabular text-[#FCA5A5]">60 FPS</span>
+                    <span className="font-mono-tabular text-[#FCA5A5]">F10</span>
                   </div>
                   <p className="text-[10px] text-[#A1A1AA]">
                     {getVisualStyleLabel(
@@ -1156,31 +1159,33 @@ export const PersonalizationView = memo(function PersonalizationView({
                 </div>
               )}
 
-              {/* Mini Black */}
-              <div
-                data-bs-fx={resolveEffectiveElementStyle(
-                  effectivePreviewTheme,
-                  'miniPlayer',
-                )}
-                style={{
-                  borderWidth: `${effectivePreviewTheme.controls.borderThickness}px`,
-                  borderRadius: `${effectivePreviewTheme.controls.borderRadius}px`,
-                }}
-                className="border border-white/[0.12] bg-[#0A080C] p-3 space-y-1.5"
-              >
-                <div className="flex items-center justify-between text-[10px]">
-                  <span className="font-semibold text-white">Mini Black</span>
-                  <span className="text-[#A1A1AA]">PiP</span>
-                </div>
-                <p className="text-[10px] text-[#A1A1AA]">
-                  {getVisualStyleLabel(
-                    resolveEffectiveElementStyle(
-                      effectivePreviewTheme,
-                      'miniPlayer',
-                    ),
+              {/* Mini Tela (Desktop only) */}
+              {showDesktopMiniBlackOptions && (
+                <div
+                  data-bs-fx={resolveEffectiveElementStyle(
+                    effectivePreviewTheme,
+                    'miniPlayer',
                   )}
-                </p>
-              </div>
+                  style={{
+                    borderWidth: `${effectivePreviewTheme.controls.borderThickness}px`,
+                    borderRadius: `${effectivePreviewTheme.controls.borderRadius}px`,
+                  }}
+                  className="border border-white/[0.12] bg-[#0A080C] p-3 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-semibold text-white">Mini Tela</span>
+                    <span className="font-mono-tabular text-[#A1A1AA]">F9</span>
+                  </div>
+                  <p className="text-[10px] text-[#A1A1AA]">
+                    {getVisualStyleLabel(
+                      resolveEffectiveElementStyle(
+                        effectivePreviewTheme,
+                        'miniPlayer',
+                      ),
+                    )}
+                  </p>
+                </div>
+              )}
 
               {/* Dialog Chip */}
               <div
@@ -2403,10 +2408,10 @@ export const PersonalizationView = memo(function PersonalizationView({
             <div className="rounded-xl border border-white/[0.08] bg-[#070609] p-4 flex items-center justify-between gap-3">
               <div>
                 <span className="block text-xs font-semibold text-white">
-                  Abrir Mini Painel (F10) ao iniciar live
+                  Abrir Mini Black (F10) ao iniciar live
                 </span>
                 <span className="text-[11px] text-[#A1A1AA]">
-                  Mostra o Mini Painel flutuante automaticamente ao entrar ao vivo no aplicativo Windows.
+                  Mostra o Mini Black flutuante automaticamente ao entrar ao vivo no aplicativo Windows.
                 </span>
               </div>
               <button

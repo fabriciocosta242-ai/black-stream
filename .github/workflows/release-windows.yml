@@ -60,11 +60,15 @@ jobs:
         env:
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY || secrets.VITE_SUPABASE_PUBLISHABLE_KEY }}
-          VITE_BLACK_STREAM_API_URL: ${{ vars.VITE_BLACK_STREAM_API_URL || secrets.VITE_BLACK_STREAM_API_URL }}
+          VITE_BLACK_STREAM_API_URL: ${{ vars.VITE_BLACK_STREAM_API_URL || secrets.VITE_BLACK_STREAM_API_URL || 'https://black-stream.ai.studio' }}
           VITE_BLACK_STREAM_UPDATE_URL: ${{ vars.VITE_BLACK_STREAM_UPDATE_URL || secrets.VITE_BLACK_STREAM_UPDATE_URL }}
         run: |
           if (-not $env:VITE_SUPABASE_URL -or -not $env:VITE_SUPABASE_PUBLISHABLE_KEY -or -not $env:VITE_BLACK_STREAM_API_URL) {
             Write-Error "Configure VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY e VITE_BLACK_STREAM_API_URL em GitHub Actions Variables/Secrets antes de publicar."
+            exit 1
+          }
+          if ($env:VITE_BLACK_STREAM_API_URL -match '(?i)black-stream\.onrender\.com') {
+            Write-Error "VITE_BLACK_STREAM_API_URL ainda aponta para o Render legado (black-stream.onrender.com). Atualize para https://black-stream.ai.studio nas Variables/Secrets do GitHub Actions."
             exit 1
           }
           $lines = @(
@@ -77,6 +81,11 @@ jobs:
           }
           # Write UTF-8 without BOM cleanly for Vite
           [System.IO.File]::WriteAllLines("$PWD\.env.production.local", $lines, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Build Windows native WASAPI audio & hardware video addons
+        run: |
+          npm run desktop:build-audio-native
+          npm run desktop:build-video-native
 
       - name: Build and publish Windows NSIS installer + auto-update metadata (latest.yml & .blockmap)
         env:
@@ -91,6 +100,16 @@ jobs:
           } else {
             npm run dist:win
           }
+
+      - name: Verify local auto-update artifacts (latest.yml, .blockmap, SHA-512, app-update.yml)
+        run: node scripts/verifyDesktopReleaseArtifacts.cjs
+
+      - name: Verify published GitHub Release contains latest.yml, .exe and .blockmap
+        if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish_release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+        run: node scripts/verifyDesktopReleaseArtifacts.cjs --verify-github-tag "$REF_NAME"
 
       - name: Upload installer & update metadata as workflow artifacts
         uses: actions/upload-artifact@v4

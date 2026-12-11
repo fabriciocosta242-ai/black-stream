@@ -303,6 +303,7 @@ export interface PublicStream {
   roomName: string;
   title: string;
   hostName: string;
+  hostUserId?: string | null;
   quality: StreamQuality;
   fps: StreamFps;
   actualWidth: number | null;
@@ -774,6 +775,7 @@ export interface FriendSummary {
   profileCustomization: ProfileCustomizationConfig;
   isOnline: boolean;
   presenceStatus: VisiblePresenceStatus;
+  lastSeenAt?: number | null;
   isFriend: boolean;
   requestDirection?: 'incoming' | 'outgoing' | null;
   requestId?: string | null;
@@ -973,6 +975,7 @@ export type RealtimeServerEvent =
       userId: string;
       presenceStatus: VisiblePresenceStatus;
       isOnline: boolean;
+      lastSeenAt?: number | null;
     }
   | { type: 'notification:new'; notification: UserNotification }
   | { type: 'notifications:sync'; unreadCount: number }

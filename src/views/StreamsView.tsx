@@ -5,6 +5,11 @@ import {
   joinStreamByCode,
   JoinStreamError,
 } from '../lib/streamDirectory';
+import { isElectronDesktopEnvironment } from '../lib/platform';
+import {
+  hasStoredSupabaseSessionHint,
+  isSupabaseConfigured,
+} from '../lib/supabaseClient';
 import {
   formatStreamQualityLabel,
   type JoinStreamResponse,
@@ -50,7 +55,8 @@ export const StreamsView = memo(function StreamsView({
 
   async function handleJoinByCode(e: React.FormEvent) {
     e.preventDefault();
-    const cleaned = accessCode.trim().toUpperCase();
+    const isDesktop = isElectronDesktopEnvironment();
+    const cleaned = isDesktop ? accessCode.trim() : accessCode.trim().toUpperCase();
     if (!cleaned) {
       setErrorMsg('Digite o código de convite da Live privada.');
       return;
@@ -60,12 +66,15 @@ export const StreamsView = memo(function StreamsView({
     setErrorMsg(null);
     try {
       let joined: JoinStreamResponse;
+      const canTryFriendsCode =
+        isAuthenticated ||
+        (isDesktop && isSupabaseConfigured() && hasStoredSupabaseSessionHint());
       try {
         joined = await joinGuestStreamByInvite(cleaned);
         onGuestAuthorized?.();
       } catch (guestErr) {
         if (
-          isAuthenticated &&
+          canTryFriendsCode &&
           guestErr instanceof JoinStreamError &&
           guestErr.status === 404
         ) {

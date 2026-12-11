@@ -851,8 +851,8 @@ test('Supabase supports 12 distinct user accounts with isolated customizations, 
       assert.equal(updatedUser.preferences.visualTheme.globalStyle, style.id);
 
       const shortcuts = createDefaultShortcutMap();
-      shortcuts.miniBlackToggle = {
-        ...shortcuts.miniBlackToggle,
+      shortcuts.playerMuteToggle = {
+        ...shortcuts.playerMuteToggle,
         code: `Key${String.fromCharCode(65 + idx)}`,
         key: String.fromCharCode(97 + idx),
         label: String.fromCharCode(65 + idx),

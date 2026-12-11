@@ -2,6 +2,9 @@ appId: com.blackstream.desktop
 productName: BLACK STREAM
 copyright: Copyright © 2026 BLACK STREAM
 asar: true
+asarUnpack:
+  - "native/windows-wasapi-loopback/build/Release/*.node"
+  - "native/windows-video-accel/build/Release/*.node"
 compression: normal
 npmRebuild: false
 nodeGypRebuild: false
@@ -18,9 +21,12 @@ protocols:
 
 # Auto-update distribution channel via GitHub Releases (generates latest.yml,
 # .blockmap for delta updates, and resources/app-update.yml automatically).
-# In GitHub Actions, owner/repo are resolved automatically from GITHUB_REPOSITORY.
+# Explicit owner/repo guarantee deterministic app-update.yml generation both in
+# GitHub Actions and local Windows builds.
 publish:
   - provider: github
+    owner: fabriciocosta242-ai
+    repo: black-stream
     releaseType: release
     vPrefixedTagName: true
     publishAutoUpdate: true
@@ -43,6 +49,16 @@ files:
       - "assets/icon.png"
       - "!nsis/**/*"
       - "!**/*.test.*"
+  - from: native/windows-wasapi-loopback
+    to: native/windows-wasapi-loopback
+    filter:
+      - "index.cjs"
+      - "build/Release/*.node"
+  - from: native/windows-video-accel
+    to: native/windows-video-accel
+    filter:
+      - "index.cjs"
+      - "build/Release/*.node"
   - package.json
   - "!node_modules/**/*"
   - "node_modules/electron-updater/**/*"

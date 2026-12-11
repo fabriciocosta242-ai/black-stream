@@ -183,6 +183,7 @@ test('Platform detection cleanly separates Web browsers, Windows Electron Deskto
     supportsSystemTray: false,
     supportsLaunchAtLogin: false,
     supportsGlobalF10MiniPanel: false,
+    supportsMiniBlack: false,
     supportsDesktopAutoUpdater: false,
     supportsDesktopSourcePicker: false,
     supportsDesktopOAuth: false,
@@ -204,6 +205,7 @@ test('Platform detection cleanly separates Web browsers, Windows Electron Deskto
     supportsSystemTray: true,
     supportsLaunchAtLogin: true,
     supportsGlobalF10MiniPanel: true,
+    supportsMiniBlack: true,
     supportsDesktopAutoUpdater: true,
     supportsDesktopSourcePicker: true,
     supportsDesktopOAuth: true,
@@ -253,23 +255,37 @@ test('WEB UI isolation: Settings, Shortcuts, Updater, and Capabilities never exp
     assert.equal(renderToStaticMarkup(React.createElement(DesktopUpdateBanner)), '');
     assert.equal(isDesktopUpdaterBridgeAvailable(), false);
 
-    // 2) Shortcuts list excludes F10 floating panel on Web while preserving Web shortcuts
+    // 2) Shortcuts list exposes ONLY the 11 kept shortcuts (no F10, no Mini Black, no removed shortcuts)
     const webShortcuts = getVisibleShortcutDefinitions(undefined, { isDesktop: false });
-    assert.equal(
-      webShortcuts.some((s) => s.id === 'floatingPanelToggle'),
-      false,
-      'F10 floatingPanelToggle must NOT appear in Web shortcuts',
-    );
+    assert.equal(webShortcuts.length, 11);
     assert.equal(
       webShortcuts.some((s) => s.id === 'broadcastStart'),
       true,
       'Shared broadcastStart shortcut must remain available on Web',
     );
     assert.equal(
+      webShortcuts.some((s) => s.id === 'broadcastStopRequest'),
+      true,
+      'Shared broadcastStopRequest shortcut must remain available on Web',
+    );
+    assert.equal(
       webShortcuts.some((s) => s.id === 'playerPlayPause'),
       true,
       'Shared playerPlayPause shortcut must remain available on Web',
     );
+    assert.equal(
+      webShortcuts.some((s) => s.id === 'playerMuteToggle'),
+      true,
+      'Shared playerMuteToggle shortcut must remain available on Web',
+    );
+    assert.equal(
+      webShortcuts.some((s) => s.id === 'playerFullscreenToggle'),
+      true,
+      'Shared playerFullscreenToggle shortcut must remain available on Web',
+    );
+
+    // Mini Black is strictly disabled on Web/Mobile Web
+    assert.equal(getPlatformCapabilities().supportsMiniBlack, false);
 
     const shortcutsHtml = renderToStaticMarkup(
       React.createElement(ShortcutsSettingsPanel, {
@@ -310,30 +326,44 @@ test('DESKTOP WINDOWS UI: Startup/Tray settings, F10 global shortcut, Mini Panel
     // 2) Updater bridge is detected on Windows Electron
     assert.equal(isDesktopUpdaterBridgeAvailable(), true);
 
-    // 3) Shortcuts list includes F10 global Mini Panel and Desktop scope banner
+    // 3) Desktop preserves Mini Tela (F9) & Mini Black (F10) in Player (13 total)
+    assert.equal(getPlatformCapabilities().supportsMiniBlack, true);
     const desktopShortcuts = getVisibleShortcutDefinitions(undefined, { isDesktop: true });
+    assert.equal(desktopShortcuts.length, 13);
+    assert.equal(
+      desktopShortcuts.some((s) => s.id === 'miniBlackToggle'),
+      true,
+      'miniBlackToggle (Mini Tela F9) MUST remain available on Desktop Windows',
+    );
     assert.equal(
       desktopShortcuts.some((s) => s.id === 'floatingPanelToggle'),
       true,
-      'F10 floatingPanelToggle MUST appear on Desktop Windows',
+      'floatingPanelToggle (Mini Black F10) MUST be available on Desktop Windows',
+    );
+    assert.equal(
+      desktopShortcuts.some((s) => s.id === 'broadcastStopRequest'),
+      true,
+      'broadcastStopRequest MUST appear on Desktop Windows',
     );
     const shortcutsHtml = renderToStaticMarkup(
       React.createElement(ShortcutsSettingsPanel, {
-        shortcutMap: createDefaultShortcutMap(),
+        shortcutMap: createDefaultShortcutMap({ isDesktop: true }),
         onChangeShortcutMap: () => {},
         onResetAllShortcuts: () => {},
       }),
     );
     assert.ok(shortcutsHtml.includes('Modo Desktop ativo'));
-    assert.ok(shortcutsHtml.includes('F10'));
-    assert.ok(shortcutsHtml.includes('Mini Painel flutuante'));
     assert.ok(shortcutsHtml.includes('Global no Desktop'));
+    assert.ok(shortcutsHtml.includes('Mini Tela'), 'Desktop ShortcutsSettingsPanel MUST show Mini Tela shortcut');
+    assert.ok(shortcutsHtml.includes('Mini Black'), 'Desktop ShortcutsSettingsPanel MUST show Mini Black shortcut');
+    assert.ok(shortcutsHtml.includes('F9'), 'Desktop ShortcutsSettingsPanel MUST show F9');
+    assert.ok(shortcutsHtml.includes('F10'), 'Desktop ShortcutsSettingsPanel MUST show F10');
 
-    // 4) F10 Electron Overlay Mini Panel renders both pre-live mode selection and actions
+    // 4) Electron Mini Black (F10) Broadcast Control HUD remains preserved on Desktop Windows
     const overlayHtml = renderToStaticMarkup(React.createElement(ElectronOverlayHud));
-    assert.ok(overlayHtml.includes('BLACK STREAM · Mini Painel'));
+    assert.ok(overlayHtml.includes('BLACK STREAM · Mini Black'));
     assert.ok(overlayHtml.includes('Transmitir para amigos'));
-    assert.ok(overlayHtml.includes('Transmissão privada por código'));
+    assert.ok(overlayHtml.includes('Transmitir por convite'));
     assert.ok(overlayHtml.includes('Iniciar transmissão'));
     assert.ok(overlayHtml.includes('Abrir app'));
     assert.ok(overlayHtml.includes('Configurações'));
@@ -568,7 +598,7 @@ test('Shared features work on BOTH Web and Desktop Windows with full bidirection
 
 test('Structural guards ensure Web cannot trigger Electron HUD routes, F10 mini panel, Desktop cards, or alter updater/version', () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as { version: string };
-  assert.equal(pkg.version, '1.0.0', 'package.json version must stay 1.0.0');
+  assert.equal(pkg.version, '1.0.3', 'package.json version must stay 1.0.3');
 
   const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
   assert.ok(appSrc.includes('if (!isElectronDesktopEnvironment()) return null;'));
@@ -581,7 +611,12 @@ test('Structural guards ensure Web cannot trigger Electron HUD routes, F10 mini 
 
   const personalizationSrc = fs.readFileSync(path.resolve('src/views/PersonalizationView.tsx'), 'utf8');
   assert.ok(personalizationSrc.includes('showDesktopMiniPanelOptions'));
-  assert.ok(personalizationSrc.includes("t.id !== 'floatingPanel'"));
+  assert.ok(personalizationSrc.includes('showDesktopMiniBlackOptions'));
+  assert.ok(personalizationSrc.includes("t.id === 'floatingPanel'"));
+  assert.ok(personalizationSrc.includes("t.id === 'miniPlayer'"));
+
+  const watchSrc = fs.readFileSync(path.resolve('src/views/WatchView.tsx'), 'utf8');
+  assert.ok(watchSrc.includes('getPlatformCapabilities().supportsMiniBlack'));
 
   const broadcastSrc = fs.readFileSync(path.resolve('src/views/BroadcastView.tsx'), 'utf8');
   assert.ok(broadcastSrc.includes('getPlatformCapabilities().supportsGlobalF10MiniPanel'));

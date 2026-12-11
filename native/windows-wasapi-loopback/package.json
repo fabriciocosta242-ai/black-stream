@@ -1,0 +1,17 @@
+{
+  "name": "blackstream-wasapi-loopback",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Native Windows WASAPI Process Loopback (N-API C++17) capture and audio session enumerator for BLACK STREAM Desktop",
+  "main": "index.cjs",
+  "os": ["win32"],
+  "gypfile": true,
+  "scripts": {
+    "build": "node-gyp rebuild",
+    "build:electron": "node ../../scripts/buildWindowsAudioAddon.mjs",
+    "clean": "node-gyp clean"
+  },
+  "dependencies": {
+    "node-addon-api": "^8.3.0"
+  }
+}

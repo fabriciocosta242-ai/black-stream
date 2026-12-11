@@ -379,13 +379,13 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
       );
       fs.writeFileSync(
         path.join(tmpEnvDir, '.env.production.local'),
-        '\uFEFFVITE_BLACK_STREAM_API_URL=https://black-stream.onrender.com/\r\nVITE_SUPABASE_URL=https://demo.supabase.co\r\nSUPABASE_SERVICE_ROLE_KEY=secret_2\r\n',
+        '\uFEFFVITE_BLACK_STREAM_API_URL=https://black-stream.ai.studio/\r\nVITE_SUPABASE_URL=https://demo.supabase.co\r\nSUPABASE_SERVICE_ROLE_KEY=secret_2\r\n',
         'utf8',
       );
       const fromBom = resolvePublicBuildEnv('production', tmpEnvDir, {
         VITE_BLACK_STREAM_API_URL: '',
       });
-      assert.equal(fromBom.apiBaseUrl, 'https://black-stream.onrender.com');
+      assert.equal(fromBom.apiBaseUrl, 'https://black-stream.ai.studio');
       assert.equal(fromBom.supabaseUrl, 'https://demo.supabase.co');
       assert.equal(
         'SUPABASE_SERVICE_ROLE_KEY' in (fromBom as unknown as Record<string, unknown>),
@@ -396,13 +396,13 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
       const utf16Content = Buffer.concat([
         Buffer.from([0xff, 0xfe]),
         Buffer.from(
-          'VITE_BLACK_STREAM_API_URL=https://black-stream.onrender.com\r\n',
+          'VITE_BLACK_STREAM_API_URL=https://black-stream.ai.studio\r\n',
           'utf16le',
         ),
       ]);
       fs.writeFileSync(path.join(tmpEnvDir, '.env.production.local'), utf16Content);
       const fromUtf16 = resolvePublicBuildEnv('production', tmpEnvDir, {});
-      assert.equal(fromUtf16.apiBaseUrl, 'https://black-stream.onrender.com');
+      assert.equal(fromUtf16.apiBaseUrl, 'https://black-stream.ai.studio');
     } finally {
       fs.rmSync(tmpEnvDir, { recursive: true, force: true });
     }
@@ -418,7 +418,7 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
       fs.writeFileSync(
         path.join(tmpEnvDir, '.env.production.local'),
         [
-          '\uFEFFVITE_BLACK_STREAM_API_URL=https://black-stream.onrender.com',
+          '\uFEFFVITE_BLACK_STREAM_API_URL=https://black-stream.ai.studio',
           'VITE_SUPABASE_URL=https://demo.supabase.co',
           'VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_demo_only',
           `SUPABASE_SERVICE_ROLE_KEY=${secretSentinel}`,
@@ -440,7 +440,7 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
       assert.equal(manifestRaw.includes(secretSentinel), false);
       assert.equal(manifestRaw.includes('sb_publishable_demo_only'), false);
       const manifest = JSON.parse(manifestRaw) as { apiBaseUrl?: unknown };
-      assert.deepEqual(manifest, { apiBaseUrl: 'https://black-stream.onrender.com' });
+      assert.deepEqual(manifest, { apiBaseUrl: 'https://black-stream.ai.studio' });
 
       // 2. Verify compiled JS bundle embeds the production backend URL and zero secrets
       const assetsDir = path.join(tmpOutDir, 'assets');
@@ -453,7 +453,7 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
           false,
           `Bundle ${file} não pode conter segredos do servidor`,
         );
-        if (content.includes('https://black-stream.onrender.com')) {
+        if (content.includes('https://black-stream.ai.studio')) {
           foundBackendUrl = true;
         }
       }
@@ -470,7 +470,7 @@ describe('Desktop Backend Connectivity, CORS, SSE/WS Routing & Electron OAuth', 
         distDir: tmpOutDir,
       });
       assert.equal(packagedCfg.mode, 'local-dist');
-      assert.equal(packagedCfg.apiBaseUrl, 'https://black-stream.onrender.com');
+      assert.equal(packagedCfg.apiBaseUrl, 'https://black-stream.ai.studio');
 
       // 4. Verify runtime env override still takes precedence over bundled manifest
       const overrideCfg = runtimeConfig.resolveDesktopRuntimeConfig({

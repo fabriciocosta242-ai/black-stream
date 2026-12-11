@@ -20,6 +20,8 @@ const LOCAL_APP_HOST = 'app';
 const LOCAL_APP_ORIGIN = `${LOCAL_APP_SCHEME}://${LOCAL_APP_HOST}`;
 const LOCAL_APP_URL = `${LOCAL_APP_ORIGIN}/`;
 const DESKTOP_RUNTIME_MANIFEST_FILENAME = 'desktop-runtime.json';
+const OFFICIAL_PRODUCTION_API_URL = 'https://black-stream.ai.studio';
+const DEPRECATED_API_HOSTS = new Set(['black-stream.onrender.com']);
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -66,9 +68,18 @@ function parseHttpUrl(rawValue) {
   }
 }
 
-function parseOptionalApiBaseUrl(rawValue) {
+function isDeprecatedApiHost(rawValue) {
+  const parsed = parseHttpUrl(rawValue);
+  if (!parsed) return false;
+  return DEPRECATED_API_HOSTS.has(parsed.hostname.toLowerCase());
+}
+
+function parseOptionalApiBaseUrl(rawValue, options = {}) {
   const parsed = parseHttpUrl(rawValue);
   if (!parsed) return null;
+  if (!options.allowDeprecated && DEPRECATED_API_HOSTS.has(parsed.hostname.toLowerCase())) {
+    return null;
+  }
   return parsed.origin + parsed.pathname.replace(/\/+$/, '');
 }
 
@@ -104,6 +115,11 @@ function readBundledDesktopApiBaseUrl(distDir, io = {}) {
  * Resolves how Electron should load BLACK STREAM:
  * 1. Explicit BLACK_STREAM_DESKTOP_URL (http/https) -> remote/custom dev URL.
  * 2. Packaged app (app.isPackaged === true) OR BLACK_STREAM_USE_LOCAL_DIST=1 -> local dist/ via blackstream://app/.
+ *    In packaged mode, apiBaseUrl resolves with priority:
+ *      env (BLACK_STREAM_API_URL / VITE_BLACK_STREAM_API_URL)
+ *      -> dist/desktop-runtime.json
+ *      -> OFFICIAL_PRODUCTION_API_URL (https://black-stream.ai.studio).
+ *    Legacy Render URLs (black-stream.onrender.com) are always rejected.
  * 3. Default unpackaged development -> http://localhost:3000.
  */
 function resolveDesktopRuntimeConfig(options = {}) {
@@ -150,15 +166,20 @@ function resolveDesktopRuntimeConfig(options = {}) {
   if (isPackaged || forceLocalDist) {
     // Packaged Windows/macOS builds do not have .env.production.local in process.env.
     // Read the public-only build manifest dist/desktop-runtime.json (packaged inside app.asar)
-    // whenever no explicit runtime env override is provided.
+    // whenever no explicit runtime env override is provided, falling back to the official
+    // Cloud Run production backend in packaged mode (never legacy Render).
     const bundled = readBundledDesktopManifest(distDir, options.io);
+    const packagedFallback =
+      isPackaged && !options.disableProductionFallback
+        ? OFFICIAL_PRODUCTION_API_URL
+        : null;
     return {
       mode: 'local-dist',
       appUrl: LOCAL_APP_URL,
       origin: LOCAL_APP_ORIGIN,
       distDir,
       useLocalProtocol: true,
-      apiBaseUrl: envApiBaseUrl || bundled.apiBaseUrl,
+      apiBaseUrl: envApiBaseUrl || bundled.apiBaseUrl || packagedFallback,
       updateFeedUrl: envUpdateFeedUrl || bundled.updateFeedUrl,
     };
   }
@@ -474,6 +495,7 @@ module.exports = {
   APP_NAME,
   APP_USER_MODEL_ID,
   DEFAULT_DEV_URL,
+  DEPRECATED_API_HOSTS,
   DESKTOP_OAUTH_FOCUS_URL,
   DESKTOP_RUNTIME_MANIFEST_FILENAME,
   LOCAL_APP_SCHEME,
@@ -481,11 +503,13 @@ module.exports = {
   LOCAL_APP_ORIGIN,
   LOCAL_APP_URL,
   MIME_TYPES,
+  OFFICIAL_PRODUCTION_API_URL,
   buildProxyResponseHeaders,
   buildWindowUrl,
   getMimeType,
   isAllowedNavigationUrl,
   isAllowedOAuthExternalUrl,
+  isDeprecatedApiHost,
   isDesktopFocusProtocolUrl,
   isOAuthProviderUrl,
   isSafeExternalUrl,
