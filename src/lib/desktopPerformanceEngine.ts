@@ -10,8 +10,16 @@
  *  - Configured vs Achieved live health evaluation: detects capture FPS cap, encoder drop,
  *    HW->SW fallback, or network congestion WITHOUT silently hijacking manual user choices
  */
-import type { HardwareCapabilitiesReport, LiveEncoderDiagnostics } from './hardwareAcceleration';
-import type { DesktopSystemTelemetryPayload } from './overlayHotkey';
+import type {
+  GpuAdapterInfo,
+  GpuVendor,
+  HardwareCapabilitiesReport,
+  LiveEncoderDiagnostics,
+} from './hardwareAcceleration';
+import type {
+  DesktopDetectedGpuAdapter,
+  DesktopSystemTelemetryPayload,
+} from './overlayHotkey';
 import {
   MAX_DESKTOP_MANUAL_BITRATE_MBPS,
   MIN_MANUAL_BITRATE_MBPS,
@@ -20,11 +28,13 @@ import {
   getBitrateForPreset,
   type DesktopCaptureEngine,
   type DesktopCodecPreference,
+  type DesktopGpuPreference,
   type DesktopPerformanceMode,
   type DesktopPerformanceProfile,
   type HardwareAccelerationMode,
   type StreamFps,
   type StreamQuality,
+  type SupportedVideoCodec,
 } from '../shared/types';
 
 export const DESKTOP_PERF_STORAGE_KEY = 'black_stream_desktop_perf_v1';
@@ -47,6 +57,7 @@ export const DEFAULT_DESKTOP_PERFORMANCE_PROFILE: DesktopPerformanceProfile = {
   bitrateMode: 'auto',
   manualBitrateMbps: 14,
   hardwareAcceleration: 'auto',
+  gpuPreference: 'auto',
 };
 
 export interface DesktopBitrateBounds {
@@ -86,6 +97,19 @@ export interface DesktopCodecOptionState {
   unavailableReason: string | null;
 }
 
+export interface DesktopGpuOptionState {
+  id: DesktopGpuPreference;
+  label: string;
+  subtitle: string;
+  available: boolean;
+  compatible: boolean;
+  recommended: boolean;
+  gpuName: string | null;
+  encoderFamily: string;
+  warning: string | null;
+  unavailableReason: string | null;
+}
+
 export interface DesktopLiveHealthAlert {
   id: string;
   severity: 'info' | 'warning' | 'critical';
@@ -99,6 +123,11 @@ export interface DesktopLiveComparison {
   achievedResolution: string;
   configuredFps: number;
   captureFps: number | null;
+  captureIntervalMs: number | null;
+  encodeFps: number | null;
+  encodeTimeMs: number | null;
+  packetSendDelayMs: number | null;
+  keyFramesEncoded: number | null;
   sentFps: number | null;
   configuredBitrateMbps: number;
   effectiveBitrateMbps: number | null;
@@ -108,15 +137,32 @@ export interface DesktopLiveComparison {
   encoderImplementation: string;
   captureBackendLabel: string;
   rttMs: number | null;
+  jitterMs: number | null;
   packetLossPercent: number | null;
   qualityLimitationReason: string | null;
   droppedFrames: number | null;
   appCpuPercent: number | null;
   gpuProcessCpuPercent: number | null;
+  rendererProcessCpuPercent: number | null;
   gpuName: string;
   gpuEncodeStatus: string;
+  gpuPreferenceLabel: string;
+  selectedGpuLabel: string;
+  activeElectronGpuLabel: string;
+  captureGpuLabel: string;
+  gpuUsageLabel: string;
+  vramUsageMb: number | null;
+  vramBudgetMb: number | null;
+  vramUsagePercent: number | null;
+  gpuMismatchDetected: boolean;
+  gpuRequiresRestart: boolean;
+  softwareFallbackActive: boolean;
+  softwareFallbackReason: string | null;
   connectionStateLabel: string;
   fpsRatio: number | null;
+  bottleneckCategory: 'none' | 'capture' | 'cpu' | 'gpu' | 'network';
+  bottleneckLabel: string;
+  bottleneckDetail: string | null;
   overallStatus: 'optimal' | 'warning' | 'degraded';
   alerts: DesktopLiveHealthAlert[];
 }
@@ -171,6 +217,21 @@ export function sanitizeDesktopPerformanceProfile(
     input.hardwareAcceleration === 'disabled'
       ? input.hardwareAcceleration
       : fallback.hardwareAcceleration;
+  const fallbackGpuPref: DesktopGpuPreference =
+    fallback.gpuPreference === 'dedicated' ||
+    fallback.gpuPreference === 'integrated' ||
+    fallback.gpuPreference === 'cpu'
+      ? fallback.gpuPreference
+      : 'auto';
+  const gpuPreference: DesktopGpuPreference =
+    input.gpuPreference === 'auto' ||
+    input.gpuPreference === 'dedicated' ||
+    input.gpuPreference === 'integrated' ||
+    input.gpuPreference === 'cpu'
+      ? input.gpuPreference
+      : hardwareAcceleration === 'disabled'
+        ? 'cpu'
+        : fallbackGpuPref;
 
   return {
     mode,
@@ -180,7 +241,8 @@ export function sanitizeDesktopPerformanceProfile(
     fps,
     bitrateMode,
     manualBitrateMbps,
-    hardwareAcceleration,
+    hardwareAcceleration: gpuPreference === 'cpu' ? 'disabled' : hardwareAcceleration,
+    gpuPreference,
   };
 }
 
@@ -624,6 +686,315 @@ export function evaluateDesktopCodecOptions(
   return options;
 }
 
+export function getDesktopGpuPreferenceLabel(
+  pref: DesktopGpuPreference | undefined,
+): string {
+  if (pref === 'dedicated') return 'GPU dedicada';
+  if (pref === 'integrated') return 'GPU integrada';
+  if (pref === 'cpu') return 'CPU / Software';
+  return 'Automático (recomendado)';
+}
+
+export function resolveEffectiveDesktopHardwareMode(
+  gpuPreference: DesktopGpuPreference | undefined,
+  hwMode: HardwareAccelerationMode,
+): HardwareAccelerationMode {
+  if (gpuPreference === 'cpu') return 'disabled';
+  if (gpuPreference === 'dedicated' || gpuPreference === 'integrated') {
+    return 'enabled';
+  }
+  return hwMode;
+}
+
+function mapTelemetryVendorToGpuVendor(
+  vendor: DesktopDetectedGpuAdapter['vendor'] | DesktopSystemTelemetryPayload['gpu']['vendor'] | undefined,
+): GpuVendor {
+  if (vendor === 'nvidia') return 'NVIDIA';
+  if (vendor === 'amd') return 'AMD';
+  if (vendor === 'intel') return 'Intel';
+  if (vendor === 'apple') return 'Apple';
+  return null;
+}
+
+/**
+ * Resolves the real GPU adapter info for Desktop Windows streaming decisions
+ * (NVENC/AMF/QSV codec ranking & RTX 3050 policy) by preferring Electron's
+ * verified DXGI/GPU-process adapter over potentially masked WebGL strings.
+ */
+export function resolveDesktopEffectiveGpuInfo(
+  baseGpu: GpuAdapterInfo | null | undefined,
+  sysTelemetry: DesktopSystemTelemetryPayload | null | undefined,
+  gpuPreference: DesktopGpuPreference = 'auto',
+): GpuAdapterInfo | null {
+  if (gpuPreference === 'cpu') {
+    return {
+      vendor: baseGpu?.vendor ?? null,
+      renderer: 'Software (CPU)',
+      rawVendor: baseGpu?.rawVendor ?? null,
+      isSoftwareRenderer: true,
+      source: baseGpu?.source ?? 'none',
+    };
+  }
+  const adapters = sysTelemetry?.gpu?.adapters ?? [];
+  const selection = sysTelemetry?.gpu?.selection ?? null;
+
+  // Prefer the GPU Electron is ACTUALLY running on right now so WebRTC policy
+  // never falsely assumes NVENC if Chromium is still running on Intel iGPU.
+  const activeAdapter =
+    (selection?.activeElectronGpuId
+      ? adapters.find((a) => a.id === selection.activeElectronGpuId)
+      : null) ??
+    adapters.find((a) => a.activeInElectron) ??
+    (selection?.selectedGpuId
+      ? adapters.find((a) => a.id === selection.selectedGpuId)
+      : null) ??
+    null;
+
+  if (activeAdapter) {
+    return {
+      vendor: mapTelemetryVendorToGpuVendor(activeAdapter.vendor),
+      renderer: activeAdapter.name,
+      rawVendor: activeAdapter.vendor.toUpperCase(),
+      isSoftwareRenderer: activeAdapter.kind === 'software',
+      source: baseGpu?.source ?? 'webgl',
+    };
+  }
+
+  if (sysTelemetry?.gpu && sysTelemetry.gpu.vendor !== 'unknown') {
+    return {
+      vendor: mapTelemetryVendorToGpuVendor(sysTelemetry.gpu.vendor),
+      renderer: sysTelemetry.gpu.renderer,
+      rawVendor: sysTelemetry.gpu.vendor.toUpperCase(),
+      isSoftwareRenderer: false,
+      source: baseGpu?.source ?? 'webgl',
+    };
+  }
+
+  return baseGpu ?? null;
+}
+
+/**
+ * Evaluates the 4 Desktop GPU selection options honestly against detected physical GPUs:
+ *  - Automático (recomendado)
+ *  - GPU dedicada
+ *  - GPU integrada (quando compatível)
+ *  - CPU/software (alternativa segura)
+ */
+export function evaluateDesktopGpuOptions(
+  sysTelemetry: DesktopSystemTelemetryPayload | null,
+): DesktopGpuOptionState[] {
+  const adapters = sysTelemetry?.gpu?.adapters ?? [];
+  const selection = sysTelemetry?.gpu?.selection ?? null;
+  const dedicatedAdapter =
+    adapters.find((a) => a.kind === 'dedicated' && a.encodeCapabilities.supported) ??
+    adapters.find((a) => a.kind === 'dedicated') ??
+    null;
+  const integratedAdapter =
+    adapters.find((a) => a.kind === 'integrated' && a.encodeCapabilities.supported) ??
+    adapters.find((a) => a.kind === 'integrated') ??
+    null;
+
+  const dedicatedAvailable = Boolean(dedicatedAdapter || selection?.dedicatedGpuAvailable);
+  const dedicatedCompatible = Boolean(
+    dedicatedAdapter?.encodeCapabilities.supported ?? selection?.dedicatedGpuCompatible,
+  );
+  const dedicatedName = dedicatedAdapter?.name ?? selection?.dedicatedGpuName ?? null;
+
+  const integratedAvailable = Boolean(integratedAdapter || selection?.integratedGpuAvailable);
+  const integratedCompatible = Boolean(
+    integratedAdapter?.encodeCapabilities.supported ?? selection?.integratedGpuCompatible,
+  );
+  const integratedName = integratedAdapter?.name ?? selection?.integratedGpuName ?? null;
+
+  const autoTargetName =
+    selection?.recommendedGpuName ??
+    (dedicatedCompatible ? dedicatedName : integratedCompatible ? integratedName : null);
+  const autoFamily =
+    (dedicatedCompatible
+      ? dedicatedAdapter?.encoderFamily
+      : integratedCompatible
+        ? integratedAdapter?.encoderFamily
+        : null) ??
+    sysTelemetry?.gpu?.hardwareEncoderFamily ??
+    'Hardware GPU';
+
+  return [
+    {
+      id: 'auto',
+      label: 'Automático (recomendado)',
+      subtitle: autoTargetName
+        ? `Prioriza ${autoTargetName} (${autoFamily})`
+        : 'Prioriza GPU dedicada compatível ou iGPU sem forçar hardware incompatível',
+      available: true,
+      compatible: true,
+      recommended: true,
+      gpuName: autoTargetName,
+      encoderFamily: autoFamily,
+      warning: null,
+      unavailableReason: null,
+    },
+    {
+      id: 'dedicated',
+      label: 'GPU dedicada',
+      subtitle: dedicatedName
+        ? `${dedicatedName}${dedicatedAdapter?.vramMb ? ` · ${Math.round(dedicatedAdapter.vramMb / 1024)} GB` : ''} · ${dedicatedAdapter?.encoderFamily ?? 'GPU HW'}`
+        : 'Nenhuma placa dedicada detectada',
+      available: dedicatedAvailable,
+      compatible: dedicatedCompatible,
+      recommended: false,
+      gpuName: dedicatedName,
+      encoderFamily: dedicatedAdapter?.encoderFamily ?? 'Indisponível',
+      warning:
+        dedicatedAvailable && !dedicatedCompatible
+          ? dedicatedAdapter?.encodeCapabilities.incompatibleReason ||
+            'Esta GPU dedicada não confirmou codificação por hardware — fallback seguro será aplicado.'
+          : null,
+      unavailableReason: !dedicatedAvailable
+        ? 'Este computador possui apenas GPU integrada.'
+        : !dedicatedCompatible
+          ? dedicatedAdapter?.encodeCapabilities.incompatibleReason ||
+            'GPU dedicada sem suporte a codificação por hardware.'
+          : null,
+    },
+    {
+      id: 'integrated',
+      label: 'GPU integrada',
+      subtitle: integratedName
+        ? `${integratedName} · ${integratedAdapter?.encoderFamily ?? 'Quick Sync / iGPU'}`
+        : 'Nenhuma GPU integrada detectada',
+      available: integratedAvailable,
+      compatible: integratedCompatible,
+      recommended: false,
+      gpuName: integratedName,
+      encoderFamily: integratedAdapter?.encoderFamily ?? 'Indisponível',
+      warning:
+        integratedAvailable && !integratedCompatible
+          ? 'GPU integrada detectada sem confirmação de codificação por hardware.'
+          : null,
+      unavailableReason: !integratedAvailable
+        ? 'Nenhuma GPU integrada detectada neste computador.'
+        : !integratedCompatible
+          ? 'GPU integrada não confirmou suporte a codificação por hardware.'
+          : null,
+    },
+    {
+      id: 'cpu',
+      label: 'CPU / Software',
+      subtitle: 'Codificação por software (VP8/CPU) como alternativa segura',
+      available: true,
+      compatible: true,
+      recommended: false,
+      gpuName: sysTelemetry?.cpu?.model ?? 'Processador (CPU)',
+      encoderFamily: 'Software (CPU)',
+      warning:
+        'Aumenta o uso do processador durante jogos pesados; recomendado apenas como alternativa.',
+      unavailableReason: null,
+    },
+  ];
+}
+
+/**
+ * Resolves the best concrete video codec for Desktop Windows taking into account
+ * the user's GPU preference, the active Electron GPU's real hardware encode capabilities
+ * (e.g., NVIDIA RTX 3050 NVENC supports H.264/HEVC, NOT VP9/AV1), and manual codec preference.
+ */
+export function resolveDesktopCodecForActiveGpu(params: {
+  preferredCodec: DesktopCodecPreference;
+  gpuPreference: DesktopGpuPreference;
+  sysTelemetry: DesktopSystemTelemetryPayload | null;
+  hwReport: HardwareCapabilitiesReport | null;
+  transport: 'livekit' | 'p2p';
+}): {
+  effectiveCodec: DesktopCodecPreference;
+  p2pPrimaryCodec: SupportedVideoCodec;
+  forcedSoftware: boolean;
+  reason: string | null;
+} {
+  const { preferredCodec, gpuPreference, sysTelemetry, hwReport, transport } = params;
+
+  if (gpuPreference === 'cpu') {
+    return {
+      effectiveCodec: 'auto',
+      p2pPrimaryCodec: 'vp8',
+      forcedSoftware: true,
+      reason: 'Modo CPU/software ativo — usando codificação por software (VP8).',
+    };
+  }
+
+  const adapters = sysTelemetry?.gpu?.adapters ?? [];
+  const selection = sysTelemetry?.gpu?.selection ?? null;
+  const activeAdapter =
+    (selection?.activeElectronGpuId
+      ? adapters.find((a) => a.id === selection.activeElectronGpuId)
+      : null) ??
+    adapters.find((a) => a.activeInElectron) ??
+    (selection?.selectedGpuId
+      ? adapters.find((a) => a.id === selection.selectedGpuId)
+      : null) ??
+    null;
+
+  // If the user pinned a specific codec, honor it unless that codec is impossible in WebRTC sender
+  if (preferredCodec !== 'auto') {
+    const detail = hwReport?.codecs.find((c) => c.codec === preferredCodec);
+    const senderOk = detail ? detail.senderSupported : preferredCodec !== 'h265';
+    if (senderOk) {
+      const p2pCodec: SupportedVideoCodec =
+        preferredCodec === 'h265' ? 'h264' : preferredCodec;
+      return {
+        effectiveCodec: preferredCodec,
+        p2pPrimaryCodec: p2pCodec,
+        forcedSoftware: false,
+        reason: null,
+      };
+    }
+  }
+
+  if (activeAdapter && activeAdapter.kind !== 'software' && activeAdapter.encodeCapabilities.supported) {
+    // NVIDIA NVENC (especially RTX 3050 / 30xx / 20xx / 16xx) accelerates H.264 & HEVC, NOT VP9/AV1.
+    // Prioritizing H.264 guarantees real NVENC hardware encoding instead of CPU fallback.
+    if (activeAdapter.vendor === 'nvidia') {
+      return {
+        effectiveCodec: 'h264',
+        p2pPrimaryCodec: 'h264',
+        forcedSoftware: false,
+        reason: `Priorizando H.264 para ${activeAdapter.name} (${activeAdapter.encoderFamily}).`,
+      };
+    }
+    if (activeAdapter.vendor === 'amd') {
+      // H.264 AMF has universal viewer decode + reliable low-latency Windows MediaFoundation VEA
+      return {
+        effectiveCodec: 'h264',
+        p2pPrimaryCodec: 'h264',
+        forcedSoftware: false,
+        reason: `Priorizando H.264 para ${activeAdapter.name} (${activeAdapter.encoderFamily}).`,
+      };
+    }
+    if (activeAdapter.vendor === 'intel') {
+      const h264Ready = activeAdapter.encodeCapabilities.h264;
+      const vp9Ready = activeAdapter.encodeCapabilities.vp9;
+      const chosen: SupportedVideoCodec = h264Ready ? 'h264' : vp9Ready ? 'vp9' : 'vp8';
+      return {
+        effectiveCodec: chosen === 'vp8' ? 'auto' : chosen,
+        p2pPrimaryCodec: chosen,
+        forcedSoftware: chosen === 'vp8',
+        reason: `Priorizando ${chosen.toUpperCase()} para ${activeAdapter.name} (${activeAdapter.encoderFamily}).`,
+      };
+    }
+  }
+
+  const fallbackP2p: SupportedVideoCodec =
+    transport === 'p2p' && hwReport?.preferredHardwareCodec && hwReport.preferredHardwareCodec !== 'h265'
+      ? hwReport.preferredHardwareCodec
+      : 'h264';
+
+  return {
+    effectiveCodec: preferredCodec,
+    p2pPrimaryCodec: fallbackP2p,
+    forcedSoftware: false,
+    reason: null,
+  };
+}
+
 /**
  * Computes an automatic intelligent Desktop Performance Profile recommendation
  * based on detected GPU, monitor resolution/Hz, and WebRTC hardware probes.
@@ -632,11 +1003,14 @@ export function buildRecommendedDesktopProfile(
   hwReport: HardwareCapabilitiesReport | null,
   sysTelemetry: DesktopSystemTelemetryPayload | null,
   currentCaptureEngine: DesktopCaptureEngine = 'wgc',
+  currentGpuPreference: DesktopGpuPreference = 'auto',
 ): DesktopPerformanceProfile {
-  const hwAvailable = Boolean(
-    sysTelemetry?.gpu.hardwareEncodeAvailable ||
-      hwReport?.encodeHardwareSupported === true,
-  );
+  const hwAvailable =
+    currentGpuPreference !== 'cpu' &&
+    Boolean(
+      sysTelemetry?.gpu.hardwareEncodeAvailable ||
+        hwReport?.encodeHardwareSupported === true,
+    );
   const maxHeight = sysTelemetry?.displays.maxHeight ?? 1080;
   const maxHz = sysTelemetry?.displays.maxRefreshRateHz ?? 60;
 
@@ -664,7 +1038,8 @@ export function buildRecommendedDesktopProfile(
     fps,
     bitrateMode: 'auto',
     manualBitrateMbps: bounds.recommendedMbps,
-    hardwareAcceleration: 'auto',
+    hardwareAcceleration: currentGpuPreference === 'cpu' ? 'disabled' : 'auto',
+    gpuPreference: currentGpuPreference,
   };
 }
 
@@ -678,6 +1053,7 @@ export function evaluateDesktopLiveComparison(params: {
   configuredBitrateBps: number;
   configuredCodec: DesktopCodecPreference;
   hardwareMode: HardwareAccelerationMode;
+  gpuPreference?: DesktopGpuPreference;
   diagnostics: LiveEncoderDiagnostics | null;
   sysTelemetry: DesktopSystemTelemetryPayload | null;
   connectionStateLabel: string;
@@ -688,6 +1064,7 @@ export function evaluateDesktopLiveComparison(params: {
     configuredBitrateBps,
     configuredCodec,
     hardwareMode,
+    gpuPreference = hardwareMode === 'disabled' ? 'cpu' : 'auto',
     diagnostics,
     sysTelemetry,
     connectionStateLabel,
@@ -711,6 +1088,8 @@ export function evaluateDesktopLiveComparison(params: {
 
   const captureFps =
     diagnostics?.mediaSourceFps ?? diagnostics?.captureFps ?? null;
+  const encodeFps = diagnostics?.encodeFps ?? null;
+  const encodeTimeMs = diagnostics?.encodeTimeMs ?? null;
   const sentFps = diagnostics?.sentFps ?? diagnostics?.encodeFps ?? null;
   const configuredBitrateMbps = Math.round((configuredBitrateBps / 1_000_000) * 10) / 10;
   const effectiveBitrateMbps =
@@ -723,12 +1102,93 @@ export function evaluateDesktopLiveComparison(params: {
     : 'Aguardando...';
   const encoderImplementation =
     diagnostics?.encoderImplementation || 'Aguardando leitura WebRTC';
+
+  const selection = sysTelemetry?.gpu?.selection ?? null;
+  const adapters = sysTelemetry?.gpu?.adapters ?? [];
+  const activeAdapter =
+    (selection?.activeElectronGpuId
+      ? adapters.find((a) => a.id === selection.activeElectronGpuId)
+      : null) ??
+    adapters.find((a) => a.activeInElectron) ??
+    null;
+
+  const activeGpuFamily =
+    activeAdapter?.encoderFamily ||
+    sysTelemetry?.gpu?.hardwareEncoderFamily ||
+    'GPU';
+
+  const implLower = encoderImplementation.toLowerCase();
+  const isMixedSimulcast =
+    implLower.includes('simulcastencoderadapter') &&
+    (implLower.includes('openh264') || implLower.includes('libvpx'));
+
   const encoderModeLabel =
-    diagnostics?.encoderMode === 'hardware'
-      ? `Hardware (${sysTelemetry?.gpu.hardwareEncoderFamily || 'GPU'})`
-      : diagnostics?.encoderMode === 'software'
-        ? 'Software (CPU)'
-        : 'Verificando...';
+    isMixedSimulcast
+      ? 'Híbrido (HW + CPU simulcast)'
+      : diagnostics?.encoderMode === 'hardware'
+        ? `Hardware (${activeGpuFamily})`
+        : diagnostics?.encoderMode === 'software'
+          ? 'Software (CPU)'
+          : 'Verificando...';
+
+  const gpuPreferenceLabel = getDesktopGpuPreferenceLabel(gpuPreference);
+  const selectedGpuLabel =
+    gpuPreference === 'cpu'
+      ? 'CPU / Software'
+      : selection?.selectedGpuName || sysTelemetry?.gpu?.renderer || 'Detectando GPU...';
+  const activeElectronGpuLabel =
+    selection?.activeElectronGpuName || sysTelemetry?.gpu?.renderer || 'Detectando GPU...';
+  const captureGpuLabel =
+    selection?.captureGpuName || activeElectronGpuLabel || 'Detectando GPU...';
+
+  const vramUsageMb =
+    activeAdapter?.vramUsageMb ?? sysTelemetry?.gpu?.vramUsageMb ?? null;
+  const vramBudgetMb =
+    activeAdapter?.vramBudgetMb ??
+    activeAdapter?.vramMb ??
+    sysTelemetry?.gpu?.vramBudgetMb ??
+    sysTelemetry?.gpu?.vramMb ??
+    null;
+  const vramUsagePercent =
+    activeAdapter?.vramUsagePercent ?? sysTelemetry?.gpu?.vramUsagePercent ?? null;
+
+  const gpuUsageLabel =
+    vramUsageMb !== null && vramBudgetMb !== null && vramBudgetMb > 0
+      ? `VRAM ${vramUsageMb}/${vramBudgetMb} MB${vramUsagePercent !== null ? ` (${vramUsagePercent}%)` : ''}`
+      : typeof sysTelemetry?.cpu?.gpuProcessCpuPercent === 'number'
+        ? `Proc. GPU ${sysTelemetry.cpu.gpuProcessCpuPercent}% CPU (VRAM indisponível)`
+        : 'Indisponível';
+
+  const gpuMismatchDetected = Boolean(selection?.gpuMismatchDetected);
+  const gpuRequiresRestart = Boolean(selection?.requiresRestart);
+
+  const softwareFallbackActive = Boolean(
+    (diagnostics?.encoderMode === 'software' || isMixedSimulcast) &&
+      gpuPreference !== 'cpu' &&
+      hardwareMode !== 'disabled',
+  );
+
+  let softwareFallbackReason: string | null = null;
+  if (gpuPreference === 'cpu' || hardwareMode === 'disabled') {
+    softwareFallbackReason = 'Codificação por CPU/software selecionada manualmente nas configurações.';
+  } else if (isMixedSimulcast) {
+    softwareFallbackReason = `Simulcast híbrido detectado (${encoderImplementation}): parte das camadas caiu para CPU (OpenH264).`;
+  } else if (softwareFallbackActive) {
+    if (gpuMismatchDetected) {
+      softwareFallbackReason = `GPU selecionada (${selectedGpuLabel}) diverge da GPU ativa no Electron (${activeElectronGpuLabel}) — reinicie o app para ativar ${selection?.selectedEncoderFamily || 'hardware'}.`;
+    } else if (
+      activeAdapter?.vendor === 'nvidia' &&
+      (activeCodec === 'VP9' || activeCodec === 'VP8' || (activeCodec === 'AV1' && !activeAdapter.encodeCapabilities.av1))
+    ) {
+      softwareFallbackReason = `Codec ${activeCodec} não tem encoder NVENC nesta GPU (${activeAdapter.name}) — usando CPU (${encoderImplementation}). Selecione H.264 para NVENC.`;
+    } else if (selection?.fallbackReason) {
+      softwareFallbackReason = selection.fallbackReason;
+    } else {
+      softwareFallbackReason = `WebRTC/Electron recorreu a software (${encoderImplementation}) no codec ${activeCodec}. Verifique o driver da GPU e aceleração de hardware do Windows.`;
+    }
+  } else if (selection?.fallbackReason) {
+    softwareFallbackReason = selection.fallbackReason;
+  }
 
   const alerts: DesktopLiveHealthAlert[] = [];
 
@@ -736,6 +1196,23 @@ export function evaluateDesktopLiveComparison(params: {
     typeof sentFps === 'number' && configuredFps > 0
       ? Number((sentFps / configuredFps).toFixed(2))
       : null;
+
+  // 0a. GPU mismatch / restart required alert (e.g., RTX 3050 selected, Electron started on Intel iGPU)
+  if (gpuMismatchDetected) {
+    alerts.push({
+      id: 'gpu-adapter-mismatch',
+      severity: 'warning',
+      title: 'GPU ativa diferente da GPU selecionada',
+      detail: `Selecionada: ${selectedGpuLabel} • Ativa no processo Electron: ${activeElectronGpuLabel}. Reinicie o BLACK STREAM para que o Chromium/D3D11 utilize a GPU selecionada.`,
+    });
+  } else if (gpuRequiresRestart) {
+    alerts.push({
+      id: 'gpu-preference-restart',
+      severity: 'info',
+      title: 'Reinicie o app para aplicar a seleção de GPU',
+      detail: `Preferência salva: ${gpuPreferenceLabel}. Reinicie o BLACK STREAM para aplicar no motor gráfico D3D11/WebRTC.`,
+    });
+  }
 
   // 1. Capture FPS below configured FPS (WGC/DXGI or game FPS cap)
   if (
@@ -767,15 +1244,16 @@ export function evaluateDesktopLiveComparison(params: {
   }
 
   // 3. Hardware requested/auto but running Software CPU
-  if (
-    hardwareMode !== 'disabled' &&
-    diagnostics?.encoderMode === 'software'
-  ) {
+  if (softwareFallbackActive) {
     alerts.push({
       id: 'hw-fallback-software',
       severity: 'warning',
-      title: 'Fallback automático para Software (CPU)',
-      detail: `Aceleração por hardware não ficou ativa no codec ${activeCodec} (${encoderImplementation}). Para usar ${sysTelemetry?.gpu.hardwareEncoderFamily || 'GPU HW'}, teste H.264 ou verifique o driver de vídeo.`,
+      title: isMixedSimulcast
+        ? 'Simulcast parcialmente em Software (CPU)'
+        : 'Fallback automático para Software (CPU)',
+      detail:
+        softwareFallbackReason ||
+        `Aceleração por hardware não ficou ativa no codec ${activeCodec} (${encoderImplementation}). Para usar ${activeGpuFamily}, teste H.264 ou verifique o driver de vídeo.`,
     });
   }
 
@@ -852,6 +1330,49 @@ export function evaluateDesktopLiveComparison(params: {
     });
   }
 
+  // Classify primary FPS bottleneck transparently: CPU vs GPU vs Capture vs Network
+  let bottleneckCategory: DesktopLiveComparison['bottleneckCategory'] = 'none';
+  let bottleneckLabel = 'Sem gargalo ativo';
+  let bottleneckDetail: string | null = null;
+
+  const isLowSentFps =
+    typeof sentFps === 'number' && sentFps > 0 && sentFps < configuredFps * 0.8;
+  const isLowCaptureFps =
+    typeof captureFps === 'number' && captureFps > 0 && captureFps < configuredFps * 0.8;
+  const isSlowEncode =
+    typeof encodeTimeMs === 'number' &&
+    configuredFps > 0 &&
+    encodeTimeMs > (1000 / configuredFps) * 1.15;
+  const isNetworkLimited =
+    qualityLimitationReason === 'bandwidth' ||
+    (typeof packetLossPercent === 'number' && packetLossPercent >= 3) ||
+    (typeof diagnostics?.rttMs === 'number' && diagnostics.rttMs >= 220);
+
+  if (softwareFallbackActive && (isLowSentFps || isSlowEncode)) {
+    bottleneckCategory = 'cpu';
+    bottleneckLabel = 'Gargalo em CPU (Software)';
+    bottleneckDetail = `Codificação em software (${encoderImplementation})${encodeTimeMs !== null ? ` levando ${encodeTimeMs.toFixed(1).replace('.', ',')} ms/frame` : ''}. Ative H.264 em hardware (${activeGpuFamily}).`;
+  } else if (isNetworkLimited) {
+    bottleneckCategory = 'network';
+    bottleneckLabel = 'Gargalo de Rede';
+    bottleneckDetail = `Conexão limitando envio (perda: ${packetLossPercent !== null ? `${packetLossPercent.toFixed(1).replace('.', ',')}%` : '—'}, RTT: ${diagnostics?.rttMs !== null && diagnostics?.rttMs !== undefined ? `${Math.round(diagnostics.rttMs)} ms` : '—'}).`;
+  } else if (isLowCaptureFps && !isSlowEncode) {
+    bottleneckCategory = 'capture';
+    bottleneckLabel = 'Gargalo na Captura';
+    bottleneckDetail = `Captura entregando ${Math.round(captureFps!)} FPS de ${configuredFps} FPS solicitados (${sysTelemetry?.captureEngine.activeBackendLabel ?? 'WGC'}).`;
+  } else if (
+    (qualityLimitationReason === 'cpu' || isSlowEncode) &&
+    diagnostics?.encoderMode === 'software'
+  ) {
+    bottleneckCategory = 'cpu';
+    bottleneckLabel = 'Gargalo em CPU';
+    bottleneckDetail = `Processador sobrecarregado na codificação (${encodeTimeMs !== null ? `${encodeTimeMs.toFixed(1).replace('.', ',')} ms/frame` : 'limite CPU'}).`;
+  } else if (isLowSentFps || isSlowEncode) {
+    bottleneckCategory = 'gpu';
+    bottleneckLabel = 'Gargalo na GPU / Encoder';
+    bottleneckDetail = `Encoder ${activeGpuFamily} entregando ${encodeFps !== null ? Math.round(encodeFps) : sentFps !== null ? Math.round(sentFps) : '—'} FPS de ${configuredFps} FPS solicitados${encodeTimeMs !== null ? ` (${encodeTimeMs.toFixed(1).replace('.', ',')} ms/frame)` : ''}.`;
+  }
+
   const overallStatus: DesktopLiveComparison['overallStatus'] = alerts.some(
     (a) => a.severity === 'critical',
   )
@@ -866,6 +1387,14 @@ export function evaluateDesktopLiveComparison(params: {
     achievedResolution,
     configuredFps,
     captureFps,
+    captureIntervalMs:
+      typeof captureFps === 'number' && captureFps > 0
+        ? Number((1000 / captureFps).toFixed(1))
+        : null,
+    encodeFps,
+    encodeTimeMs,
+    packetSendDelayMs: diagnostics?.packetSendDelayMs ?? null,
+    keyFramesEncoded: diagnostics?.keyFramesEncoded ?? null,
     sentFps,
     configuredBitrateMbps,
     effectiveBitrateMbps,
@@ -878,15 +1407,32 @@ export function evaluateDesktopLiveComparison(params: {
       sysTelemetry?.captureEngine.activeBackendLabel ??
       'Windows Graphics Capture (WGC + D3D11)',
     rttMs: diagnostics?.rttMs ?? null,
+    jitterMs: diagnostics?.jitterMs ?? null,
     packetLossPercent,
     qualityLimitationReason,
     droppedFrames: diagnostics?.framesDropped ?? null,
     appCpuPercent: sysTelemetry?.cpu.appCpuPercent ?? null,
     gpuProcessCpuPercent: sysTelemetry?.cpu.gpuProcessCpuPercent ?? null,
-    gpuName: sysTelemetry?.gpu.renderer ?? 'Detectando GPU...',
+    rendererProcessCpuPercent: sysTelemetry?.cpu.rendererProcessCpuPercent ?? null,
+    gpuName: activeElectronGpuLabel,
     gpuEncodeStatus: sysTelemetry?.gpu.videoEncodeStatus ?? 'unknown',
+    gpuPreferenceLabel,
+    selectedGpuLabel,
+    activeElectronGpuLabel,
+    captureGpuLabel,
+    gpuUsageLabel,
+    vramUsageMb,
+    vramBudgetMb,
+    vramUsagePercent,
+    gpuMismatchDetected,
+    gpuRequiresRestart,
+    softwareFallbackActive,
+    softwareFallbackReason,
     connectionStateLabel,
     fpsRatio,
+    bottleneckCategory,
+    bottleneckLabel,
+    bottleneckDetail,
     overallStatus,
     alerts,
   };

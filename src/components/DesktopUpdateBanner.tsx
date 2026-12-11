@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  ExternalLink,
   RefreshCw,
   RotateCw,
   ShieldCheck,
@@ -23,6 +24,7 @@ export function DesktopUpdateBanner() {
     downloadUpdate,
     deferUpdate,
     installAndRestart,
+    openManualDownload,
   } = useDesktopUpdater();
   const [dismissedError, setDismissedError] = useState(false);
 
@@ -152,6 +154,17 @@ export function DesktopUpdateBanner() {
             >
               Atualizar depois
             </button>
+            {state.manualDownloadUrl && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void openManualDownload()}
+                className="min-h-[34px] px-3 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Baixar manualmente
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
@@ -198,6 +211,17 @@ export function DesktopUpdateBanner() {
             >
               Fechar
             </button>
+            {state.manualDownloadUrl && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void openManualDownload()}
+                className="min-h-[34px] px-3 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Baixar manualmente
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}

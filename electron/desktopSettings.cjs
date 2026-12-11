@@ -3,14 +3,27 @@
  *
  * Manages persisted user preferences for the Windows desktop shell:
  * - launchAtLogin ("Iniciar com o Windows") via Electron app.setLoginItemSettings
+ *   + deterministic Windows HKCU Run registry synchronization & verification
+ *   (handles paths with spaces like `BLACK STREAM.exe`, prevents duplicate legacy
+ *   `electron.app.BLACK STREAM` keys, respects disable toggle, and checks
+ *   Windows StartupApproved status).
  * - startMinimized ("Iniciar minimizado na bandeja")
  * - closeToTray ("Manter na bandeja ao fechar")
  * - minimizeToTray ("Ocultar na bandeja ao minimizar")
  */
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const START_MINIMIZED_ARG = '--start-minimized';
+const WINDOWS_RUN_REGISTRY_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+const WINDOWS_STARTUP_APPROVED_KEY =
+  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
+const WINDOWS_RUN_VALUE_NAME = 'BLACK STREAM';
+const LEGACY_WINDOWS_RUN_VALUE_NAMES = Object.freeze([
+  'electron.app.BLACK STREAM',
+  'com.blackstream.desktop',
+]);
 
 const DEFAULT_DESKTOP_SETTINGS = Object.freeze({
   launchAtLogin: false,
@@ -76,17 +89,222 @@ function saveDesktopSettings(filePath, settings) {
   return sanitized;
 }
 
+/**
+ * Formats the exact Windows HKCU\...\Run REG_SZ command line, always wrapping
+ * the executable path in double quotes so installation paths with spaces
+ * (e.g. `C:\Users\...\BLACK STREAM\BLACK STREAM.exe`) launch reliably at boot.
+ */
+function buildWindowsRunCommand(execPath, settings = DEFAULT_DESKTOP_SETTINGS) {
+  const cleanExec = String(execPath || '')
+    .trim()
+    .replace(/^"+|"+$/g, '')
+    .replace(/[\r\n\0]/g, '');
+  if (!cleanExec) return '';
+  const sanitized = sanitizeDesktopSettings(settings, DEFAULT_DESKTOP_SETTINGS);
+  const quoted = `"${cleanExec}"`;
+  return sanitized.startMinimized ? `${quoted} ${START_MINIMIZED_ARG}` : quoted;
+}
+
 function buildWindowsLoginItemSettings(settings, runtime = {}) {
   const sanitized = sanitizeDesktopSettings(settings, DEFAULT_DESKTOP_SETTINGS);
   const args = sanitized.startMinimized ? [START_MINIMIZED_ARG] : [];
   const payload = {
     openAtLogin: sanitized.launchAtLogin,
+    name: WINDOWS_RUN_VALUE_NAME,
     args,
   };
   if (typeof runtime.execPath === 'string' && runtime.execPath.trim()) {
     payload.path = runtime.execPath.trim();
   }
   return payload;
+}
+
+function defaultRunRegCommand(args) {
+  return execFileSync('reg.exe', args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 4000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function parseRegQueryStringValue(stdout, valueName) {
+  const text = String(stdout || '');
+  const escaped = valueName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`^\\s*${escaped}\\s+REG_(?:EXPAND_)?SZ\\s+(.+?)\\s*$`, 'im').exec(
+    text,
+  );
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * Parses `reg query ...\StartupApproved\Run /v "<name>"` output.
+ * In Windows, the first byte of the 12-byte REG_BINARY value indicates status:
+ *  - 02 or 06 (even): enabled
+ *  - 03 or 07 (odd): disabled by user in Task Manager / Windows Settings
+ */
+function parseWindowsStartupApprovedBinary(stdout, valueName = WINDOWS_RUN_VALUE_NAME) {
+  const text = String(stdout || '');
+  const escaped = valueName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`^\\s*${escaped}\\s+REG_BINARY\\s+([0-9a-fA-F]+)`, 'im').exec(text);
+  if (!match || match[1].length < 2) {
+    return { present: false, disabled: false, hexPrefix: null };
+  }
+  const firstByteHex = match[1].slice(0, 2).toLowerCase();
+  const firstByte = Number.parseInt(firstByteHex, 16);
+  const disabled = Number.isFinite(firstByte) ? (firstByte & 0x01) === 1 : false;
+  return { present: true, disabled, hexPrefix: firstByteHex };
+}
+
+function deleteRegistryValueQuietly(runReg, keyPath, valueName) {
+  try {
+    runReg(['delete', keyPath, '/v', valueName, '/f']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function queryWindowsRunEntry(runReg, valueName = WINDOWS_RUN_VALUE_NAME) {
+  try {
+    const out = runReg(['query', WINDOWS_RUN_REGISTRY_KEY, '/v', valueName]);
+    return parseRegQueryStringValue(out, valueName);
+  } catch {
+    return null;
+  }
+}
+
+function queryWindowsStartupApprovedStatus(runReg, valueName = WINDOWS_RUN_VALUE_NAME) {
+  try {
+    const out = runReg(['query', WINDOWS_STARTUP_APPROVED_KEY, '/v', valueName]);
+    return parseWindowsStartupApprovedBinary(out, valueName);
+  } catch {
+    return { present: false, disabled: false, hexPrefix: null };
+  }
+}
+
+/**
+ * Synchronizes Windows HKCU\...\Run directly so paths with spaces, `--start-minimized`,
+ * legacy duplicate key cleanup (`electron.app.BLACK STREAM`), and Windows StartupApproved
+ * state behave deterministically across reboots and app updates.
+ */
+function syncWindowsStartupRegistry(settings, runtime = {}) {
+  const sanitized = sanitizeDesktopSettings(settings, DEFAULT_DESKTOP_SETTINGS);
+  const runReg =
+    typeof runtime.runRegCommand === 'function' ? runtime.runRegCommand : defaultRunRegCommand;
+  const execPath = String(runtime.execPath || process.execPath || '').trim();
+  const expectedCommand = buildWindowsRunCommand(execPath, sanitized);
+
+  // Always remove legacy duplicate keys written by older Electron defaults so Windows
+  // never shows duplicate entries or executes a stale path.
+  for (const legacyName of LEGACY_WINDOWS_RUN_VALUE_NAMES) {
+    deleteRegistryValueQuietly(runReg, WINDOWS_RUN_REGISTRY_KEY, legacyName);
+    deleteRegistryValueQuietly(runReg, WINDOWS_STARTUP_APPROVED_KEY, legacyName);
+  }
+
+  if (!sanitized.launchAtLogin) {
+    deleteRegistryValueQuietly(runReg, WINDOWS_RUN_REGISTRY_KEY, WINDOWS_RUN_VALUE_NAME);
+    const remaining = queryWindowsRunEntry(runReg, WINDOWS_RUN_VALUE_NAME);
+    return {
+      synced: true,
+      verified: remaining === null,
+      registryCommand: remaining,
+      disabledByWindows: false,
+      error: null,
+    };
+  }
+
+  if (!expectedCommand) {
+    return {
+      synced: false,
+      verified: false,
+      registryCommand: null,
+      disabledByWindows: false,
+      error: 'Caminho do executável inválido para registrar inicialização do Windows.',
+    };
+  }
+
+  try {
+    runReg([
+      'add',
+      WINDOWS_RUN_REGISTRY_KEY,
+      '/v',
+      WINDOWS_RUN_VALUE_NAME,
+      '/t',
+      'REG_SZ',
+      '/d',
+      expectedCommand,
+      '/f',
+    ]);
+
+    // If the user explicitly enabled "Iniciar com o Windows" in BLACK STREAM settings,
+    // remove any stale StartupApproved disabled override so Windows actually boots the app.
+    if (runtime.explicitUserToggle) {
+      deleteRegistryValueQuietly(runReg, WINDOWS_STARTUP_APPROVED_KEY, WINDOWS_RUN_VALUE_NAME);
+    }
+
+    const actualCommand = queryWindowsRunEntry(runReg, WINDOWS_RUN_VALUE_NAME);
+    const approved = queryWindowsStartupApprovedStatus(runReg, WINDOWS_RUN_VALUE_NAME);
+    const verified =
+      typeof actualCommand === 'string' &&
+      actualCommand.toLowerCase() === expectedCommand.toLowerCase();
+
+    return {
+      synced: true,
+      verified,
+      registryCommand: actualCommand,
+      disabledByWindows: Boolean(approved.disabled),
+      error: verified
+        ? null
+        : 'O registro de inicialização do Windows não confirmou o comando esperado.',
+    };
+  } catch (err) {
+    return {
+      synced: false,
+      verified: false,
+      registryCommand: null,
+      disabledByWindows: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function inspectWindowsStartupStatus(settings, runtime = {}) {
+  const sanitized = sanitizeDesktopSettings(settings, DEFAULT_DESKTOP_SETTINGS);
+  const platform = runtime.platform || process.platform;
+  const isPackaged =
+    typeof runtime.isPackaged === 'boolean' ? runtime.isPackaged : false;
+
+  if (platform !== 'win32' || (!isPackaged && !runtime.allowUnpackagedForTest)) {
+    return {
+      registered: false,
+      disabledByWindows: false,
+      registryCommand: null,
+      matchesExpected: false,
+    };
+  }
+
+  const runReg =
+    typeof runtime.runRegCommand === 'function' ? runtime.runRegCommand : defaultRunRegCommand;
+  const expectedCommand = buildWindowsRunCommand(
+    runtime.execPath || process.execPath,
+    sanitized,
+  );
+  const actualCommand = queryWindowsRunEntry(runReg, WINDOWS_RUN_VALUE_NAME);
+  const approved = queryWindowsStartupApprovedStatus(runReg, WINDOWS_RUN_VALUE_NAME);
+
+  return {
+    registered: Boolean(actualCommand),
+    disabledByWindows: Boolean(approved.disabled),
+    registryCommand: actualCommand,
+    matchesExpected: sanitized.launchAtLogin
+      ? Boolean(
+          actualCommand &&
+            expectedCommand &&
+            actualCommand.toLowerCase() === expectedCommand.toLowerCase(),
+        )
+      : actualCommand === null,
+  };
 }
 
 function applyDesktopLoginItemSettings(appRef, settings, runtime = {}) {
@@ -96,35 +314,123 @@ function applyDesktopLoginItemSettings(appRef, settings, runtime = {}) {
     typeof runtime.isPackaged === 'boolean'
       ? runtime.isPackaged
       : Boolean(appRef && appRef.isPackaged);
+  const execPath = runtime.execPath || process.execPath;
 
   if (platform !== 'win32' && platform !== 'darwin') {
-    return { applied: false, supported: false, settings: sanitized };
+    return { applied: false, supported: false, verified: false, settings: sanitized };
   }
 
   // Only mutate OS startup registry for packaged builds (or explicit test mocks)
   // so running `electron .` during local development never registers node/electron.exe.
   if (!isPackaged && !runtime.allowUnpackagedForTest) {
-    return { applied: false, supported: true, skippedUnpackaged: true, settings: sanitized };
-  }
-
-  if (!appRef || typeof appRef.setLoginItemSettings !== 'function') {
-    return { applied: false, supported: false, settings: sanitized };
-  }
-
-  try {
-    const payload = buildWindowsLoginItemSettings(sanitized, {
-      execPath: runtime.execPath || process.execPath,
-    });
-    appRef.setLoginItemSettings(payload);
-    return { applied: true, supported: true, payload, settings: sanitized };
-  } catch (err) {
     return {
       applied: false,
       supported: true,
-      error: err instanceof Error ? err.message : String(err),
+      skippedUnpackaged: true,
+      verified: false,
       settings: sanitized,
     };
   }
+
+  if (!appRef || typeof appRef.setLoginItemSettings !== 'function') {
+    return { applied: false, supported: false, verified: false, settings: sanitized };
+  }
+
+  const payload = buildWindowsLoginItemSettings(sanitized, { execPath });
+  let electronError = null;
+
+  try {
+    appRef.setLoginItemSettings(payload);
+    // Clean legacy Electron default key if app is disabling startup
+    if (platform === 'win32' && !sanitized.launchAtLogin) {
+      for (const legacyName of LEGACY_WINDOWS_RUN_VALUE_NAMES) {
+        try {
+          appRef.setLoginItemSettings({
+            openAtLogin: false,
+            name: legacyName,
+            path: execPath,
+            args: [],
+          });
+        } catch {
+          // ignore legacy cleanup errors
+        }
+      }
+    }
+  } catch (err) {
+    electronError = err instanceof Error ? err.message : String(err);
+  }
+
+  // On Windows, enforce deterministic HKCU\...\Run registry synchronization so paths
+  // containing spaces (`BLACK STREAM.exe`) and `--start-minimized` always survive reboot
+  // and never duplicate legacy keys.
+  if (platform === 'win32' && runtime.syncWindowsRegistry !== false && process.platform === 'win32' || (platform === 'win32' && typeof runtime.runRegCommand === 'function')) {
+    const regResult = syncWindowsStartupRegistry(sanitized, {
+      execPath,
+      runRegCommand: runtime.runRegCommand,
+      explicitUserToggle: Boolean(runtime.explicitUserToggle),
+    });
+
+    if (regResult.synced && regResult.verified) {
+      return {
+        applied: true,
+        supported: true,
+        verified: true,
+        registrySynced: true,
+        registryCommand: regResult.registryCommand,
+        disabledByWindows: regResult.disabledByWindows,
+        payload,
+        settings: sanitized,
+        error: regResult.disabledByWindows
+          ? 'A inicialização automática está desativada no Gerenciador de Tarefas do Windows (Aplicativos de Inicialização). Reative o BLACK STREAM por lá se necessário.'
+          : null,
+      };
+    }
+
+    if (electronError && regResult.error) {
+      return {
+        applied: false,
+        supported: true,
+        verified: false,
+        registrySynced: false,
+        registryCommand: regResult.registryCommand,
+        disabledByWindows: regResult.disabledByWindows,
+        error: regResult.error || electronError,
+        payload,
+        settings: sanitized,
+      };
+    }
+
+    return {
+      applied: !electronError || regResult.synced,
+      supported: true,
+      verified: regResult.verified,
+      registrySynced: regResult.synced,
+      registryCommand: regResult.registryCommand,
+      disabledByWindows: regResult.disabledByWindows,
+      payload,
+      settings: sanitized,
+      error: regResult.error || electronError || null,
+    };
+  }
+
+  if (electronError) {
+    return {
+      applied: false,
+      supported: true,
+      verified: false,
+      error: electronError,
+      payload,
+      settings: sanitized,
+    };
+  }
+
+  return {
+    applied: true,
+    supported: true,
+    verified: true,
+    payload,
+    settings: sanitized,
+  };
 }
 
 function shouldLaunchHiddenToTray(argv = [], settings = DEFAULT_DESKTOP_SETTINGS) {
@@ -135,6 +441,10 @@ function shouldLaunchHiddenToTray(argv = [], settings = DEFAULT_DESKTOP_SETTINGS
   return Boolean(settings && settings.startMinimized);
 }
 
+function isMinimizedSecondInstanceArgv(argv = []) {
+  return Array.isArray(argv) && argv.includes(START_MINIMIZED_ARG);
+}
+
 function shouldHideToTrayOnClose({ isQuitting, isBroadcastLive, settings }) {
   if (isQuitting) return false;
   if (isBroadcastLive) return true;
@@ -143,13 +453,23 @@ function shouldHideToTrayOnClose({ isQuitting, isBroadcastLive, settings }) {
 
 module.exports = {
   DEFAULT_DESKTOP_SETTINGS,
+  LEGACY_WINDOWS_RUN_VALUE_NAMES,
   START_MINIMIZED_ARG,
+  WINDOWS_RUN_REGISTRY_KEY,
+  WINDOWS_RUN_VALUE_NAME,
+  WINDOWS_STARTUP_APPROVED_KEY,
   applyDesktopLoginItemSettings,
   buildWindowsLoginItemSettings,
+  buildWindowsRunCommand,
+  inspectWindowsStartupStatus,
+  isMinimizedSecondInstanceArgv,
   loadDesktopSettings,
+  parseRegQueryStringValue,
+  parseWindowsStartupApprovedBinary,
   resolveDesktopSettingsPath,
   sanitizeDesktopSettings,
   saveDesktopSettings,
   shouldHideToTrayOnClose,
   shouldLaunchHiddenToTray,
+  syncWindowsStartupRegistry,
 };

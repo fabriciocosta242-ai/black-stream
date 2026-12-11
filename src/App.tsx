@@ -276,7 +276,6 @@ import {
   MIN_MANUAL_BITRATE_MBPS,
   type BlackBoostConfig,
   type ConfigStatus,
-  type DirectMessage,
   type FriendSummary,
   type HardwareAccelerationMode,
   type JoinStreamResponse,
@@ -408,7 +407,28 @@ function getInitialRoute(): ActiveRoute {
     if (params.get('broadcast') === '1') {
       return { view: 'broadcast' };
     }
+    const pathnameLower = window.location.pathname.toLowerCase();
     const tab = params.get('tab');
+    const hashLower = (window.location.hash || '').toLowerCase();
+    const isLegacyPrivateChatUrl =
+      pathnameLower === '/chat' ||
+      pathnameLower.startsWith('/chat/') ||
+      pathnameLower === '/account/chat' ||
+      pathnameLower.startsWith('/account/chat/') ||
+      pathnameLower === '/profile/chat' ||
+      pathnameLower.startsWith('/profile/chat/') ||
+      tab === 'chat' ||
+      params.get('section') === 'chat' ||
+      hashLower === '#chat' ||
+      hashLower === '#account/chat';
+    if (isLegacyPrivateChatUrl) {
+      try {
+        window.history.replaceState({}, '', '/');
+      } catch {
+        // Ignore history restrictions in Electron custom protocol
+      }
+      return { view: 'home' };
+    }
     if (tab === 'streams') return { view: 'streams' };
     if (tab === 'personalization') return { view: 'personalization' };
     if (tab === 'account') return { view: 'account' };
@@ -634,8 +654,6 @@ function MainBlackStreamApp() {
   }, [notifications]);
   const [notificationSettings, setNotificationSettings] =
     useState<NotificationSettings>({
-      enableMessages: true,
-      mutedPeerIds: [],
       muteAllUntil: null,
       autoCleanInterval: 'manual',
     });
@@ -654,8 +672,6 @@ function MainBlackStreamApp() {
   const [isVerifiedAdmin, setIsVerifiedAdmin] = useState(false);
   const [pulseBell, setPulseBell] = useState(false);
   const [presenceUpdates, setPresenceUpdates] = useState<PresenceUpdateMap>({});
-  const [incomingRealtimeMessage, setIncomingRealtimeMessage] =
-    useState<DirectMessage | null>(null);
   const [friendsRefreshKey, setFriendsRefreshKey] = useState(0);
   const [guestSessionVersion, setGuestSessionVersion] = useState(0);
   const [streamsTabRefreshTrigger, setStreamsTabRefreshTrigger] = useState(0);
@@ -778,7 +794,6 @@ function MainBlackStreamApp() {
   }, [simultaneousState.watch]);
   const [accountSectionRequest, setAccountSectionRequest] = useState<{
     section: ProfileSectionTab;
-    peerId?: string | null;
     nonce: number;
   } | null>(null);
   const bellPulseTimerRef = useRef<number | null>(null);
@@ -1251,7 +1266,6 @@ function MainBlackStreamApp() {
         setUnreadNotificationsCount(0);
         setFriendsForNotifications([]);
         setPresenceUpdates({});
-        setIncomingRealtimeMessage(null);
         setAccountSectionRequest(null);
         const guestPrefs = loadGuestPreferences();
         preferencesRef.current = guestPrefs;
@@ -1442,8 +1456,6 @@ function MainBlackStreamApp() {
     }
     setNotificationSettings(
       user.notificationSettings ?? {
-        enableMessages: true,
-        mutedPeerIds: [],
         muteAllUntil: null,
       },
     );
@@ -1515,6 +1527,12 @@ function MainBlackStreamApp() {
           });
           break;
         case 'notification:new': {
+          if (
+            (event.notification.type as string) === 'message' ||
+            (event.notification.actionType as string | undefined) === 'chat'
+          ) {
+            break;
+          }
           const alreadyExists = notificationsRef.current.some(
             (n) => n.id === event.notification.id,
           );
@@ -1539,9 +1557,6 @@ function MainBlackStreamApp() {
         case 'notifications:sync':
           setUnreadNotificationsCount(event.unreadCount);
           void refreshNotificationsState();
-          break;
-        case 'chat:message':
-          setIncomingRealtimeMessage(event.message);
           break;
         case 'friends:update':
           setFriendsRefreshKey((prev) => prev + 1);
@@ -2998,7 +3013,6 @@ function MainBlackStreamApp() {
     setUnreadNotificationsCount(0);
     setFriendsForNotifications([]);
     setPresenceUpdates({});
-    setIncomingRealtimeMessage(null);
     setAccountSectionRequest(null);
   }
 
@@ -3030,7 +3044,6 @@ function MainBlackStreamApp() {
     saveAccountThemeCache(created.id, nextPrefs, params.keepSignedIn);
     setOauthAuthError(null);
     setAccountSectionRequest(null);
-    setIncomingRealtimeMessage(null);
     setUser(created);
     preferencesRef.current = nextPrefs;
     setPreferences(nextPrefs);
@@ -3065,7 +3078,6 @@ function MainBlackStreamApp() {
     saveAccountThemeCache(logged.id, nextPrefs, params.keepSignedIn);
     setOauthAuthError(null);
     setAccountSectionRequest(null);
-    setIncomingRealtimeMessage(null);
     setUser(logged);
     preferencesRef.current = nextPrefs;
     setPreferences(nextPrefs);
@@ -3096,7 +3108,6 @@ function MainBlackStreamApp() {
       );
       saveAccountThemeCache(result.user.id, nextPrefs, params.keepSignedIn);
       setAccountSectionRequest(null);
-      setIncomingRealtimeMessage(null);
       setUser(result.user);
       preferencesRef.current = nextPrefs;
       setPreferences(nextPrefs);
@@ -3128,7 +3139,6 @@ function MainBlackStreamApp() {
     setUnreadNotificationsCount(0);
     setFriendsForNotifications([]);
     setPresenceUpdates({});
-    setIncomingRealtimeMessage(null);
     setAccountSectionRequest(null);
     setActiveShellTab('home');
     setRoute({ view: 'home' });
@@ -3224,22 +3234,6 @@ function MainBlackStreamApp() {
       }
     },
     [refreshNotificationsState, showToast],
-  );
-
-  const handleToggleMutePeer = useCallback(
-    (peerId: string) => {
-      const exists = notificationSettings.mutedPeerIds.includes(peerId);
-      const nextMuted = exists
-        ? notificationSettings.mutedPeerIds.filter((id) => id !== peerId)
-        : [...notificationSettings.mutedPeerIds, peerId];
-      void handleUpdateNotificationSettings({ mutedPeerIds: nextMuted });
-      showToast(
-        exists
-          ? 'Notificações desta conversa reativadas.'
-          : 'Notificações desta conversa silenciadas.',
-      );
-    },
-    [handleUpdateNotificationSettings, notificationSettings.mutedPeerIds, showToast],
   );
 
   const handleMarkNotificationRead = useCallback(async (id: string) => {
@@ -3424,15 +3418,13 @@ function MainBlackStreamApp() {
       setNotificationsOpen(false);
       const resolvedAction =
         notification.actionType ??
-        (notification.type === 'message'
-          ? 'chat'
-          : notification.type === 'friend_request' ||
-              notification.type === 'friend_accepted'
-            ? 'friends'
-            : notification.type === 'official_announcement' ||
-                notification.type === 'app_update'
-              ? 'announcement'
-              : 'profile');
+        (notification.type === 'friend_request' ||
+          notification.type === 'friend_accepted'
+          ? 'friends'
+          : notification.type === 'official_announcement' ||
+              notification.type === 'app_update'
+            ? 'announcement'
+            : 'profile');
 
       if (resolvedAction === 'announcement') {
         setSelectedAnnouncementId(notification.actionTargetId ?? null);
@@ -3447,31 +3439,9 @@ function MainBlackStreamApp() {
       }
 
       const nextNonce = ++navSeqRef.current;
-      if (resolvedAction === 'chat') {
-        const peerId =
-          typeof notification.actionTargetId === 'string' &&
-          notification.actionTargetId.trim()
-            ? notification.actionTargetId.trim()
-            : null;
-        if (!peerId) {
-          console.error(
-            '[BLACK STREAM] Notificação de mensagem sem identificador de conversa:',
-            notification,
-          );
-          showToast('Conversa não identificada; abrindo lista de conversas.');
-        }
-        setAccountSectionRequest({
-          section: 'chat',
-          peerId,
-          nonce: nextNonce,
-        });
-        navigateTo({ view: 'account' });
-        return;
-      }
       if (resolvedAction === 'friends') {
         setAccountSectionRequest({
           section: 'friends',
-          peerId: null,
           nonce: nextNonce,
         });
         navigateTo({ view: 'account' });
@@ -3479,7 +3449,6 @@ function MainBlackStreamApp() {
       }
       setAccountSectionRequest({
         section: 'profile',
-        peerId: null,
         nonce: nextNonce,
       });
       navigateTo({ view: 'account' });
@@ -4004,14 +3973,12 @@ function MainBlackStreamApp() {
                 hasLocalCustomizations={hasLocalGuestCustoms}
                 passwordRecoveryMode={passwordRecoveryMode}
                 requestedSection={accountSectionRequest}
-                incomingRealtimeMessage={incomingRealtimeMessage}
                 presenceUpdates={presenceUpdates}
                 friendsRefreshKey={friendsRefreshKey}
                 streams={streams}
                 onWatchStream={handleWatchStream}
                 onFriendsChanged={() => setFriendsRefreshKey((prev) => prev + 1)}
                 onChangePresenceStatus={handlePresenceStatusChange}
-                onToggleMutePeer={handleToggleMutePeer}
                 onPasswordResetCompleted={() => {
                   setPasswordRecoveryMode(false);
                   try {
@@ -4122,7 +4089,6 @@ function MainBlackStreamApp() {
             notifications={notifications}
             unreadCount={unreadNotificationsCount}
             settings={notificationSettings}
-            friends={friendsForNotifications}
             onClose={handleCloseNotifications}
             onMarkRead={handleMarkNotificationRead}
             onMarkAllRead={handleMarkAllNotificationsRead}

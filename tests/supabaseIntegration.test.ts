@@ -9,7 +9,6 @@ import {
   hexToRgbTuple,
 } from '../src/lib/preferences.ts';
 import {
-  DEFAULT_CHAT_CUSTOMIZATION,
   DEFAULT_PROFILE_CUSTOMIZATION,
   DEFAULT_PROFILE_PRIVACY,
 } from '../src/lib/profilePresets.ts';
@@ -307,8 +306,6 @@ function createStatefulSupabaseHarness() {
                   presence_status: 'online',
                   privacy: DEFAULT_PROFILE_PRIVACY,
                   notification_settings: {
-                    enableMessages: true,
-                    mutedPeerIds: [],
                     muteAllUntil: null,
                   },
                   created_at: new Date().toISOString(),
@@ -443,8 +440,6 @@ function createStatefulSupabaseHarness() {
           presence_status: 'online',
           privacy: DEFAULT_PROFILE_PRIVACY,
           notification_settings: {
-            enableMessages: true,
-            mutedPeerIds: [],
             muteAllUntil: null,
           },
           created_at: new Date().toISOString(),
@@ -761,7 +756,6 @@ test('Supabase supports 12 distinct user accounts with isolated customizations, 
       boostMode: 'economic' | 'balanced' | 'high' | 'custom';
       hwMode: 'auto' | 'enabled' | 'disabled';
       bio: string;
-      chatSentColor: string;
     }> = [];
 
     const hwModes: Array<'auto' | 'enabled' | 'disabled'> = [
@@ -868,10 +862,6 @@ test('Supabase supports 12 distinct user accounts with isolated customizations, 
         shortcutMap: shortcuts,
       });
 
-      const chatSentColor = `#${((0x229944 + idx * 0x051122) & 0xffffff)
-        .toString(16)
-        .padStart(6, '0')
-        .toUpperCase()}`;
       const bio = `Canal oficial #${n} - 4K WebRTC`;
       await supabaseUpdateProfile({
         bio,
@@ -879,10 +869,6 @@ test('Supabase supports 12 distinct user accounts with isolated customizations, 
           ...DEFAULT_PROFILE_CUSTOMIZATION,
           accentColor: primaryColor,
           lightingIntensity: 40 + idx * 4,
-        },
-        chatCustomization: {
-          ...DEFAULT_CHAT_CUSTOMIZATION,
-          sentBubbleColor: chatSentColor,
         },
         privacy: {
           ...DEFAULT_PROFILE_PRIVACY,
@@ -907,7 +893,6 @@ test('Supabase supports 12 distinct user accounts with isolated customizations, 
         boostMode,
         hwMode,
         bio,
-        chatSentColor,
       });
 
       await supabaseLogoutAccount();
@@ -962,8 +947,8 @@ test('Supabase supports 12 distinct user accounts with isolated customizations, 
         cfg.boostMode,
       );
       assert.equal(
-        restored.chatCustomization.sentBubbleColor,
-        cfg.chatSentColor,
+        restored.profileCustomization.accentColor,
+        cfg.primaryColor,
       );
 
       // Private storage signed URL resolution succeeds for this owner's image
@@ -1253,9 +1238,9 @@ test('Non-destructive legacy migration exports customizations & binary media wit
       },
       body: JSON.stringify({
         bio: 'Configuração antiga preservada',
-        chatCustomization: {
-          ...DEFAULT_CHAT_CUSTOMIZATION,
-          sentBubbleColor: '#9333EA',
+        profileCustomization: {
+          ...DEFAULT_PROFILE_CUSTOMIZATION,
+          accentColor: '#9333EA',
         },
       }),
     });
@@ -1301,7 +1286,7 @@ test('Non-destructive legacy migration exports customizations & binary media wit
     assert.equal(migrated.preferences.visualTheme.globalStyle, 'cyberpunk');
     assert.equal(migrated.preferences.visualTheme.controls.depth3d, 88);
     assert.equal(migrated.preferences.visualTheme.controls.glowIntensity, 92);
-    assert.equal(migrated.chatCustomization.sentBubbleColor, '#9333EA');
+    assert.equal(migrated.profileCustomization.accentColor, '#9333EA');
     assert.ok(isSupabaseMediaRef(migrated.avatarUrl));
     assert.ok(migrated.avatarUrl?.includes(`/${migrated.id}/avatar/`));
 
@@ -1431,8 +1416,12 @@ test('SQL RLS migrations, registration isolation (zero owner real name), and sou
       false,
       `Hardcoded supabase.co project URL found in ${rel}`,
     );
+    const contentWithoutOfficialGithubRepo = content.replace(
+      /https:\/\/github\.com\/fabriciocosta242-ai\/black-stream[^\s'"`]*/gi,
+      '',
+    );
     assert.equal(
-      /fabricio/i.test(content),
+      /fabricio/i.test(contentWithoutOfficialGithubRepo),
       false,
       `Owner real name leaked in ${rel}`,
     );

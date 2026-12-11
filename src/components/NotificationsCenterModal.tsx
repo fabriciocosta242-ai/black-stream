@@ -6,7 +6,6 @@ import {
   CheckCheck,
   Clock,
   Megaphone,
-  MessageSquare,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -14,11 +13,9 @@ import {
   UserCheck,
   UserPlus,
   Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import type {
-  FriendSummary,
   NotificationAutoCleanInterval,
   NotificationSettings,
   NotificationType,
@@ -42,7 +39,6 @@ interface NotificationsCenterModalProps {
   notifications: UserNotification[];
   unreadCount: number;
   settings: NotificationSettings;
-  friends: FriendSummary[];
   onClose: () => void;
   onMarkRead: (id: string) => Promise<void> | void;
   onMarkAllRead: () => Promise<void> | void;
@@ -55,8 +51,6 @@ interface NotificationsCenterModalProps {
 
 function getNotificationIcon(type: NotificationType) {
   switch (type) {
-    case 'message':
-      return <MessageSquare className="w-4 h-4 text-emerald-400" />;
     case 'friend_request':
       return <UserPlus className="w-4 h-4 text-sky-400" />;
     case 'friend_accepted':
@@ -91,11 +85,15 @@ function formatNotificationTime(ts: number): string {
 
 function resolveNotificationActionType(
   notification: UserNotification,
-): 'chat' | 'friends' | 'announcement' | 'profile' {
-  if (notification.actionType) return notification.actionType;
+): 'friends' | 'announcement' | 'profile' {
+  if (
+    notification.actionType === 'friends' ||
+    notification.actionType === 'announcement' ||
+    notification.actionType === 'profile'
+  ) {
+    return notification.actionType;
+  }
   switch (notification.type) {
-    case 'message':
-      return 'chat';
     case 'friend_request':
     case 'friend_accepted':
       return 'friends';
@@ -109,8 +107,6 @@ function resolveNotificationActionType(
 
 function getActionLabel(notification: UserNotification): string | null {
   switch (resolveNotificationActionType(notification)) {
-    case 'chat':
-      return 'Abrir conversa';
     case 'friends':
       return 'Ver amigos';
     case 'announcement':
@@ -128,7 +124,6 @@ export function NotificationsCenterModal({
   notifications,
   unreadCount,
   settings,
-  friends,
   onClose,
   onMarkRead,
   onMarkAllRead,
@@ -173,13 +168,15 @@ export function NotificationsCenterModal({
       })()
     : null;
 
-  function handleTogglePeerMute(peerId: string) {
-    const exists = settings.mutedPeerIds.includes(peerId);
-    const nextMuted = exists
-      ? settings.mutedPeerIds.filter((id) => id !== peerId)
-      : [...settings.mutedPeerIds, peerId];
-    void onUpdateSettings({ mutedPeerIds: nextMuted });
-  }
+  const visibleNotifications = notifications.filter(
+    (item) =>
+      (item.type as string) !== 'message' &&
+      (item.actionType as string | undefined) !== 'chat',
+  );
+  const visibleUnreadCount = Math.min(
+    unreadCount,
+    visibleNotifications.filter((item) => !item.read).length,
+  );
 
   function handleActivateNotification(item: UserNotification) {
     if (!item.read) void onMarkRead(item.id);
@@ -224,9 +221,9 @@ export function NotificationsCenterModal({
                 <Settings className="w-3.5 h-3.5" />
               </button>
             )}
-            {unreadCount > 0 && (
+            {visibleUnreadCount > 0 && (
               <span className="px-2 py-0.5 rounded-md bg-[#DC2626]/25 border border-[#EF4444]/40 text-[11px] font-mono-tabular font-semibold text-[#FCA5A5]">
-                {unreadCount} nova{unreadCount > 1 ? 's' : ''}
+                {visibleUnreadCount} nova{visibleUnreadCount > 1 ? 's' : ''}
               </span>
             )}
           </div>
@@ -242,12 +239,12 @@ export function NotificationsCenterModal({
                 title="Silenciar notificações"
                 aria-label="Configurar silenciamento"
                 className={`min-h-[32px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  showSilenceSettings || isTempMuted || !settings.enableMessages
+                  showSilenceSettings || isTempMuted
                     ? 'border-amber-500/45 bg-amber-950/35 text-amber-200'
                     : 'border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.08] text-[#D4D4D8]'
                 }`}
               >
-                {isTempMuted || !settings.enableMessages ? (
+                {isTempMuted ? (
                   <BellOff className="w-3.5 h-3.5" />
                 ) : (
                   <Volume2 className="w-3.5 h-3.5" />
@@ -285,7 +282,7 @@ export function NotificationsCenterModal({
               </button>
             </div>
             <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
-              Escolha por quanto tempo manter notificações antes de removê-las automaticamente. Mensagens do chat nunca são apagadas.
+              Escolha por quanto tempo manter notificações antes de removê-las automaticamente.
             </p>
             <div className="space-y-1.5" role="radiogroup" aria-label="Intervalo de limpeza automática de notificações">
               {AUTO_CLEAN_OPTIONS.map((opt) => {
@@ -317,38 +314,8 @@ export function NotificationsCenterModal({
 
         {/* Silencing Panel */}
         {isAuthenticated && showSilenceSettings && (
-          <div className="border-b border-white/[0.08] bg-[#0D0B12] p-4 space-y-3.5 text-xs overflow-y-auto max-h-64">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <p className="font-semibold text-white">
-                  Alertas de novas mensagens
-                </p>
-                <p className="text-[11px] text-[#A1A1AA]">
-                  As mensagens continuam chegando normalmente no chat mesmo quando silenciadas.
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.enableMessages}
-                onClick={() =>
-                  void onUpdateSettings({
-                    enableMessages: !settings.enableMessages,
-                  })
-                }
-                className={`w-10 h-5 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
-                  settings.enableMessages ? 'bg-emerald-500' : 'bg-zinc-700'
-                }`}
-              >
-                <span
-                  className={`block w-4 h-4 rounded-full bg-white transition-transform ${
-                    settings.enableMessages ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </button>
-            </div>
-
-            <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+          <div className="border-b border-white/[0.08] bg-[#0D0B12] p-4 space-y-3 text-xs">
+            <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-white flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-amber-400" />
@@ -360,7 +327,10 @@ export function NotificationsCenterModal({
                   </span>
                 )}
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <p className="text-[11px] text-[#A1A1AA]">
+                Pause alertas temporariamente sem perder suas notificações de amizade ou comunicados.
+              </p>
+              <div className="flex flex-wrap gap-1.5 pt-1">
                 {[
                   { label: '1 hora', ms: 60 * 60 * 1000 },
                   { label: '8 horas', ms: 8 * 60 * 60 * 1000 },
@@ -390,51 +360,6 @@ export function NotificationsCenterModal({
                 )}
               </div>
             </div>
-
-            {friends.length > 0 && (
-              <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
-                <span className="block font-semibold text-white">
-                  Silenciar conversas específicas
-                </span>
-                <div className="space-y-1 max-h-28 overflow-y-auto">
-                  {friends.map((friend) => {
-                    const muted = settings.mutedPeerIds.includes(friend.id);
-                    return (
-                      <button
-                        key={friend.id}
-                        type="button"
-                        onClick={() => handleTogglePeerMute(friend.id)}
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-white/[0.07] bg-[#07060A] hover:bg-white/[0.04] flex items-center justify-between gap-2 cursor-pointer"
-                      >
-                        <span className="truncate text-[#E4E4E7]">
-                          {friend.name}{' '}
-                          <span className="text-[#71717A]">
-                            @{friend.username}
-                          </span>
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 text-[11px] font-medium shrink-0 ${
-                            muted ? 'text-amber-300' : 'text-[#71717A]'
-                          }`}
-                        >
-                          {muted ? (
-                            <>
-                              <VolumeX className="w-3.5 h-3.5" />
-                              Silenciada
-                            </>
-                          ) : (
-                            <>
-                              <Volume2 className="w-3.5 h-3.5" />
-                              Ativa
-                            </>
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
           </div>
         )}
 
@@ -451,7 +376,7 @@ export function NotificationsCenterModal({
             </button>
 
             <div className="flex items-center gap-3">
-              {unreadCount > 0 && (
+              {visibleUnreadCount > 0 && (
                 <button
                   type="button"
                   onClick={() => void onMarkAllRead()}
@@ -461,7 +386,7 @@ export function NotificationsCenterModal({
                   Marcar todas como lidas
                 </button>
               )}
-              {notifications.length > 0 && (
+              {visibleNotifications.length > 0 && (
                 <button
                   type="button"
                   onClick={() => void onClearAll()}
@@ -484,7 +409,7 @@ export function NotificationsCenterModal({
                 Entre na sua conta para receber notificações
               </p>
               <p className="text-xs text-[#A1A1AA] leading-relaxed">
-                Mensagens de amigos, pedidos de amizade e comunicados oficiais do BLACK STREAM ficam sincronizados na sua conta.
+                Pedidos de amizade, atualizações e comunicados oficiais do BLACK STREAM ficam sincronizados na sua conta.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 <button
@@ -506,7 +431,7 @@ export function NotificationsCenterModal({
                 </button>
               </div>
             </div>
-          ) : notifications.length === 0 ? (
+          ) : visibleNotifications.length === 0 ? (
             <div className="p-8 text-center space-y-2">
               <Bell className="w-7 h-7 text-[#52525B] mx-auto" />
               <p className="text-sm font-medium text-white">
@@ -517,7 +442,7 @@ export function NotificationsCenterModal({
               </p>
             </div>
           ) : (
-            notifications.map((item) => {
+            visibleNotifications.map((item) => {
               const actionLabel = getActionLabel(item);
               return (
                 <article

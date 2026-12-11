@@ -338,7 +338,7 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
     wsA.ws.close();
     await offlineDisconnectWaiter;
 
-    // 4. Notifications & Silencing (messages deliver normally even when silenced)
+    // 4. Private friend DMs are deactivated (410 Gone) & non-DM notifications remain intact
     const msg1Res = await fetch(`${baseUrl1}/api/chat/${userB.user.id}`, {
       method: 'POST',
       headers: {
@@ -348,19 +348,19 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
       },
       body: JSON.stringify({ text: 'Oi Bruno, live começando!' }),
     });
-    assert.equal(msg1Res.status, 201);
+    assert.equal(msg1Res.status, 410);
 
-    const bNotifsWithMsg = (await fetch(`${baseUrl1}/api/notifications`, {
+    const bNotifs = (await fetch(`${baseUrl1}/api/notifications`, {
       headers: { Cookie: userB.cookie },
     }).then((r) => r.json())) as NotificationsSnapshot;
-    const msgNotif = bNotifsWithMsg.notifications.find(
-      (n) => n.type === 'message' && n.actionTargetId === userA.user.id,
+    const friendNotif = bNotifs.notifications.find(
+      (n) => n.type === 'friend_request' || n.type === 'friend_accepted',
     );
-    assert.ok(msgNotif);
+    assert.ok(friendNotif);
 
     // Mark single read & verify unreadCount drops
     const markOneRes = await fetch(
-      `${baseUrl1}/api/notifications/${msgNotif.id}/read`,
+      `${baseUrl1}/api/notifications/${friendNotif.id}/read`,
       {
         method: 'POST',
         headers: {
@@ -384,7 +384,8 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
     }).then((r) => r.json())) as NotificationsSnapshot;
     assert.equal(bAfterReadAll.unreadCount, 0);
 
-    // Silence User A in notifications for User B
+    // Temporary muteAllUntil notification setting works cleanly
+    const muteUntil = Date.now() + 30 * 60_000;
     const silenceRes = await fetch(`${baseUrl1}/api/notifications/settings`, {
       method: 'PUT',
       headers: {
@@ -393,13 +394,12 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
         'X-Requested-With': 'BlackStream',
       },
       body: JSON.stringify({
-        enableMessages: true,
-        mutedPeerIds: [userA.user.id],
+        muteAllUntil: muteUntil,
       }),
     });
     assert.equal(silenceRes.status, 200);
 
-    // Clear User B's notifications, then User A sends a new chat message
+    // Clear User B's notifications
     await fetch(`${baseUrl1}/api/notifications`, {
       method: 'DELETE',
       headers: {
@@ -407,45 +407,18 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
         'X-Requested-With': 'BlackStream',
       },
     });
-    const silencedMsgRes = await fetch(
-      `${baseUrl1}/api/chat/${userB.user.id}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: userA.cookie,
-          'X-Requested-With': 'BlackStream',
-        },
-        body: JSON.stringify({ text: 'Mensagem silenciosa porém entregue' }),
-      },
-    );
-    assert.equal(silencedMsgRes.status, 201);
-
-    // Notification list stays empty while message IS present in chat history
-    const bNotifsSilenced = (await fetch(`${baseUrl1}/api/notifications`, {
+    const bNotifsCleared = (await fetch(`${baseUrl1}/api/notifications`, {
       headers: { Cookie: userB.cookie },
     }).then((r) => r.json())) as NotificationsSnapshot;
-    assert.equal(bNotifsSilenced.notifications.length, 0);
+    assert.equal(bNotifsCleared.notifications.length, 0);
 
-    const bChatHistory = (await fetch(
-      `${baseUrl1}/api/chat/${userA.user.id}`,
-      {
-        headers: { Cookie: userB.cookie },
-      },
-    ).then((r) => r.json())) as { messages: Array<{ text: string }> };
-    assert.ok(
-      bChatHistory.messages.some(
-        (m) => m.text === 'Mensagem silenciosa porém entregue',
-      ),
-    );
-
-    // 5. Chat Background Upload (4K kind=chatbg) + Per-Friend Override + Global Isolation
+    // 5. Profile Banner Upload (kind=banner) + Replacement Orphan Cleanup + Global App Preferences Isolation
     const tinyPngBytes = Buffer.from(
       '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360606060000000050001a5f645400000000049454e44ae426082',
       'hex',
     );
-    const uploadChatBg1 = await fetch(
-      `${baseUrl1}/api/media/upload?kind=chatbg&role=full`,
+    const uploadBanner1 = await fetch(
+      `${baseUrl1}/api/media/upload?kind=banner&role=full`,
       {
         method: 'POST',
         headers: {
@@ -456,66 +429,23 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
         body: tinyPngBytes,
       },
     );
-    assert.equal(uploadChatBg1.status, 200);
-    const uploadedBg1 = (await uploadChatBg1.json()) as {
+    assert.equal(uploadBanner1.status, 200);
+    const uploadedBg1 = (await uploadBanner1.json()) as {
       url: string;
       filename: string;
-    };
-    assert.ok(uploadedBg1.url.includes('/api/media/chatbg_'));
-
-    const updateChatThemeRes = await fetch(`${baseUrl1}/api/auth/profile`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Cookie: userA.cookie,
-        'X-Requested-With': 'BlackStream',
-      },
-      body: JSON.stringify({
-        chatCustomization: {
-          backgroundPreset: 'image',
-          backgroundImageUrl: uploadedBg1.url,
-          backgroundPositionX: 25,
-          backgroundPositionY: 75,
-          backgroundOverlayOpacity: 60,
-          perFriendOverrides: {
-            [userB.user.id]: {
-              backgroundPreset: 'preset-image',
-              backgroundPresetImageId: 'cyber-matrix',
-              backgroundPositionX: 60,
-              backgroundPositionY: 30,
-              backgroundOverlayOpacity: 40,
-            },
-          },
-        },
-      }),
-    });
-    assert.equal(updateChatThemeRes.status, 200);
-    const updatedUserAData = (await updateChatThemeRes.json()) as {
       user: PublicUser;
     };
-    assert.equal(
-      updatedUserAData.user.chatCustomization.backgroundImageUrl,
-      uploadedBg1.url,
-    );
-    assert.equal(
-      updatedUserAData.user.chatCustomization.backgroundPositionX,
-      25,
-    );
-    assert.equal(
-      updatedUserAData.user.chatCustomization.perFriendOverrides?.[userB.user.id]
-        ?.backgroundPresetImageId,
-      'cyber-matrix',
-    );
+    assert.ok(uploadedBg1.url.includes('/api/media/banner_'));
     // Global app preferences remain completely untouched
-    assert.equal(updatedUserAData.user.preferences.backgroundPreset, 'black');
+    assert.equal(uploadedBg1.user.preferences.backgroundPreset, 'black');
     assert.equal(
-      updatedUserAData.user.preferences.backgroundImageDataUrl,
+      uploadedBg1.user.preferences.backgroundImageDataUrl,
       null,
     );
 
-    // Replace custom chatbg with a second upload -> orphan file 1 gets cleaned up
-    const uploadChatBg2 = await fetch(
-      `${baseUrl1}/api/media/upload?kind=chatbg&role=full`,
+    // Replace custom banner with a second upload -> orphan file 1 gets cleaned up
+    const uploadBanner2 = await fetch(
+      `${baseUrl1}/api/media/upload?kind=banner&role=full`,
       {
         method: 'POST',
         headers: {
@@ -526,26 +456,11 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
         body: tinyPngBytes,
       },
     );
-    assert.equal(uploadChatBg2.status, 200);
-    const uploadedBg2 = (await uploadChatBg2.json()) as {
+    assert.equal(uploadBanner2.status, 200);
+    const uploadedBg2 = (await uploadBanner2.json()) as {
       url: string;
       filename: string;
     };
-
-    await fetch(`${baseUrl1}/api/auth/profile`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Cookie: userA.cookie,
-        'X-Requested-With': 'BlackStream',
-      },
-      body: JSON.stringify({
-        chatCustomization: {
-          backgroundPreset: 'image',
-          backgroundImageUrl: uploadedBg2.url,
-        },
-      }),
-    });
     const oldBgMediaCheck = await fetch(`${baseUrl1}${uploadedBg1.url}`);
     assert.equal(oldBgMediaCheck.status, 404);
     const newBgMediaCheck = await fetch(`${baseUrl1}${uploadedBg2.url}`);
@@ -960,7 +875,7 @@ test('BLACK STREAM 2.1: presence, notifications, 4K chat customization, Pix secu
     };
     assert.equal(restartLoginBody.user.role, 'admin');
     assert.equal(
-      restartLoginBody.user.chatCustomization.backgroundImageUrl,
+      restartLoginBody.user.bannerUrl,
       uploadedBg2.url,
     );
 

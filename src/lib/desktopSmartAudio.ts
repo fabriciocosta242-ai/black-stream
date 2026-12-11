@@ -227,6 +227,8 @@ export class DesktopSmartAudioTrackBridge {
   private disposed = false;
   private onStateChangeCb: ((state: DesktopWindowsAudioState) => void) | null;
   private lastState: DesktopWindowsAudioState | null = null;
+  private lastResumeAttemptAt = 0;
+  private onAudioContextStateChange: (() => void) | null = null;
 
   constructor(options?: {
     onStateChange?: (state: DesktopWindowsAudioState) => void;
@@ -268,6 +270,17 @@ export class DesktopSmartAudioTrackBridge {
       sampleRate: SMART_AUDIO_SAMPLE_RATE,
       latencyHint: 'interactive',
     });
+    const handleCtxStateChange = () => {
+      if (this.disposed) return;
+      const st = ctx.state as string;
+      if (st === 'suspended' || st === 'interrupted') {
+        void ctx.resume().catch(() => {});
+      }
+    };
+    this.onAudioContextStateChange = handleCtxStateChange;
+    if (typeof ctx.addEventListener === 'function') {
+      ctx.addEventListener('statechange', handleCtxStateChange);
+    }
     if (ctx.state === 'suspended') {
       try {
         await ctx.resume();
@@ -338,6 +351,16 @@ export class DesktopSmartAudioTrackBridge {
 
   private pushPcmPacket(packet: DesktopWindowsAudioPcmPacket) {
     if (this.disposed) return;
+    if (this.audioContext) {
+      const st = this.audioContext.state as string;
+      if (st === 'suspended' || st === 'interrupted') {
+        const now = Date.now();
+        if (now - this.lastResumeAttemptAt >= 500) {
+          this.lastResumeAttemptAt = now;
+          void this.audioContext.resume().catch(() => {});
+        }
+      }
+    }
     const samples = extractFloat32FromPacket(packet);
     if (!samples || samples.length === 0) return;
 
@@ -520,6 +543,20 @@ export class DesktopSmartAudioTrackBridge {
     this.destination = null;
 
     if (this.audioContext) {
+      if (
+        this.onAudioContextStateChange &&
+        typeof this.audioContext.removeEventListener === 'function'
+      ) {
+        try {
+          this.audioContext.removeEventListener(
+            'statechange',
+            this.onAudioContextStateChange,
+          );
+        } catch {
+          // ignore
+        }
+      }
+      this.onAudioContextStateChange = null;
       try {
         await this.audioContext.close();
       } catch {

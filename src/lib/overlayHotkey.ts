@@ -365,6 +365,7 @@ export interface BlackStreamDesktopBridge {
   downloadDesktopUpdate?: () => Promise<DesktopUpdaterActionResult>;
   deferDesktopUpdate?: () => Promise<DesktopUpdaterActionResult>;
   installDesktopUpdateAndRestart?: () => Promise<DesktopUpdaterActionResult>;
+  openDesktopManualUpdateDownload?: () => Promise<DesktopUpdaterActionResult>;
   onDesktopUpdaterState?: (
     cb: (state: DesktopUpdaterState) => void,
   ) => () => void;
@@ -378,6 +379,12 @@ export interface BlackStreamDesktopBridge {
     supportsLoginItem: boolean;
     isPackaged: boolean;
     platform: string;
+    startupStatus?: {
+      registered: boolean;
+      disabledByWindows: boolean;
+      registryCommand: string | null;
+      matchesExpected: boolean;
+    } | null;
   }>;
   updateDesktopSettings?: (patch: {
     launchAtLogin?: boolean;
@@ -395,6 +402,8 @@ export interface BlackStreamDesktopBridge {
     supportsLoginItem: boolean;
     isPackaged: boolean;
     loginItemApplied?: boolean;
+    loginItemVerified?: boolean;
+    disabledByWindows?: boolean;
     error?: string | null;
   }>;
   getDesktopPerformanceTelemetry?: () => Promise<DesktopSystemTelemetryPayload>;
@@ -405,6 +414,17 @@ export interface BlackStreamDesktopBridge {
     activeBackendLabel: string;
     requiresRestart: boolean;
   }>;
+  setDesktopGpuPreference?: (
+    gpuPreference: 'auto' | 'dedicated' | 'integrated' | 'cpu',
+  ) => Promise<{
+    ok: boolean;
+    configured: 'auto' | 'dedicated' | 'integrated' | 'cpu';
+    activeAtLaunch: 'auto' | 'dedicated' | 'integrated' | 'cpu';
+    effectiveTargetMode: 'dedicated' | 'integrated' | 'cpu';
+    launchSwitchesProjected?: string[];
+    requiresRestart: boolean;
+  }>;
+  relaunchDesktopApp?: () => Promise<{ ok: boolean; error?: string }>;
   openMainWindow?: (targetView?: string) => void;
   setDesktopLiveState?: (isLive: boolean) => void;
   copyTextToClipboard?: (text: string) => Promise<{ ok: boolean }>;
@@ -435,11 +455,14 @@ export interface DesktopUpdaterState {
   supported: boolean;
   channelConfigured: boolean;
   providerLabel: string;
+  deliveryMode?: 'electron-updater' | 'github-installer-fallback';
   status: DesktopUpdaterStatus;
   currentVersion: string;
   availableVersion: string | null;
   releaseDate: string | null;
   releaseNotes: string | null;
+  manualDownloadUrl?: string | null;
+  releasePageUrl?: string | null;
   progress: DesktopUpdaterProgress | null;
   deferred: boolean;
   lastCheckedAt: number | null;
@@ -451,6 +474,79 @@ export interface DesktopUpdaterActionResult {
   ok: boolean;
   state: DesktopUpdaterState;
   error?: string;
+}
+
+export interface DesktopDetectedGpuAdapter {
+  id: string;
+  adapterIndex: number;
+  name: string;
+  vendor: 'amd' | 'nvidia' | 'intel' | 'apple' | 'unknown';
+  vendorId: number | null;
+  deviceId: number | null;
+  kind: 'dedicated' | 'integrated' | 'software';
+  driverVersion: string | null;
+  vramMb: number | null;
+  vramUsageMb: number | null;
+  vramBudgetMb: number | null;
+  vramUsagePercent: number | null;
+  d3d11Ready: boolean;
+  d3d11FeatureLevel: string | null;
+  activeInElectron: boolean;
+  attachedDisplayCount: number;
+  attachedDisplays: Array<{
+    deviceName: string;
+    width: number;
+    height: number;
+    refreshRateHz: number;
+    attachedToDesktop: boolean;
+  }>;
+  encoderFamily: string;
+  encodeCapabilities: {
+    h264: boolean;
+    hevc: boolean;
+    av1: boolean;
+    vp9: boolean;
+    supported: boolean;
+    verifiedByMft: boolean;
+    incompatibleReason: string | null;
+  };
+  decodeCapabilities: {
+    h264: boolean;
+    hevc: boolean;
+    av1: boolean;
+    vp9: boolean;
+    supported: boolean;
+  };
+  priorityScore: number;
+}
+
+export interface DesktopGpuSelectionState {
+  preference: 'auto' | 'dedicated' | 'integrated' | 'cpu';
+  activePreferenceAtLaunch: 'auto' | 'dedicated' | 'integrated' | 'cpu';
+  effectiveTargetMode: 'dedicated' | 'integrated' | 'cpu';
+  recommendedGpuId: string | null;
+  recommendedGpuName: string | null;
+  selectedGpuId: string | null;
+  selectedGpuName: string | null;
+  selectedGpuKind: 'dedicated' | 'integrated' | 'software' | 'cpu';
+  selectedEncoderFamily: string;
+  activeElectronGpuId: string | null;
+  activeElectronGpuName: string | null;
+  activeElectronGpuKind: 'dedicated' | 'integrated' | 'software' | 'unknown';
+  captureGpuId: string | null;
+  captureGpuName: string | null;
+  captureGpuKind: 'dedicated' | 'integrated' | 'software' | 'unknown';
+  hasHybridMultiGpu: boolean;
+  dedicatedGpuAvailable: boolean;
+  dedicatedGpuCompatible: boolean;
+  dedicatedGpuName: string | null;
+  integratedGpuAvailable: boolean;
+  integratedGpuCompatible: boolean;
+  integratedGpuName: string | null;
+  gpuMismatchDetected: boolean;
+  requiresRestart: boolean;
+  launchSwitchesApplied: string[];
+  fallbackReason: string | null;
 }
 
 export interface DesktopSystemTelemetryPayload {
@@ -476,8 +572,14 @@ export interface DesktopSystemTelemetryPayload {
     supportsAv1HardwareHint: boolean;
     supportsHevcHardwareHint: boolean;
     gpuCount: number;
+    glRenderer?: string | null;
     vramMb?: number | null;
+    vramUsageMb?: number | null;
+    vramBudgetMb?: number | null;
+    vramUsagePercent?: number | null;
     d3d11FeatureLevel?: string | null;
+    adapters?: DesktopDetectedGpuAdapter[];
+    selection?: DesktopGpuSelectionState | null;
     nativeVideoProbe?: {
       nativeModuleLoaded: boolean;
       dxgiReady: boolean;

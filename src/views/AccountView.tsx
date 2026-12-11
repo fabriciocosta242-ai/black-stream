@@ -9,7 +9,6 @@ import {
   LogIn,
   LogOut,
   Mail,
-  MessageSquare,
   Palette,
   Pencil,
   Shield,
@@ -20,11 +19,9 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import { AppErrorBoundary } from '../components/AppErrorBoundary';
 import { BannerEditorModal } from '../components/BannerEditorModal';
 import { ImageCropModal } from '../components/ImageCropModal';
 import { PresenceBadge, PresenceStatusSelector } from '../components/PresenceBadge';
-import { ProfileChatPanel } from '../components/ProfileChatPanel';
 import {
   ProfileFriendsPanel,
   type PresenceUpdateMap,
@@ -51,8 +48,6 @@ import {
   sanitizeProfilePrivacy,
 } from '../lib/profilePresets';
 import type {
-  DirectMessage,
-  FriendSummary,
   PresenceStatus,
   PrivacyAudience,
   ProfileBannerAppearance,
@@ -72,7 +67,6 @@ export type ProfileSectionTab =
   | 'profile'
   | 'appearance'
   | 'friends'
-  | 'chat'
   | 'privacy';
 
 interface AccountViewProps {
@@ -81,10 +75,8 @@ interface AccountViewProps {
   passwordRecoveryMode?: boolean;
   requestedSection?: {
     section: ProfileSectionTab;
-    peerId?: string | null;
     nonce: number;
   } | null;
-  incomingRealtimeMessage?: DirectMessage | null;
   presenceUpdates?: PresenceUpdateMap;
   friendsRefreshKey?: number;
   streams?: PublicStream[];
@@ -95,7 +87,6 @@ interface AccountViewProps {
   ) => void;
   onFriendsChanged?: () => void;
   onChangePresenceStatus?: (status: PresenceStatus) => void;
-  onToggleMutePeer?: (peerId: string) => void;
   onPasswordResetCompleted?: () => void;
   onRegister: (params: {
     name: string;
@@ -246,14 +237,12 @@ export function AccountView({
   hasLocalCustomizations,
   passwordRecoveryMode = false,
   requestedSection = null,
-  incomingRealtimeMessage = null,
   presenceUpdates,
   friendsRefreshKey = 0,
   streams = [],
   onWatchStream,
   onFriendsChanged,
   onChangePresenceStatus,
-  onToggleMutePeer,
   onPasswordResetCompleted,
   onRegister,
   onLogin,
@@ -285,26 +274,11 @@ export function AccountView({
 
   const [activeSection, setActiveSection] =
     useState<ProfileSectionTab>('profile');
-  const [chatTargetPeer, setChatTargetPeer] = useState<FriendSummary | null>(
-    null,
-  );
-  const [requestedChatPeerId, setRequestedChatPeerId] = useState<string | null>(
-    null,
-  );
-  const [requestedChatNonce, setRequestedChatNonce] = useState<number>(0);
 
   useEffect(() => {
     if (!requestedSection || !user) return;
     setActiveSection(requestedSection.section);
-    if (requestedSection.section === 'chat') {
-      const targetId = requestedSection.peerId ?? null;
-      setRequestedChatPeerId(targetId);
-      setRequestedChatNonce(requestedSection.nonce);
-      if (targetId && chatTargetPeer?.id !== targetId) {
-        setChatTargetPeer(null);
-      }
-    }
-  }, [requestedSection?.nonce, requestedSection?.section, requestedSection?.peerId, user?.id]);
+  }, [requestedSection?.nonce, requestedSection?.section, user?.id]);
 
   // Profile core fields
   const [editName, setEditName] = useState(user?.name ?? '');
@@ -843,7 +817,7 @@ export function AccountView({
               Meu Perfil
             </h1>
             <p className="mt-1 text-sm text-[#A1A1AA]">
-              Sua foto, banner, identidade visual, amigos, chat privado e privacidade vinculados à conta.
+              Sua foto, banner, identidade visual, amigos e privacidade vinculados à conta.
             </p>
           </div>
 
@@ -1057,7 +1031,6 @@ export function AccountView({
               { id: 'profile', label: 'Meu Perfil', icon: User },
               { id: 'appearance', label: 'Personalizar Perfil', icon: Sparkles },
               { id: 'friends', label: 'Amigos', icon: Users },
-              { id: 'chat', label: 'Chat', icon: MessageSquare },
               { id: 'privacy', label: 'Privacidade', icon: Shield },
             ] as const
           ).map((tab) => {
@@ -1522,42 +1495,10 @@ export function AccountView({
             streams={streams}
             onWatchStream={onWatchStream}
             onFriendsChanged={onFriendsChanged}
-            onOpenChatWithFriend={(friend) => {
-              setChatTargetPeer(friend);
-              setRequestedChatPeerId(friend.id);
-              setRequestedChatNonce((prev) => prev + 1);
-              setActiveSection('chat');
-            }}
           />
         )}
 
-        {/* SECTION 4: Chat & Personalização Individual das Conversas */}
-        {activeSection === 'chat' && (
-          <AppErrorBoundary
-            fallbackTitle="Não foi possível abrir o chat"
-            resetLabel="Voltar para amigos"
-            onResetToHome={() => setActiveSection('friends')}
-          >
-            <ProfileChatPanel
-              user={user}
-              initialPeer={chatTargetPeer}
-              requestedPeerId={requestedChatPeerId}
-              requestedNonce={requestedChatNonce}
-              incomingRealtimeMessage={incomingRealtimeMessage}
-              presenceUpdates={presenceUpdates}
-              mutedPeerIds={user.notificationSettings?.mutedPeerIds ?? []}
-              onToggleMutePeer={onToggleMutePeer}
-              onSaveChatCustomization={async (next) => {
-                const updated = await updateAccountProfile({
-                  chatCustomization: next,
-                });
-                onUserUpdated(updated);
-              }}
-            />
-          </AppErrorBoundary>
-        )}
-
-        {/* SECTION 5: Privacidade do Perfil */}
+        {/* SECTION 4: Privacidade do Perfil */}
         {activeSection === 'privacy' && (
           <form
             onSubmit={handleSavePrivacySettings}
@@ -1570,7 +1511,7 @@ export function AccountView({
                   Privacidade do Perfil
                 </h3>
                 <p className="text-xs text-[#A1A1AA]">
-                  Controle quem pode ver seu perfil, sua lista de amigos e iniciar conversas com você.
+                  Controle quem pode ver seu perfil, sua lista de amigos e enviar pedidos de amizade.
                 </p>
               </div>
             </div>
@@ -1593,26 +1534,6 @@ export function AccountView({
                   <option value="everyone">Qualquer pessoa no BLACK STREAM</option>
                   <option value="friends">Somente amigos</option>
                   <option value="nobody">Privado (apenas eu)</option>
-                </select>
-              </label>
-
-              <label className="rounded-xl border border-white/[0.08] bg-[#070908] p-4 space-y-2">
-                <span className="block font-semibold text-white">
-                  Quem pode enviar mensagens no chat
-                </span>
-                <select
-                  value={draftPrivacy.allowDirectMessages}
-                  onChange={(e) =>
-                    setDraftPrivacy((prev) => ({
-                      ...prev,
-                      allowDirectMessages: e.target.value as PrivacyAudience,
-                    }))
-                  }
-                  className="w-full min-h-[38px] px-3 rounded-lg border border-white/[0.12] bg-[#0B0D0C] text-white"
-                >
-                  <option value="everyone">Qualquer pessoa</option>
-                  <option value="friends">Somente amigos</option>
-                  <option value="nobody">Ninguém</option>
                 </select>
               </label>
 
@@ -1747,7 +1668,7 @@ export function AccountView({
               : 'Entrar na conta'}
         </h1>
         <p className="mt-1.5 text-sm text-[#A1A1AA]">
-          Crie sua conta para desbloquear foto de perfil, banner de capa, amigos, chat privado e sincronização online em qualquer dispositivo.
+          Crie sua conta para desbloquear foto de perfil, banner de capa, amigos e sincronização online em qualquer dispositivo.
         </p>
       </header>
 
@@ -2075,7 +1996,7 @@ export function AccountView({
               <strong className="text-white">Foto e Banner de Capa:</strong> envie e recorte suas imagens sem distorção ou escolha entre 10 banners do BLACK STREAM.
             </li>
             <li>
-              <strong className="text-white">Amigos e Chat Privado:</strong> adicione pessoas por @usuario, converse e personalize o visual de cada conversa.
+              <strong className="text-white">Amigos e Presença:</strong> adicione pessoas por @usuario, acompanhe o status online em tempo real e assista às transmissões dos amigos.
             </li>
             <li>
               <strong className="text-white">Visitante livre:</strong> transmissões, salas privadas e personalização visual do app continuam liberadas mesmo sem conta.

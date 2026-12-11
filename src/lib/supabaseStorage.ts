@@ -211,7 +211,7 @@ export function buildSupabaseMediaRef(objectPath: string): string {
 
 export function buildUserMediaObjectPath(params: {
   userId: string;
-  kind: MediaAssetKind | 'chatbg';
+  kind: MediaAssetKind;
   assetId: string;
   variant: MediaVariantRole;
   ext: string;
@@ -239,7 +239,7 @@ function getRandomAssetId(): string {
 
 export async function uploadMediaVariantsToSupabase(params: {
   userId: string;
-  kind: MediaAssetKind | 'chatbg';
+  kind: MediaAssetKind;
   fullBlob: Blob;
   originalBlob?: Blob | null;
   mediumBlob?: Blob | null;

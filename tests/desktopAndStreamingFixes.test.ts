@@ -621,6 +621,7 @@ test('Electron Desktop Settings & Start with Windows persistence and close-to-tr
     assert.equal(applied.applied, true);
     assert.deepEqual(capturedLoginPayload, {
       openAtLogin: true,
+      name: 'BLACK STREAM',
       args: ['--start-minimized'],
       path: 'C:\\BLACK STREAM.exe',
     });
@@ -772,8 +773,10 @@ test('Structural verification: Electron shell preserves auto-updater, exposes Tr
     'utf8',
   );
   assert.ok(
-    pickerSrc.includes('includeWindowSystemAudio'),
-    'DesktopSourcePickerModal must provide explicit opt-in state for system audio on window capture',
+    pickerSrc.includes('includeExclusiveWindowAudio') &&
+      pickerSrc.includes('WASAPI Process Loopback') &&
+      pickerSrc.includes('sem fallback para áudio geral do sistema'),
+    'DesktopSourcePickerModal must provide explicit per-window WASAPI opt-in state and honest disclosure without global system audio fallback',
   );
 
   const overlaySrc = fs.readFileSync(path.resolve('src/components/ElectronOverlays.tsx'), 'utf8');

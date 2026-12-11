@@ -13,12 +13,8 @@ import {
   sanitizeUserPreferences,
 } from '../src/lib/preferences.ts';
 import {
-  DEFAULT_CHAT_CUSTOMIZATION,
   DEFAULT_PROFILE_CUSTOMIZATION,
-  migrateChatCustomization,
   migrateProfileCustomization,
-  resolveChatThemeForFriend,
-  sanitizeChatCustomization,
 } from '../src/lib/profilePresets.ts';
 import type { PublicSessionInfo, PublicUser, RealtimeServerEvent, UserNotification } from '../src/shared/types.ts';
 
@@ -125,7 +121,7 @@ test('Notification routing, non-friend DMs, and customization defensive sanitiza
     const bob = await reg('Bob', 'bob-notif@example.com');
     const carol = await reg('Carol', 'carol-notif@example.com');
 
-    // Alice allows DMs from everyone so Bob (not her friend) can message her
+    // Alice updates privacy without legacy allowDirectMessages
     const alicePrivacyRes = await fetch(`${baseUrl}/api/auth/profile`, {
       method: 'PUT',
       headers: {
@@ -136,7 +132,6 @@ test('Notification routing, non-friend DMs, and customization defensive sanitiza
       body: JSON.stringify({
         privacy: {
           profileVisibility: 'everyone',
-          allowDirectMessages: 'everyone',
           friendsListVisibility: 'friends',
           allowFriendRequests: 'everyone',
           showActivityStatus: true,
@@ -145,7 +140,10 @@ test('Notification routing, non-friend DMs, and customization defensive sanitiza
     });
     assert.equal(alicePrivacyRes.status, 200);
 
-    // Carol becomes Alice's friend
+    // Alice listens on WS before Carol sends a friend request
+    const aliceWs = await connectUserWs(baseUrl, alice.cookie);
+
+    // Carol sends friend request to Alice -> triggers real-time notification:new (type: friend_request)
     const reqFriend = await fetch(`${baseUrl}/api/friends/request`, {
       method: 'POST',
       headers: {
@@ -159,6 +157,25 @@ test('Notification routing, non-friend DMs, and customization defensive sanitiza
     const reqSnap = (await reqFriend.json()) as {
       outgoingRequests: { id: string }[];
     };
+
+    const carolNotifEvt = await aliceWs.waitFor(
+      (e) =>
+        e.type === 'notification:new' &&
+        e.notification.type === 'friend_request',
+    );
+    assert.equal(carolNotifEvt.type, 'notification:new');
+    assert.equal(carolNotifEvt.notification.actionType, 'friends');
+
+    // Marking friend request notification read succeeds cleanly
+    const markRead = await fetch(
+      `${baseUrl}/api/notifications/${encodeURIComponent(carolNotifEvt.notification.id)}/read`,
+      {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'BlackStream', Cookie: alice.cookie },
+      },
+    );
+    assert.equal(markRead.status, 200);
+
     const acceptFriend = await fetch(`${baseUrl}/api/friends/respond`, {
       method: 'POST',
       headers: {
@@ -173,10 +190,7 @@ test('Notification routing, non-friend DMs, and customization defensive sanitiza
     });
     assert.equal(acceptFriend.status, 200);
 
-    // Alice listens on WS
-    const aliceWs = await connectUserWs(baseUrl, alice.cookie);
-
-    // Bob (non-friend!) sends DM to Alice -> triggers notification:new with actionTargetId = bob.user.id
+    // Private DM endpoints are deactivated across platforms (410 Gone)
     const bobMsgRes = await fetch(`${baseUrl}/api/chat/${alice.user.id}`, {
       method: 'POST',
       headers: {
@@ -186,102 +200,33 @@ test('Notification routing, non-friend DMs, and customization defensive sanitiza
       },
       body: JSON.stringify({ text: 'Oi Alice, tudo certo?' }),
     });
-    assert.equal(bobMsgRes.status, 201);
-
-    const bobNotifEvt = await aliceWs.waitFor(
-      (e) =>
-        e.type === 'notification:new' &&
-        e.notification.actionTargetId === bob.user.id,
-    );
-    assert.equal(bobNotifEvt.type, 'notification:new');
-    assert.equal(bobNotifEvt.notification.actionType, 'chat');
-
-    // Carol also sends DM to Alice -> multiple notifications from distinct senders
-    const carolMsgRes = await fetch(`${baseUrl}/api/chat/${alice.user.id}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'BlackStream',
-        Cookie: carol.cookie,
-      },
-      body: JSON.stringify({ text: 'Vamos abrir a live!' }),
-    });
-    assert.equal(carolMsgRes.status, 201);
-
-    const carolNotifEvt = await aliceWs.waitFor(
-      (e) =>
-        e.type === 'notification:new' &&
-        e.notification.actionTargetId === carol.user.id,
-    );
-    assert.equal(carolNotifEvt.type, 'notification:new');
-
-    // Clicking notification marks it read and directly resolves peer via GET /api/chat/:peerId (works for BOTH non-friend Bob and friend Carol)
-    const markBobRead = await fetch(
-      `${baseUrl}/api/notifications/${encodeURIComponent(bobNotifEvt.notification.id)}/read`,
-      {
-        method: 'POST',
-        headers: { 'X-Requested-With': 'BlackStream', Cookie: alice.cookie },
-      },
-    );
-    assert.equal(markBobRead.status, 200);
+    assert.equal(bobMsgRes.status, 410);
 
     const bobThreadRes = await fetch(
-      `${baseUrl}/api/chat/${encodeURIComponent(bobNotifEvt.notification.actionTargetId!)}`,
+      `${baseUrl}/api/chat/${encodeURIComponent(bob.user.id)}`,
       { headers: { Cookie: alice.cookie } },
     );
-    assert.equal(bobThreadRes.status, 200);
-    const bobThread = (await bobThreadRes.json()) as {
-      peer: { id: string; name: string };
-      messages: { text: string }[];
-    };
-    assert.equal(bobThread.peer.id, bob.user.id);
-    assert.equal(bobThread.messages[0].text, 'Oi Alice, tudo certo?');
+    assert.equal(bobThreadRes.status, 410);
 
-    const carolThreadRes = await fetch(
-      `${baseUrl}/api/chat/${encodeURIComponent(carolNotifEvt.notification.actionTargetId!)}`,
-      { headers: { Cookie: alice.cookie } },
-    );
-    assert.equal(carolThreadRes.status, 200);
-    const carolThread = (await carolThreadRes.json()) as {
-      peer: { id: string; name: string };
-      messages: { text: string }[];
-    };
-    assert.equal(carolThread.peer.id, carol.user.id);
-    assert.equal(carolThread.messages[0].text, 'Vamos abrir a live!');
-
-    // Missing / deleted target peerId returns clean 404 (not 500 or hang)
-    const missingThreadRes = await fetch(`${baseUrl}/api/chat/usr-does-not-exist`, {
-      headers: { Cookie: alice.cookie },
-    });
-    assert.equal(missingThreadRes.status, 404);
-
-    // Unauthenticated chat fetch returns 401 cleanly
-    const unauthThreadRes = await fetch(`${baseUrl}/api/chat/${bob.user.id}`);
-    assert.equal(unauthThreadRes.status, 401);
-
-    // Defensive sanitization: malformed/null/legacy chatCustomization & profileCustomization never throw
+    // Defensive sanitization: malformed/null/legacy profileCustomization never throws
     assert.doesNotThrow(() => {
-      const chatSan = sanitizeChatCustomization(null, DEFAULT_CHAT_CUSTOMIZATION);
-      assert.deepEqual(chatSan.perFriendOverrides, {});
-      const theme = resolveChatThemeForFriend(undefined, 'usr-123');
-      assert.equal(theme.backgroundPreset, 'deep-black');
       const profSan = migrateProfileCustomization(null, DEFAULT_PROFILE_CUSTOMIZATION);
       assert.equal(profSan.elementStyle, DEFAULT_PROFILE_CUSTOMIZATION.elementStyle);
     });
 
-    // Legacy notification missing actionType still maps logically to 'chat'
-    const legacyNotif: UserNotification = {
-      id: 'ntf-legacy',
+    const sampleNotif: UserNotification = {
+      id: 'ntf-friend',
       userId: alice.user.id,
-      type: 'message',
-      title: 'Nova mensagem',
-      description: 'Teste legado',
+      type: 'friend_request',
+      title: 'Nova solicitação de amizade',
+      description: 'Carol enviou uma solicitação.',
       createdAt: Date.now(),
       read: false,
-      actionTargetId: bob.user.id,
+      actionType: 'friends',
+      actionTargetId: carol.user.id,
     };
-    assert.equal(legacyNotif.type, 'message');
-    assert.equal(legacyNotif.actionTargetId, bob.user.id);
+    assert.equal(sampleNotif.type, 'friend_request');
+    assert.equal(sampleNotif.actionTargetId, carol.user.id);
 
     aliceWs.ws.close();
   } finally {
@@ -432,7 +377,7 @@ test('Customizations protection: migration from old store, .bak recovery, multi-
     'utf-8',
   );
 
-  // Unit check: migrateUserPreferences & migrateChatCustomization preserve legacy fields without defaults overwriting
+  // Unit check: migrateUserPreferences preserves legacy fields without defaults overwriting
   const migratedUnit = migrateUserPreferences(
     {
       themePreset: 'blue',
@@ -445,17 +390,6 @@ test('Customizations protection: migration from old store, .bak recovery, multi-
   assert.equal(migratedUnit.accentPreset, 'blue');
   assert.equal(migratedUnit.customAccentHex, '#123456');
   assert.equal(migratedUnit._legacyFields?.oldExperimentalField, 'preserved-value');
-
-  const migratedChatUnit = migrateChatCustomization(
-    {
-      sentBubbleColor: '#F59E0B',
-      legacyChatTag: 'v1',
-    },
-    DEFAULT_CHAT_CUSTOMIZATION,
-  );
-  assert.equal(migratedChatUnit.schemaVersion, 2);
-  assert.equal(migratedChatUnit.sentBubbleColor, '#F59E0B');
-  assert.equal(migratedChatUnit._legacyFields?.legacyChatTag, 'v1');
 
   // Guest storage recovery with legacy localStorage key simulation
   const mockStorageMap = new Map<string, string>();
@@ -530,11 +464,6 @@ test('Customizations protection: migration from old store, .bak recovery, multi-
     assert.equal(
       loginAData.user.profileCustomization._legacyFields?.legacyProfileBadge,
       'founder-2025',
-    );
-    assert.equal(loginAData.user.chatCustomization.backgroundPreset, 'night-aurora');
-    assert.equal(
-      loginAData.user.chatCustomization.perFriendOverrides['usr-amigo-1']?.sentBubbleColor,
-      '#EC4899',
     );
 
     // Register User B on same server with completely different settings -> verify strict isolation
@@ -635,10 +564,7 @@ test('Customizations protection: migration from old store, .bak recovery, multi-
     assert.equal(loginDevice2.status, 200);
     const dev2Data = (await loginDevice2.json()) as { user: PublicUser };
     assert.equal(dev2Data.user.preferences.visualTheme.globalStyle, 'cyberpunk');
-    assert.equal(
-      dev2Data.user.chatCustomization.perFriendOverrides['usr-amigo-1']?.sentBubbleColor,
-      '#EC4899',
-    );
+    assert.equal(dev2Data.user.profileCustomization.visualTheme, 'cyberpunk');
   } finally {
     await server2.close();
     fs.rmSync(tempDir, { recursive: true, force: true });

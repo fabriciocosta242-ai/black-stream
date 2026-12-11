@@ -24,6 +24,10 @@ import {
   tuneOpusSdpForDesktopAudio,
   type DesktopAudioBitrateKbps,
 } from './audioOptimization';
+import {
+  buildDesktopLowLatencySenderEncoding,
+  tuneVideoSdpForDesktopLowLatency,
+} from './desktopVideoPipeline';
 
 export type P2PIceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
 
@@ -100,6 +104,10 @@ export interface P2PPeerTelemetry {
   availableOutgoingBitrateBps?: number | null;
   qpDelta?: number | null;
   framesEncodedDelta?: number | null;
+  packetSendDelayMs?: number | null;
+  keyFramesEncoded?: number | null;
+  decodeTimeMs?: number | null;
+  jitterBufferMs?: number | null;
   decoderImplementation?: string | null;
   powerEfficientDecoder?: boolean | null;
 }
@@ -140,6 +148,10 @@ export interface P2PSessionTelemetry {
   availableOutgoingBitrateBps?: number | null;
   qpDelta?: number | null;
   framesEncodedDelta?: number | null;
+  packetSendDelayMs?: number | null;
+  keyFramesEncoded?: number | null;
+  decodeTimeMs?: number | null;
+  jitterBufferMs?: number | null;
   inboundBitrateBps: number | null;
   inboundFps: number | null;
   inboundFramesReceivedFps?: number | null;
@@ -214,10 +226,15 @@ interface PeerStatsPrev {
   framesSent: number | null;
   framesDropped: number | null;
   totalEncodeTime: number | null;
+  totalPacketSendDelay: number | null;
+  packetsSent: number;
   qpSum: number | null;
   qualityLimitationDurations: QualityLimitationDurations | null;
   inboundFramesReceived: number | null;
   inboundFramesDecoded: number | null;
+  inboundTotalDecodeTime: number | null;
+  inboundJitterBufferDelay: number | null;
+  inboundJitterBufferEmittedCount: number | null;
 }
 
 interface PeerLink {
@@ -493,6 +510,34 @@ export interface P2PCompatibleRemoteTrack {
   attach(element: HTMLMediaElement): HTMLMediaElement;
   detach(element?: HTMLMediaElement): HTMLMediaElement[];
   getRTCStatsReport(): Promise<RTCStatsReport | undefined>;
+  setPlayoutDelay?(delayInSeconds: number): void;
+}
+
+function applyReceiverLowLatencyBuffer(
+  receiver: RTCRtpReceiver | null | undefined,
+  delayInSeconds: number,
+): void {
+  if (!receiver || !Number.isFinite(delayInSeconds) || delayInSeconds < 0) return;
+  const clampedSec = Math.max(0, Math.min(2.0, delayInSeconds));
+  const clampedMs = Math.round(clampedSec * 1000);
+  const extReceiver = receiver as RTCRtpReceiver & {
+    playoutDelayHint?: number | null;
+    jitterBufferTarget?: number | null;
+  };
+  try {
+    if ('jitterBufferTarget' in extReceiver) {
+      extReceiver.jitterBufferTarget = clampedMs;
+    }
+  } catch {
+    // Ignore unsupported jitterBufferTarget
+  }
+  try {
+    if ('playoutDelayHint' in extReceiver) {
+      extReceiver.playoutDelayHint = clampedSec;
+    }
+  } catch {
+    // Ignore unsupported playoutDelayHint
+  }
 }
 
 export function createP2PRemoteTrackAdapter(params: {
@@ -545,6 +590,16 @@ export function createP2PRemoteTrackAdapter(params: {
         return await pc.getStats();
       } catch {
         return undefined;
+      }
+    },
+    setPlayoutDelay(delayInSeconds: number): void {
+      const pc = getPeerConnection();
+      if (!pc || typeof pc.getReceivers !== 'function') return;
+      try {
+        const match = pc.getReceivers().find((r) => r.track === mediaStreamTrack);
+        applyReceiverLowLatencyBuffer(match, delayInSeconds);
+      } catch {
+        // Ignore transient receiver lookup errors
       }
     },
   };
@@ -827,7 +882,14 @@ export class P2PRoomSession {
     encoding?: P2PEncodingConfig,
   ): Promise<void> {
     if (encoding) {
-      this.encoding = { ...encoding };
+      this.encoding = {
+        ...this.encoding,
+        ...encoding,
+        preferredCodec: encoding.preferredCodec ?? this.encoding.preferredCodec,
+        hardwareCaps: encoding.hardwareCaps ?? this.encoding.hardwareCaps,
+        adaptiveBitrateScale:
+          encoding.adaptiveBitrateScale ?? this.encoding.adaptiveBitrateScale,
+      };
     }
     this.localVideoTrack = videoTrack;
     this.localAudioTrack = audioTrack;
@@ -858,6 +920,10 @@ export class P2PRoomSession {
     }
   }
 
+  getEncodingConfig(): P2PEncodingConfig {
+    return { ...this.encoding };
+  }
+
   async replaceTracks(
     videoTrack: MediaStreamTrack | null,
     audioTrack: MediaStreamTrack | null,
@@ -867,8 +933,54 @@ export class P2PRoomSession {
   }
 
   async updateEncodingConfig(encoding: P2PEncodingConfig): Promise<void> {
-    this.encoding = { ...this.encoding, ...encoding };
+    this.encoding = {
+      ...this.encoding,
+      ...encoding,
+      preferredCodec: encoding.preferredCodec ?? this.encoding.preferredCodec,
+      hardwareCaps: encoding.hardwareCaps ?? this.encoding.hardwareCaps,
+    };
     await this.applyEncodingParametersToAllPeers();
+  }
+
+  /**
+   * Re-applies transceiver codec preferences and triggers clean SDP renegotiation
+   * (without touching audio senders) when Desktop detects Software CPU fallback
+   * on a hardware-capable GPU.
+   */
+  async renegotiatePreferredCodec(
+    nextCodec: SupportedVideoCodec,
+    hardwareCaps?: HardwareCapabilitiesReport | null,
+  ): Promise<boolean> {
+    this.encoding = {
+      ...this.encoding,
+      preferredCodec: nextCodec,
+      ...(hardwareCaps !== undefined ? { hardwareCaps } : {}),
+    };
+    if (this.destroyed || this.peers.size === 0) return false;
+    let appliedAny = false;
+    const nvencPolicy = buildTargetedNvencStreamPolicy({
+      gpu: this.encoding.hardwareCaps?.gpu ?? null,
+      quality: this.encoding.quality,
+      fps: this.encoding.fps,
+      transport: 'p2p',
+    });
+    for (const link of this.peers.values()) {
+      if (!link.videoSender) continue;
+      const applied = applyTransceiverCodecPreferences({
+        pc: link.pc,
+        targetCodec: nextCodec,
+        caps: this.encoding.hardwareCaps ?? null,
+        direction: 'send',
+        sender: link.videoSender,
+        preferBaselineH264ForNvenc: nvencPolicy.preferBaselineH264ForNvenc,
+      });
+      if (applied) {
+        appliedAny = true;
+        await this.applyEncodingParametersToPeer(link);
+        await this.negotiatePeer(link, false);
+      }
+    }
+    return appliedAny;
   }
 
   /**
@@ -1001,6 +1113,11 @@ export class P2PRoomSession {
       if (this.destroyed) return;
       const track = event.track;
       if (!track) return;
+      // Desktop Windows low-latency initial playout target (~24 ms) for both video & audio
+      // so P2P viewers start in Parsec-like tight buffering instead of Chromium's 150-300 ms default.
+      if (isDesktopWindowsAudioEnhancedRuntime() && event.receiver) {
+        applyReceiverLowLatencyBuffer(event.receiver, 0.024);
+      }
       if (track.kind === 'video') {
         link.remoteVideoTrack = track;
         this.callbacks.onRemoteTrack?.({
@@ -1337,7 +1454,10 @@ export class P2PRoomSession {
         link.videoSender = stream
           ? link.pc.addTrack(this.localVideoTrack, stream)
           : link.pc.addTrack(this.localVideoTrack);
-        if (this.encoding.preferredCodec) {
+        const effectiveTargetCodec: SupportedVideoCodec | null =
+          this.encoding.preferredCodec ??
+          (this.encoding.hardwareCaps?.encodeHardwareSupported ? 'h264' : null);
+        if (effectiveTargetCodec) {
           const nvencPolicy = buildTargetedNvencStreamPolicy({
             gpu: this.encoding.hardwareCaps?.gpu ?? null,
             quality: this.encoding.quality,
@@ -1346,7 +1466,7 @@ export class P2PRoomSession {
           });
           applyTransceiverCodecPreferences({
             pc: link.pc,
-            targetCodec: this.encoding.preferredCodec,
+            targetCodec: effectiveTargetCodec,
             caps: this.encoding.hardwareCaps ?? null,
             direction: 'send',
             sender: link.videoSender,
@@ -1475,7 +1595,7 @@ export class P2PRoomSession {
             }
           : null,
       });
-      params.degradationPreference = resolveBroadcastDegradationPreference(
+      const resolvedDegradation = resolveBroadcastDegradationPreference(
         this.encoding.quality,
         this.encoding.fps,
         {
@@ -1484,6 +1604,35 @@ export class P2PRoomSession {
           singleLayerConfirmedHardware: p2pHwConfirmed && !p2pNetworkConstrained,
         },
       );
+      params.degradationPreference = resolvedDegradation;
+      if (isDesktopWindowsAudioEnhancedRuntime()) {
+        const desktopHints = buildDesktopLowLatencySenderEncoding({
+          maxBitrate,
+          maxFramerate,
+          scaleResolutionDownBy: scaleDownBy,
+          degradationPreference: resolvedDegradation,
+          enableSingleLayerScalability: true,
+        });
+        const enc0 = params.encodings[0] as RTCRtpEncodingParameters & {
+          networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+          scalabilityMode?: string;
+        };
+        enc0.priority = desktopHints.priority;
+        enc0.networkPriority = desktopHints.networkPriority;
+        if (desktopHints.scalabilityMode) {
+          enc0.scalabilityMode = desktopHints.scalabilityMode;
+        }
+        try {
+          await sender.setParameters(params);
+          return;
+        } catch {
+          // Safe fallback if browser/codec rejects scalabilityMode or priority hints
+          delete enc0.scalabilityMode;
+          delete enc0.networkPriority;
+          await sender.setParameters(params);
+          return;
+        }
+      }
       await sender.setParameters(params);
     } catch {
       // Ignore browser-specific setParameters rejections
@@ -1512,16 +1661,28 @@ export class P2PRoomSession {
       if (link.pc.signalingState !== 'stable' && !iceRestart) {
         return;
       }
-      const tunedOffer =
-        isDesktopWindowsAudioEnhancedRuntime() && offer.sdp
-          ? {
-              type: offer.type,
-              sdp: tuneOpusSdpForDesktopAudio(offer.sdp, {
-                targetBitrateKbps: this.desktopAudioBitrateKbps,
-                stereo: true,
-              }),
-            }
-          : offer;
+      let tunedOffer: RTCSessionDescriptionInit = offer;
+      if (isDesktopWindowsAudioEnhancedRuntime() && offer.sdp) {
+        const audioTunedSdp = tuneOpusSdpForDesktopAudio(offer.sdp, {
+          targetBitrateKbps: this.desktopAudioBitrateKbps,
+          stereo: true,
+        });
+        const targetVideoBps = computePerPeerBitrateBps(
+          this.encoding,
+          Math.max(1, this.peers.size),
+        );
+        const videoAndAudioSdp = tuneVideoSdpForDesktopLowLatency(audioTunedSdp, {
+          targetBitrateBps: targetVideoBps,
+          fps: this.encoding.fps,
+          quality: this.encoding.quality,
+          manualBitrateMbps: this.encoding.manualBitrateMbps,
+          enabled: true,
+        });
+        tunedOffer = {
+          type: offer.type,
+          sdp: videoAndAudioSdp,
+        };
+      }
       await link.pc.setLocalDescription(tunedOffer);
       if (!link.pc.localDescription) return;
 
@@ -1679,17 +1840,40 @@ export class P2PRoomSession {
           await this.applyEncodingParametersToPeer(link);
         }
 
+        // On Desktop Windows viewer answers, safely prefer hardware-decodable codecs without
+        // forcing incompatible codecs (applyTransceiverCodecPreferences keeps all remaining codecs).
+        if (isDesktopWindowsAudioEnhancedRuntime() && !this.isPublishing) {
+          applyTransceiverCodecPreferences({
+            pc: link.pc,
+            targetCodec: this.encoding.preferredCodec ?? 'h264',
+            caps: this.encoding.hardwareCaps ?? null,
+            direction: 'receive',
+          });
+        }
+
         const answer = await link.pc.createAnswer();
-        const tunedAnswer =
-          isDesktopWindowsAudioEnhancedRuntime() && answer.sdp
-            ? {
-                type: answer.type,
-                sdp: tuneOpusSdpForDesktopAudio(answer.sdp, {
-                  targetBitrateKbps: this.desktopAudioBitrateKbps,
-                  stereo: true,
-                }),
-              }
-            : answer;
+        let tunedAnswer: RTCSessionDescriptionInit = answer;
+        if (isDesktopWindowsAudioEnhancedRuntime() && answer.sdp) {
+          const audioTunedSdp = tuneOpusSdpForDesktopAudio(answer.sdp, {
+            targetBitrateKbps: this.desktopAudioBitrateKbps,
+            stereo: true,
+          });
+          const targetVideoBps = computePerPeerBitrateBps(
+            this.encoding,
+            Math.max(1, this.peers.size),
+          );
+          const videoAndAudioSdp = tuneVideoSdpForDesktopLowLatency(audioTunedSdp, {
+            targetBitrateBps: targetVideoBps,
+            fps: this.encoding.fps,
+            quality: this.encoding.quality,
+            manualBitrateMbps: this.encoding.manualBitrateMbps,
+            enabled: true,
+          });
+          tunedAnswer = {
+            type: answer.type,
+            sdp: videoAndAudioSdp,
+          };
+        }
         await link.pc.setLocalDescription(tunedAnswer);
         if (link.pc.localDescription && this.transport) {
           link.answerSent = true;
@@ -1806,6 +1990,10 @@ export class P2PRoomSession {
     let minAvailableOutgoingBps: number | null = null;
     let firstQpDelta: number | null = null;
     let firstFramesEncodedDelta: number | null = null;
+    let worstPacketSendDelayMs: number | null = null;
+    let firstKeyFramesEncoded: number | null = null;
+    let worstDecodeTimeMs: number | null = null;
+    let worstJitterBufferMs: number | null = null;
     let worstRttMs: number | null = null;
     let worstLoss: number | null = null;
     let worstJitterMs: number | null = null;
@@ -1843,6 +2031,10 @@ export class P2PRoomSession {
       let availableOutgoingBitrateBps: number | null = null;
       let qpDelta: number | null = null;
       let framesEncodedDelta: number | null = null;
+      let packetSendDelayMs: number | null = null;
+      let keyFramesEncoded: number | null = null;
+      let decodeTimeMs: number | null = null;
+      let jitterBufferMs: number | null = null;
       let inboundVideoBitrateBps: number | null = null;
       let inboundVideoFps: number | null = null;
       let inboundFramesReceivedFps: number | null = null;
@@ -1885,10 +2077,15 @@ export class P2PRoomSession {
         let bytesReceived = 0;
         let packetsLost = 0;
         let packetsTotal = 0;
+        let packetsSent = 0;
         let totalEncodeTime: number | null = null;
+        let totalPacketSendDelay: number | null = null;
         let qpSum: number | null = null;
         let inboundFramesReceived: number | null = null;
         let inboundFramesDecoded: number | null = null;
+        let inboundTotalDecodeTime: number | null = null;
+        let inboundJitterBufferDelay: number | null = null;
+        let inboundJitterBufferEmittedCount: number | null = null;
         let nowTs = Date.now();
 
         stats.forEach((report) => {
@@ -1972,6 +2169,15 @@ export class P2PRoomSession {
             if (typeof r.totalEncodeTime === 'number' && r.totalEncodeTime >= 0) {
               totalEncodeTime = r.totalEncodeTime;
             }
+            if (typeof r.totalPacketSendDelay === 'number' && r.totalPacketSendDelay >= 0) {
+              totalPacketSendDelay = r.totalPacketSendDelay;
+            }
+            if (typeof r.packetsSent === 'number' && r.packetsSent >= 0) {
+              packetsSent += r.packetsSent;
+            }
+            if (typeof r.keyFramesEncoded === 'number' && Number.isFinite(r.keyFramesEncoded)) {
+              keyFramesEncoded = r.keyFramesEncoded;
+            }
             if (typeof r.qpSum === 'number' && r.qpSum >= 0) {
               qpSum = r.qpSum;
             }
@@ -2010,6 +2216,18 @@ export class P2PRoomSession {
             }
             if (typeof r.framesDropped === 'number' && Number.isFinite(r.framesDropped)) {
               inboundFramesDropped = r.framesDropped;
+            }
+            if (typeof r.totalDecodeTime === 'number' && r.totalDecodeTime >= 0) {
+              inboundTotalDecodeTime = r.totalDecodeTime;
+            }
+            if (typeof r.jitterBufferDelay === 'number' && r.jitterBufferDelay >= 0) {
+              inboundJitterBufferDelay = r.jitterBufferDelay;
+            }
+            if (
+              typeof r.jitterBufferEmittedCount === 'number' &&
+              r.jitterBufferEmittedCount >= 0
+            ) {
+              inboundJitterBufferEmittedCount = r.jitterBufferEmittedCount;
             }
             if (typeof r.frameWidth === 'number' && r.frameWidth > 0) {
               inboundWidth = Math.round(r.frameWidth);
@@ -2123,13 +2341,49 @@ export class P2PRoomSession {
               );
             }
             if (
+              totalPacketSendDelay !== null &&
+              link.statsPrev.totalPacketSendDelay !== null &&
+              totalPacketSendDelay >= link.statsPrev.totalPacketSendDelay
+            ) {
+              const dPktsSent = Math.max(0, packetsSent - link.statsPrev.packetsSent);
+              if (dPktsSent > 0) {
+                packetSendDelayMs = Number(
+                  (((totalPacketSendDelay - link.statsPrev.totalPacketSendDelay) / dPktsSent) * 1000).toFixed(1),
+                );
+              }
+            }
+            if (
               inboundFramesDecoded !== null &&
               link.statsPrev.inboundFramesDecoded !== null &&
               inboundFramesDecoded >= link.statsPrev.inboundFramesDecoded
             ) {
-              inboundFramesDecodedFps = Math.round(
-                (inboundFramesDecoded - link.statsPrev.inboundFramesDecoded) / dtSec,
+              const dDecoded = inboundFramesDecoded - link.statsPrev.inboundFramesDecoded;
+              inboundFramesDecodedFps = Math.round(dDecoded / dtSec);
+              if (
+                dDecoded > 0 &&
+                inboundTotalDecodeTime !== null &&
+                link.statsPrev.inboundTotalDecodeTime !== null &&
+                inboundTotalDecodeTime >= link.statsPrev.inboundTotalDecodeTime
+              ) {
+                decodeTimeMs = Number(
+                  (((inboundTotalDecodeTime - link.statsPrev.inboundTotalDecodeTime) / dDecoded) * 1000).toFixed(1),
+                );
+              }
+            }
+            if (
+              inboundJitterBufferDelay !== null &&
+              link.statsPrev.inboundJitterBufferDelay !== null &&
+              inboundJitterBufferEmittedCount !== null &&
+              link.statsPrev.inboundJitterBufferEmittedCount !== null
+            ) {
+              const dJbDelay = Math.max(0, inboundJitterBufferDelay - link.statsPrev.inboundJitterBufferDelay);
+              const dJbEmit = Math.max(
+                0,
+                inboundJitterBufferEmittedCount - link.statsPrev.inboundJitterBufferEmittedCount,
               );
+              if (dJbEmit > 0) {
+                jitterBufferMs = Number(((dJbDelay / dJbEmit) * 1000).toFixed(1));
+              }
             }
             const dLost = Math.max(0, packetsLost - link.statsPrev.packetsLost);
             const dRecv = Math.max(0, packetsTotal - link.statsPrev.packetsTotal);
@@ -2144,14 +2398,19 @@ export class P2PRoomSession {
           bytesReceived,
           packetsLost,
           packetsTotal,
+          packetsSent,
           framesEncoded,
           framesSent,
           framesDropped,
           totalEncodeTime,
+          totalPacketSendDelay,
           qpSum,
           qualityLimitationDurations,
           inboundFramesReceived,
           inboundFramesDecoded,
+          inboundTotalDecodeTime,
+          inboundJitterBufferDelay,
+          inboundJitterBufferEmittedCount,
         };
       } catch {
         // Ignore transient getStats errors
@@ -2241,6 +2500,25 @@ export class P2PRoomSession {
       }
       if (firstFramesEncodedDelta === null && framesEncodedDelta !== null) {
         firstFramesEncodedDelta = framesEncodedDelta;
+      }
+      if (packetSendDelayMs !== null) {
+        worstPacketSendDelayMs =
+          worstPacketSendDelayMs === null
+            ? packetSendDelayMs
+            : Math.max(worstPacketSendDelayMs, packetSendDelayMs);
+      }
+      if (firstKeyFramesEncoded === null && keyFramesEncoded !== null) {
+        firstKeyFramesEncoded = keyFramesEncoded;
+      }
+      if (decodeTimeMs !== null) {
+        worstDecodeTimeMs =
+          worstDecodeTimeMs === null ? decodeTimeMs : Math.max(worstDecodeTimeMs, decodeTimeMs);
+      }
+      if (jitterBufferMs !== null) {
+        worstJitterBufferMs =
+          worstJitterBufferMs === null
+            ? jitterBufferMs
+            : Math.max(worstJitterBufferMs, jitterBufferMs);
       }
       if (firstInboundBps === null && inboundVideoBitrateBps !== null) {
         firstInboundBps = inboundVideoBitrateBps;
@@ -2336,6 +2614,10 @@ export class P2PRoomSession {
         availableOutgoingBitrateBps,
         qpDelta,
         framesEncodedDelta,
+        packetSendDelayMs,
+        keyFramesEncoded,
+        decodeTimeMs,
+        jitterBufferMs,
         inboundVideoBitrateBps,
         inboundVideoFps,
         inboundFramesReceivedFps,
@@ -2388,6 +2670,10 @@ export class P2PRoomSession {
       availableOutgoingBitrateBps: minAvailableOutgoingBps,
       qpDelta: firstQpDelta,
       framesEncodedDelta: firstFramesEncodedDelta,
+      packetSendDelayMs: worstPacketSendDelayMs,
+      keyFramesEncoded: firstKeyFramesEncoded,
+      decodeTimeMs: worstDecodeTimeMs,
+      jitterBufferMs: worstJitterBufferMs,
       inboundBitrateBps: firstInboundBps,
       inboundFps: firstInboundFps,
       inboundFramesReceivedFps: firstInboundReceivedFps,

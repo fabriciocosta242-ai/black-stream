@@ -1222,7 +1222,7 @@ async function main() {
       // 2. Electron overlay HUD sync checks isBroadcastLive regardless of visible view/tab
       assert.match(
         appSrc,
-        /if \(!bridge\?\.updateElectronOverlayState\) return;\s*if \(isBroadcastLive\) return;/,
+        /if \(!bridge\?\.updateElectronOverlayState\) return;\s*if \(isBroadcastLive(?:\s*\|\|\s*simultaneousState\.publish\.mounted)?\) return;/,
         'Electron overlay state sync must not overwrite live=true when navigating or watching simultaneously',
       );
 

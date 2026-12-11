@@ -177,7 +177,6 @@ function makeFriend(
     lastSeenAt: overrides.lastSeenAt ?? Date.now(),
     isFriend: overrides.isFriend ?? true,
     canViewProfile: overrides.canViewProfile ?? true,
-    canMessage: overrides.canMessage ?? true,
   };
 }
 

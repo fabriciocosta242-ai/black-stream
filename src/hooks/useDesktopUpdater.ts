@@ -97,6 +97,11 @@ export function useDesktopUpdater() {
     [runAction],
   );
 
+  const openManualDownload = useCallback(
+    () => runAction(window.blackStreamDesktop?.openDesktopManualUpdateDownload),
+    [runAction],
+  );
+
   return {
     isAvailable,
     state,
@@ -105,5 +110,6 @@ export function useDesktopUpdater() {
     downloadUpdate,
     deferUpdate,
     installAndRestart,
+    openManualDownload,
   };
 }

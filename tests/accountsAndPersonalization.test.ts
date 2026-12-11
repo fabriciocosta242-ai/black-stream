@@ -615,7 +615,7 @@ test('profile media upload, crop persistence, profile/chat/privacy updates, frie
     };
     assert.equal(bannerBody.url, 'preset:cyberpunk');
 
-    // Update User 1 profile, username, bio, profileCustomization, chatCustomization, privacy
+    // Update User 1 profile, username, bio, profileCustomization, privacy
     const updateProfileRes = await fetch(`${baseUrl}/api/auth/profile`, {
       method: 'PUT',
       headers: {
@@ -636,17 +636,8 @@ test('profile media upload, crop persistence, profile/chat/privacy updates, frie
           bannerOverlayOpacity: 25,
           elementStyle: 'neon-outline',
         },
-        chatCustomization: {
-          backgroundPreset: 'night-aurora',
-          sentBubbleColor: '#9333EA',
-          receivedBubbleColor: '#1E293B',
-          bubbleShape: 'modern-tail',
-          bubbleRadius: 18,
-          subtleEffect: 'subtle-glow',
-        },
         privacy: {
           profileVisibility: 'everyone',
-          allowDirectMessages: 'friends',
         },
       }),
     });
@@ -656,13 +647,11 @@ test('profile media upload, crop persistence, profile/chat/privacy updates, frie
         username: string;
         bio: string;
         profileCustomization: { visualTheme: string; accentColor: string };
-        chatCustomization: { backgroundPreset: string; sentBubbleColor: string };
       };
     };
     assert.equal(updated1.user.username, 'fabricio_pro');
     assert.equal(updated1.user.bio, 'Gameplay competitiva em 1080p 60fps');
     assert.equal(updated1.user.profileCustomization.visualTheme, 'cyberpunk');
-    assert.equal(updated1.user.chatCustomization.backgroundPreset, 'night-aurora');
 
     // Duplicate @username rejected with 409
     const dupUsernameRes = await fetch(`${baseUrl}/api/auth/profile`, {
@@ -720,7 +709,7 @@ test('profile media upload, crop persistence, profile/chat/privacy updates, frie
     });
     assert.equal(acceptRes.status, 200);
 
-    // Direct chat between friends
+    // Private direct chat between friends is deactivated (410 Gone)
     const sendMsgRes = await fetch(`${baseUrl}/api/chat/${body2.user.id}`, {
       method: 'POST',
       headers: {
@@ -730,29 +719,7 @@ test('profile media upload, crop persistence, profile/chat/privacy updates, frie
       },
       body: JSON.stringify({ text: 'Bora jogar agora!' }),
     });
-    assert.equal(sendMsgRes.status, 201);
-
-    // Privacy enforcement: User 2 blocks all DMs -> User 1 gets 403
-    await fetch(`${baseUrl}/api/auth/profile`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'BlackStream',
-        Cookie: cookie2,
-      },
-      body: JSON.stringify({ privacy: { allowDirectMessages: 'nobody' } }),
-    });
-
-    const blockedMsgRes = await fetch(`${baseUrl}/api/chat/${body2.user.id}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'BlackStream',
-        Cookie: cookie1,
-      },
-      body: JSON.stringify({ text: 'Bloqueado?' }),
-    });
-    assert.equal(blockedMsgRes.status, 403);
+    assert.equal(sendMsgRes.status, 410);
 
     // Remove avatar resets avatarUrl to null
     const deleteAvatarRes = await fetch(`${baseUrl}/api/profile/media/avatar`, {

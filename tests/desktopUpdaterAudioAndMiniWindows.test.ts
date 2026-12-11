@@ -383,15 +383,18 @@ describe('#13 — Arraste livre + Independência funcional do Mini Black (F10) e
     assert.match(css, /\.bs-no-drag[\s\S]*-webkit-app-region:\s*no-drag/);
   });
 
-  it('Mini Black (F10) e Mini Tela (F9) possuem arraste livre, borda de resize preservada, 1440p, Mais configurações e aba Transmitir compartilhada', () => {
+  it('Mini Black (F10) e Mini Tela (F9) possuem arraste restrito à barra superior até antes do X, borda de resize preservada, 1440p, Mais configurações e aba Transmitir compartilhada', () => {
     const overlaysSrc = fs.readFileSync(
       path.join(REPO_ROOT, 'src', 'components', 'ElectronOverlays.tsx'),
       'utf8',
     );
-    // Free-area dragging on both windows
-    assert.match(overlaysSrc, /aside className="bs-window-drag/);
+    // Top-bar-only dragging ending before the X close button; outer & body remain clickable (bs-no-drag)
+    assert.match(overlaysSrc, /aside className="bs-no-drag/);
+    assert.match(overlaysSrc, /data-testid="mini-black-drag-handle"/);
+    assert.match(overlaysSrc, /data-testid="mini-black-close-region"/);
     assert.match(overlaysSrc, /isFullscreen \? '' : 'p-\[4px\] bs-no-drag'/);
-    assert.match(overlaysSrc, /isFullscreen \? '' : 'bs-window-drag'/);
+    assert.match(overlaysSrc, /data-testid="mini-tela-drag-handle"/);
+    assert.match(overlaysSrc, /data-testid="mini-tela-close-region"/);
 
     // Mini Black: 1440p + Mais configurações panel (FPS, Opus audio bitrate, source picker)
     assert.match(overlaysSrc, /data-testid="mini-black-more-settings"/);

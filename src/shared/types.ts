@@ -5,6 +5,7 @@ export type SupportedVideoCodec = 'h264' | 'h265' | 'vp8' | 'vp9' | 'av1';
 export type DesktopCaptureEngine = 'wgc' | 'dxgi';
 export type DesktopPerformanceMode = 'auto' | 'manual';
 export type DesktopCodecPreference = 'auto' | 'h264' | 'h265' | 'vp9' | 'av1';
+export type DesktopGpuPreference = 'auto' | 'dedicated' | 'integrated' | 'cpu';
 
 export interface DesktopPerformanceProfile {
   mode: DesktopPerformanceMode;
@@ -15,6 +16,7 @@ export interface DesktopPerformanceProfile {
   bitrateMode: 'auto' | 'manual';
   manualBitrateMbps: number;
   hardwareAcceleration: HardwareAccelerationMode;
+  gpuPreference?: DesktopGpuPreference;
 }
 
 export interface QualityPresetConfig {
@@ -619,56 +621,12 @@ export interface ProfileCustomizationConfig {
   _legacyFields?: Record<string, unknown>;
 }
 
-export type ChatBackgroundPreset =
-  | 'deep-black'
-  | 'dark-gradient'
-  | 'scifi-grid'
-  | 'night-aurora'
-  | 'frosted-dark'
-  | 'preset-image'
-  | 'image'
-  | 'custom';
-
-export type ChatBubbleShape =
-  | 'classic'
-  | 'modern-tail'
-  | 'compact'
-  | 'outlined';
-
-export type ChatSubtleEffect =
-  | 'none'
-  | 'subtle-glow'
-  | 'frosted'
-  | 'soft-3d';
-
-export interface ChatConversationTheme {
-  backgroundPreset: ChatBackgroundPreset;
-  customBackgroundColor: string;
-  backgroundImageUrl?: string | null;
-  backgroundPresetImageId?: string | null;
-  backgroundPositionX?: number;
-  backgroundPositionY?: number;
-  backgroundOverlayOpacity?: number;
-  sentBubbleColor: string;
-  receivedBubbleColor: string;
-  bubbleShape: ChatBubbleShape;
-  bubbleRadius: number;
-  subtleEffect: ChatSubtleEffect;
-}
-
-export interface ChatCustomizationConfig extends ChatConversationTheme {
-  schemaVersion?: number;
-  perFriendOverrides: Record<string, ChatConversationTheme>;
-  _legacyFields?: Record<string, unknown>;
-}
-
 export type PrivacyAudience = 'everyone' | 'friends' | 'nobody';
 
 export interface ProfilePrivacyConfig {
   profileVisibility: PrivacyAudience;
   friendsListVisibility: PrivacyAudience;
   allowFriendRequests: 'everyone' | 'nobody';
-  allowDirectMessages: PrivacyAudience;
   showActivityStatus: boolean;
 }
 
@@ -704,14 +662,11 @@ export function getNotificationAutoCleanMs(
 }
 
 export interface NotificationSettings {
-  enableMessages: boolean;
-  mutedPeerIds: string[];
   muteAllUntil: number | null;
   autoCleanInterval?: NotificationAutoCleanInterval;
 }
 
 export type NotificationType =
-  | 'message'
   | 'friend_request'
   | 'friend_accepted'
   | 'account_notice'
@@ -719,7 +674,6 @@ export type NotificationType =
   | 'app_update';
 
 export type NotificationActionType =
-  | 'chat'
   | 'friends'
   | 'profile'
   | 'announcement';
@@ -760,7 +714,6 @@ export interface PublicUser {
   createdAt: number;
   preferences: UserPreferences;
   profileCustomization: ProfileCustomizationConfig;
-  chatCustomization: ChatCustomizationConfig;
   privacy: ProfilePrivacyConfig;
   playerSettings?: PlayerSettingsConfig;
 }
@@ -780,9 +733,6 @@ export interface FriendSummary {
   requestDirection?: 'incoming' | 'outgoing' | null;
   requestId?: string | null;
   canViewProfile: boolean;
-  canMessage: boolean;
-  lastMessageAt?: number | null;
-  lastMessagePreview?: string | null;
 }
 
 export interface FriendRequestRecord {
@@ -797,14 +747,6 @@ export interface FriendsSnapshot {
   friends: FriendSummary[];
   incomingRequests: FriendRequestRecord[];
   outgoingRequests: FriendRequestRecord[];
-}
-
-export interface DirectMessage {
-  id: string;
-  fromUserId: string;
-  toUserId: string;
-  text: string;
-  createdAt: number;
 }
 
 export interface PublicSessionInfo {
@@ -843,7 +785,6 @@ export interface UpdateProfileRequest {
   bio?: string;
   presenceStatus?: PresenceStatus;
   profileCustomization?: Partial<ProfileCustomizationConfig>;
-  chatCustomization?: Partial<ChatCustomizationConfig>;
   privacy?: Partial<ProfilePrivacyConfig>;
 }
 
@@ -979,7 +920,6 @@ export type RealtimeServerEvent =
     }
   | { type: 'notification:new'; notification: UserNotification }
   | { type: 'notifications:sync'; unreadCount: number }
-  | { type: 'chat:message'; message: DirectMessage }
   | { type: 'friends:update' }
   | { type: 'pix:charge-updated'; charge: PixChargePublic }
   | { type: 'announcement:published'; announcement: OfficialAnnouncement }

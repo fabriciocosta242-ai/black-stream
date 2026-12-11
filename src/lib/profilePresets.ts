@@ -1,10 +1,5 @@
 import type { CSSProperties } from 'react';
 import type {
-  ChatBackgroundPreset,
-  ChatBubbleShape,
-  ChatConversationTheme,
-  ChatCustomizationConfig,
-  ChatSubtleEffect,
   PrivacyAudience,
   ProfileBannerAppearance,
   ProfileBannerFitMode,
@@ -386,7 +381,6 @@ export function computeCoverImageLayout(params: {
 }
 
 export const CURRENT_PROFILE_CUSTOMIZATION_SCHEMA_VERSION = 2;
-export const CURRENT_CHAT_CUSTOMIZATION_SCHEMA_VERSION = 2;
 
 export const DEFAULT_PROFILE_CUSTOMIZATION: ProfileCustomizationConfig = {
   schemaVersion: CURRENT_PROFILE_CUSTOMIZATION_SCHEMA_VERSION,
@@ -400,99 +394,10 @@ export const DEFAULT_PROFILE_CUSTOMIZATION: ProfileCustomizationConfig = {
   bannerTransform: { ...DEFAULT_BANNER_TRANSFORM },
 };
 
-export interface ChatBackgroundImagePreset {
-  id: string;
-  name: string;
-  subtitle: string;
-  style: CSSProperties;
-}
-
-export const CHAT_BACKGROUND_IMAGE_PRESETS: ChatBackgroundImagePreset[] = [
-  {
-    id: 'crimson-horizon',
-    name: 'Horizonte Carmesim',
-    subtitle: 'Brilho vermelho escuro estilo arena BLACK STREAM',
-    style: {
-      backgroundColor: '#070507',
-      backgroundImage:
-        'radial-gradient(85% 95% at 15% 15%, rgba(220, 38, 38, 0.34) 0%, transparent 62%), radial-gradient(70% 80% at 88% 82%, rgba(127, 29, 29, 0.32) 0%, transparent 65%), linear-gradient(155deg, #0D0609 0%, #050507 100%)',
-    },
-  },
-  {
-    id: 'cyber-matrix',
-    name: 'Matriz Ciber',
-    subtitle: 'Grade tática luminosa com profundidade em azul ciano',
-    style: {
-      backgroundColor: '#050A12',
-      backgroundImage:
-        'linear-gradient(rgba(34, 211, 238, 0.08) 1px, transparent 1px), linear-gradient(90deg, rgba(34, 211, 238, 0.08) 1px, transparent 1px), radial-gradient(80% 90% at 78% 18%, rgba(14, 165, 233, 0.28) 0%, transparent 65%)',
-      backgroundSize: '28px 28px, 28px 28px, 100% 100%',
-    },
-  },
-  {
-    id: 'emerald-pulse',
-    name: 'Pulso Esmeralda',
-    subtitle: 'Atmosfera noturna verde escura com contraste limpo',
-    style: {
-      backgroundColor: '#040C09',
-      backgroundImage:
-        'radial-gradient(85% 85% at 22% 85%, rgba(16, 185, 129, 0.28) 0%, transparent 60%), radial-gradient(70% 70% at 85% 15%, rgba(5, 150, 105, 0.22) 0%, transparent 62%)',
-    },
-  },
-  {
-    id: 'nebula-violet',
-    name: 'Nebulosa Violeta',
-    subtitle: 'Galáxia roxa e magenta com pontos estelares sutis',
-    style: {
-      backgroundColor: '#070511',
-      backgroundImage:
-        'radial-gradient(2px 2px at 18% 26%, rgba(255,255,255,0.65), transparent), radial-gradient(1.5px 1.5px at 74% 38%, rgba(216,180,254,0.7), transparent), radial-gradient(1.5px 1.5px at 46% 74%, rgba(255,255,255,0.5), transparent), radial-gradient(80% 95% at 20% 20%, rgba(139, 92, 246, 0.3) 0%, transparent 62%), radial-gradient(70% 85% at 85% 80%, rgba(236, 72, 153, 0.24) 0%, transparent 60%)',
-    },
-  },
-  {
-    id: 'stealth-carbon',
-    name: 'Carbono Tático',
-    subtitle: 'Textura escura geométrica discreta para leitura confortável',
-    style: {
-      backgroundColor: '#08090C',
-      backgroundImage:
-        'linear-gradient(45deg, rgba(255,255,255,0.03) 25%, transparent 25%), linear-gradient(-45deg, rgba(255,255,255,0.03) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(0,0,0,0.4) 75%), linear-gradient(-45deg, transparent 75%, rgba(0,0,0,0.4) 75%)',
-      backgroundSize: '18px 18px',
-      backgroundPosition: '0 0, 0 9px, 9px -9px, -9px 0',
-    },
-  },
-];
-
-const VALID_CHAT_PRESET_IMAGE_IDS = new Set(
-  CHAT_BACKGROUND_IMAGE_PRESETS.map((p) => p.id),
-);
-
-export const DEFAULT_CHAT_CONVERSATION_THEME: ChatConversationTheme = {
-  backgroundPreset: 'deep-black',
-  customBackgroundColor: '#08090D',
-  backgroundImageUrl: null,
-  backgroundPresetImageId: 'crimson-horizon',
-  backgroundPositionX: 50,
-  backgroundPositionY: 50,
-  backgroundOverlayOpacity: 50,
-  sentBubbleColor: '#DC2626',
-  receivedBubbleColor: '#1B1D26',
-  bubbleShape: 'modern-tail',
-  bubbleRadius: 16,
-  subtleEffect: 'subtle-glow',
-};
-
-export const DEFAULT_CHAT_CUSTOMIZATION: ChatCustomizationConfig = {
-  schemaVersion: CURRENT_CHAT_CUSTOMIZATION_SCHEMA_VERSION,
-  ...DEFAULT_CHAT_CONVERSATION_THEME,
-  perFriendOverrides: {},
-};
-
 export const DEFAULT_PROFILE_PRIVACY: ProfilePrivacyConfig = {
   profileVisibility: 'everyone',
   friendsListVisibility: 'friends',
   allowFriendRequests: 'everyone',
-  allowDirectMessages: 'friends',
   showActivityStatus: true,
 };
 
@@ -554,24 +459,6 @@ const KNOWN_PROFILE_CUSTOM_KEYS = new Set([
   'bannerOverlayOpacity',
   'elementStyle',
   'bannerTransform',
-  '_legacyFields',
-]);
-
-const KNOWN_CHAT_CUSTOM_KEYS = new Set([
-  'schemaVersion',
-  'backgroundPreset',
-  'customBackgroundColor',
-  'backgroundImageUrl',
-  'backgroundPresetImageId',
-  'backgroundPositionX',
-  'backgroundPositionY',
-  'backgroundOverlayOpacity',
-  'sentBubbleColor',
-  'receivedBubbleColor',
-  'bubbleShape',
-  'bubbleRadius',
-  'subtleEffect',
-  'perFriendOverrides',
   '_legacyFields',
 ]);
 
@@ -652,146 +539,6 @@ export function sanitizeProfileCustomization(
   return result;
 }
 
-export function sanitizeChatConversationTheme(
-  raw: unknown,
-  base: ChatConversationTheme = DEFAULT_CHAT_CONVERSATION_THEME,
-): ChatConversationTheme {
-  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const validBg: ChatBackgroundPreset[] = [
-    'deep-black',
-    'dark-gradient',
-    'scifi-grid',
-    'night-aurora',
-    'frosted-dark',
-    'preset-image',
-    'image',
-    'custom',
-  ];
-  const validShapes: ChatBubbleShape[] = [
-    'classic',
-    'modern-tail',
-    'compact',
-    'outlined',
-  ];
-  const validEffects: ChatSubtleEffect[] = [
-    'none',
-    'subtle-glow',
-    'frosted',
-    'soft-3d',
-  ];
-
-  let backgroundPreset = validBg.includes(
-    src.backgroundPreset as ChatBackgroundPreset,
-  )
-    ? (src.backgroundPreset as ChatBackgroundPreset)
-    : base.backgroundPreset;
-
-  const backgroundImageUrl =
-    src.backgroundImageUrl === undefined
-      ? base.backgroundImageUrl ?? null
-      : sanitizeMediaUrl(src.backgroundImageUrl, { allowPreset: false });
-
-  if (backgroundPreset === 'image' && !backgroundImageUrl) {
-    backgroundPreset = 'deep-black';
-  }
-
-  const rawPresetId =
-    typeof src.backgroundPresetImageId === 'string'
-      ? src.backgroundPresetImageId
-      : base.backgroundPresetImageId ?? 'crimson-horizon';
-  const backgroundPresetImageId = VALID_CHAT_PRESET_IMAGE_IDS.has(rawPresetId)
-    ? rawPresetId
-    : 'crimson-horizon';
-
-  return {
-    backgroundPreset,
-    customBackgroundColor: normalizeHex(
-      src.customBackgroundColor,
-      base.customBackgroundColor,
-    ),
-    backgroundImageUrl,
-    backgroundPresetImageId,
-    backgroundPositionX: clampInt(
-      src.backgroundPositionX,
-      0,
-      100,
-      base.backgroundPositionX ?? 50,
-    ),
-    backgroundPositionY: clampInt(
-      src.backgroundPositionY,
-      0,
-      100,
-      base.backgroundPositionY ?? 50,
-    ),
-    backgroundOverlayOpacity: clampInt(
-      src.backgroundOverlayOpacity,
-      0,
-      90,
-      base.backgroundOverlayOpacity ?? 50,
-    ),
-    sentBubbleColor: normalizeHex(src.sentBubbleColor, base.sentBubbleColor),
-    receivedBubbleColor: normalizeHex(
-      src.receivedBubbleColor,
-      base.receivedBubbleColor,
-    ),
-    bubbleShape: validShapes.includes(src.bubbleShape as ChatBubbleShape)
-      ? (src.bubbleShape as ChatBubbleShape)
-      : base.bubbleShape,
-    bubbleRadius: clampInt(src.bubbleRadius, 4, 24, base.bubbleRadius),
-    subtleEffect: validEffects.includes(src.subtleEffect as ChatSubtleEffect)
-      ? (src.subtleEffect as ChatSubtleEffect)
-      : base.subtleEffect,
-  };
-}
-
-export function migrateChatCustomization(
-  raw: unknown,
-  base: ChatCustomizationConfig = DEFAULT_CHAT_CUSTOMIZATION,
-): ChatCustomizationConfig {
-  return sanitizeChatCustomization(raw, base);
-}
-
-export function sanitizeChatCustomization(
-  raw: unknown,
-  base: ChatCustomizationConfig = DEFAULT_CHAT_CUSTOMIZATION,
-): ChatCustomizationConfig {
-  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const baseTheme = sanitizeChatConversationTheme(src, base);
-
-  const perFriendOverrides: Record<string, ChatConversationTheme> = {};
-  const rawMap =
-    src.perFriendOverrides && typeof src.perFriendOverrides === 'object'
-      ? (src.perFriendOverrides as Record<string, unknown>)
-      : base.perFriendOverrides ?? {};
-
-  let count = 0;
-  for (const [friendId, override] of Object.entries(rawMap)) {
-    if (!friendId || typeof friendId !== 'string' || count >= 100) continue;
-    if (!/^[a-zA-Z0-9_-]{3,64}$/.test(friendId)) continue;
-    perFriendOverrides[friendId] = sanitizeChatConversationTheme(
-      override,
-      base.perFriendOverrides?.[friendId] ?? DEFAULT_CHAT_CONVERSATION_THEME,
-    );
-    count += 1;
-  }
-
-  const legacyFields = collectUnknownObjectFields(
-    src,
-    KNOWN_CHAT_CUSTOM_KEYS,
-    base._legacyFields,
-  );
-
-  const result: ChatCustomizationConfig = {
-    schemaVersion: CURRENT_CHAT_CUSTOMIZATION_SCHEMA_VERSION,
-    ...baseTheme,
-    perFriendOverrides,
-  };
-  if (legacyFields) {
-    result._legacyFields = legacyFields;
-  }
-  return result;
-}
-
 export function sanitizeProfilePrivacy(
   raw: unknown,
   base: ProfilePrivacyConfig = DEFAULT_PROFILE_PRIVACY,
@@ -811,79 +558,9 @@ export function sanitizeProfilePrivacy(
       src.allowFriendRequests === 'nobody'
         ? src.allowFriendRequests
         : base.allowFriendRequests,
-    allowDirectMessages: validAudience(
-      src.allowDirectMessages,
-      base.allowDirectMessages,
-    ),
     showActivityStatus:
       typeof src.showActivityStatus === 'boolean'
         ? src.showActivityStatus
         : base.showActivityStatus,
   };
-}
-
-export function resolveChatThemeForFriend(
-  config: ChatCustomizationConfig | null | undefined,
-  friendId: string | null | undefined,
-): ChatConversationTheme {
-  const safeConfig = sanitizeChatCustomization(config, DEFAULT_CHAT_CUSTOMIZATION);
-  if (friendId && safeConfig.perFriendOverrides?.[friendId]) {
-    return safeConfig.perFriendOverrides[friendId];
-  }
-  return safeConfig;
-}
-
-export function buildChatBackgroundStyle(theme: ChatConversationTheme): CSSProperties {
-  const posX = theme.backgroundPositionX ?? 50;
-  const posY = theme.backgroundPositionY ?? 50;
-
-  switch (theme.backgroundPreset) {
-    case 'dark-gradient':
-      return {
-        backgroundColor: '#07080D',
-        backgroundImage:
-          'linear-gradient(160deg, rgba(24, 24, 38, 0.92) 0%, rgba(7, 7, 11, 0.98) 65%, rgba(28, 12, 22, 0.9) 100%)',
-      };
-    case 'scifi-grid':
-      return {
-        backgroundColor: '#050A12',
-        backgroundImage:
-          'linear-gradient(rgba(56, 189, 248, 0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(56, 189, 248, 0.06) 1px, transparent 1px)',
-        backgroundSize: '20px 20px',
-      };
-    case 'night-aurora':
-      return {
-        backgroundColor: '#060A0E',
-        backgroundImage:
-          'radial-gradient(80% 70% at 15% 15%, rgba(16, 185, 129, 0.14) 0%, transparent 65%), radial-gradient(70% 70% at 85% 85%, rgba(139, 92, 246, 0.16) 0%, transparent 65%)',
-      };
-    case 'frosted-dark':
-      return {
-        backgroundColor: 'rgba(14, 15, 22, 0.78)',
-        backdropFilter: 'blur(12px)',
-      };
-    case 'preset-image': {
-      const preset =
-        CHAT_BACKGROUND_IMAGE_PRESETS.find(
-          (p) => p.id === theme.backgroundPresetImageId,
-        ) ?? CHAT_BACKGROUND_IMAGE_PRESETS[0];
-      return {
-        ...preset.style,
-        backgroundPosition: preset.style.backgroundPosition ?? `${posX}% ${posY}%`,
-      };
-    }
-    case 'image':
-      return {
-        backgroundColor: '#050608',
-      };
-    case 'custom':
-      return {
-        backgroundColor: theme.customBackgroundColor,
-      };
-    case 'deep-black':
-    default:
-      return {
-        backgroundColor: '#06070A',
-      };
-  }
 }

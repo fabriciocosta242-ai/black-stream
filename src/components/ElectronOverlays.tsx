@@ -525,44 +525,50 @@ export function ElectronOverlayHud(props: ElectronOverlayHudProps) {
       data-testid="electron-mini-black-control-window"
       className="h-screen w-full p-2 bg-transparent text-[#F7F7F8] select-none flex flex-col"
     >
-      <aside className="bs-window-drag bs-fx-floating bs-fx-border w-full max-h-full flex flex-col rounded-2xl border border-[#DC2626]/45 bg-[#090709]/95 shadow-[0_20px_50px_rgba(0,0,0,0.88)] overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-white/[0.08] bg-[#13080B]/95 flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
-                isLive
-                  ? 'bg-[#EF4444] animate-pulse'
-                  : isConnecting
-                    ? 'bg-[#F59E0B] animate-pulse'
-                    : 'bg-[#71717A]'
-              }`}
-            />
-            <span className="text-xs font-semibold tracking-wider uppercase text-white truncate">
-              BLACK STREAM · Mini Black
-            </span>
-          </div>
-
+      <aside className="bs-no-drag bs-fx-floating bs-fx-border w-full max-h-full flex flex-col rounded-2xl border border-[#DC2626]/45 bg-[#090709]/95 shadow-[0_20px_50px_rgba(0,0,0,0.88)] overflow-hidden">
+        <header className="border-b border-white/[0.08] bg-[#13080B]/95 flex items-stretch justify-between shrink-0">
           <div
-            className="flex items-center gap-1.5 shrink-0"
-            style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+            data-testid="mini-black-drag-handle"
+            className="bs-window-drag flex-1 min-w-0 pl-3.5 pr-2 py-2.5 flex items-center justify-between gap-2 cursor-move"
           >
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  isLive
+                    ? 'bg-[#EF4444] animate-pulse'
+                    : isConnecting
+                      ? 'bg-[#F59E0B] animate-pulse'
+                      : 'bg-[#71717A]'
+                }`}
+              />
+              <span className="text-xs font-semibold tracking-wider uppercase text-white truncate">
+                BLACK STREAM · Mini Black
+              </span>
+            </div>
+
             {state.hotkeyLabel ? (
-              <span className="px-1.5 py-0.5 rounded bg-black/50 border border-white/[0.1] text-[10px] font-mono-tabular text-[#D4D4D8]">
+              <span className="px-1.5 py-0.5 rounded bg-black/50 border border-white/[0.1] text-[10px] font-mono-tabular text-[#D4D4D8] shrink-0">
                 {state.hotkeyLabel}
               </span>
             ) : null}
+          </div>
+
+          <div
+            data-testid="mini-black-close-region"
+            className="bs-no-drag flex items-center pr-2.5 py-2 shrink-0"
+          >
             <button
               type="button"
               onClick={() => sendCmd('close-overlay')}
               aria-label="Fechar Mini Black"
-              className="w-6 h-6 rounded-md text-[#A1A1AA] hover:text-white hover:bg-white/[0.08] inline-flex items-center justify-center cursor-pointer"
+              className="bs-no-drag w-6 h-6 rounded-md text-[#A1A1AA] hover:text-white hover:bg-white/[0.08] inline-flex items-center justify-center cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-        </div>
+        </header>
 
-        <div className="p-3.5 space-y-2.5 text-xs overflow-y-auto">
+        <div className="bs-no-drag p-3.5 space-y-2.5 text-xs overflow-y-auto">
           {/* Status + conta */}
           <div className="rounded-xl border border-white/[0.08] bg-[#060506]/90 px-3 py-2 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -1347,135 +1353,143 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
         isFullscreen ? '' : 'p-[4px] bs-no-drag'
       }`}
     >
-      <div
-        className={`flex-1 min-h-0 flex flex-col overflow-hidden ${
-          isFullscreen ? '' : 'bs-window-drag'
-        }`}
-      >
-      {/* Draggable Window Title Bar + Tab Switcher + Window Controls */}
-      <header className="px-2.5 py-1.5 bg-[#12080B] border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
-          <span className="text-[11px] font-semibold text-white truncate">
-            Mini Tela ·{' '}
-            {activeTab === 'broadcast'
-              ? bLive
-                ? 'Transmitindo'
-                : 'Transmitir'
-              : hasWatchSession
-                ? state.title || state.hostName || 'BLACK STREAM'
-                : 'Assistir'}
-          </span>
-          {(state.isOwnBroadcastLive || bLive) && (
-            <span
-              data-testid="mini-black-own-broadcast-badge"
-              title={`Sua transmissão continua ao vivo: ${state.ownBroadcastTitle || bState.title || 'Ao vivo'}`}
-              className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#DC2626]/20 border border-[#DC2626]/45 text-[9px] font-semibold text-[#FCA5A5] shrink-0"
-            >
-              <Radio className="w-2.5 h-2.5 text-[#EF4444]" />
-              Sua live ativa
+      <div className="bs-no-drag flex-1 min-h-0 flex flex-col overflow-hidden">
+      {/* Top Bar: ONLY the bar from far-left up to immediately before X is draggable */}
+      <header className="bg-[#12080B] border-b border-white/[0.08] flex items-stretch justify-between shrink-0">
+        <div
+          data-testid="mini-tela-drag-handle"
+          className={`flex-1 min-w-0 pl-2.5 pr-1 py-1.5 flex items-center justify-between gap-2 ${
+            isFullscreen ? '' : 'bs-window-drag cursor-move'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
+            <span className="text-[11px] font-semibold text-white truncate">
+              Mini Tela ·{' '}
+              {activeTab === 'broadcast'
+                ? bLive
+                  ? 'Transmitindo'
+                  : 'Transmitir'
+                : hasWatchSession
+                  ? state.title || state.hostName || 'BLACK STREAM'
+                  : 'Assistir'}
             </span>
-          )}
-        </div>
-
-        <div className="bs-no-drag flex items-center gap-1 shrink-0">
-          {/* Tab Switcher: Player / Assistir / Transmitir */}
-          <div
-            role="tablist"
-            aria-label="Abas do Mini Tela"
-            className="inline-flex items-center rounded-md bg-black/45 border border-white/[0.08] p-0.5 mr-0.5"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'player'}
-              onClick={() => handleSelectTab('player')}
-              className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === 'player'
-                  ? 'bg-[#DC2626] text-white'
-                  : 'text-[#A1A1AA] hover:text-white'
-              }`}
-            >
-              <Tv className="w-3 h-3" />
-              Player
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'watch'}
-              onClick={() => handleSelectTab('watch')}
-              className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === 'watch'
-                  ? 'bg-[#DC2626] text-white'
-                  : 'text-[#A1A1AA] hover:text-white'
-              }`}
-            >
-              <Users className="w-3 h-3" />
-              Assistir
-              {liveCount > 0 && (
-                <span className="px-1 rounded bg-white/15 text-[9px] font-mono-tabular text-white">
-                  {liveCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              data-testid="mini-tela-tab-broadcast"
-              aria-selected={activeTab === 'broadcast'}
-              onClick={() => handleSelectTab('broadcast')}
-              className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === 'broadcast'
-                  ? 'bg-[#DC2626] text-white'
-                  : 'text-[#A1A1AA] hover:text-white'
-              }`}
-            >
-              <Radio className="w-3 h-3" />
-              Transmitir
-              {bLive && (
-                <span className="w-1.5 h-1.5 rounded-full bg-[#FCA5A5] animate-pulse" />
-              )}
-            </button>
+            {(state.isOwnBroadcastLive || bLive) && (
+              <span
+                data-testid="mini-black-own-broadcast-badge"
+                title={`Sua transmissão continua ao vivo: ${state.ownBroadcastTitle || bState.title || 'Ao vivo'}`}
+                className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#DC2626]/20 border border-[#DC2626]/45 text-[9px] font-semibold text-[#FCA5A5] shrink-0"
+              >
+                <Radio className="w-2.5 h-2.5 text-[#EF4444]" />
+                Sua live ativa
+              </span>
+            )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => sendCmd('toggle-expand')}
-            title={isExpanded ? 'Recolher janela do Mini Tela' : 'Expandir janela do Mini Tela'}
-            aria-label={isExpanded ? 'Recolher janela' : 'Expandir janela'}
-            className="w-6 h-6 rounded bg-white/[0.06] hover:bg-white/[0.14] text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
-          >
-            {isExpanded ? (
-              <Minimize2 className="w-3 h-3" />
-            ) : (
-              <Maximize2 className="w-3 h-3" />
-            )}
-          </button>
+          <div className="bs-no-drag flex items-center gap-1 shrink-0 cursor-default">
+            {/* Tab Switcher: Player / Assistir / Transmitir */}
+            <div
+              role="tablist"
+              aria-label="Abas do Mini Tela"
+              className="bs-no-drag inline-flex items-center rounded-md bg-black/45 border border-white/[0.08] p-0.5 mr-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'player'}
+                onClick={() => handleSelectTab('player')}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                  activeTab === 'player'
+                    ? 'bg-[#DC2626] text-white'
+                    : 'text-[#A1A1AA] hover:text-white'
+                }`}
+              >
+                <Tv className="w-3 h-3" />
+                Player
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'watch'}
+                onClick={() => handleSelectTab('watch')}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                  activeTab === 'watch'
+                    ? 'bg-[#DC2626] text-white'
+                    : 'text-[#A1A1AA] hover:text-white'
+                }`}
+              >
+                <Users className="w-3 h-3" />
+                Assistir
+                {liveCount > 0 && (
+                  <span className="px-1 rounded bg-white/15 text-[9px] font-mono-tabular text-white">
+                    {liveCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="mini-tela-tab-broadcast"
+                aria-selected={activeTab === 'broadcast'}
+                onClick={() => handleSelectTab('broadcast')}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                  activeTab === 'broadcast'
+                    ? 'bg-[#DC2626] text-white'
+                    : 'text-[#A1A1AA] hover:text-white'
+                }`}
+              >
+                <Radio className="w-3 h-3" />
+                Transmitir
+                {bLive && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#FCA5A5] animate-pulse" />
+                )}
+              </button>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => sendCmd('toggle-fullscreen')}
-            title={isFullscreen ? 'Sair da tela cheia (Esc)' : 'Tela cheia no Mini Tela'}
-            aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-            className="w-6 h-6 rounded bg-white/[0.06] hover:bg-white/[0.14] text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
-          >
-            {isFullscreen ? (
-              <Shrink className="w-3 h-3 text-[#EF4444]" />
-            ) : (
-              <Expand className="w-3 h-3" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => sendCmd('toggle-expand')}
+              title={isExpanded ? 'Recolher janela do Mini Tela' : 'Expandir janela do Mini Tela'}
+              aria-label={isExpanded ? 'Recolher janela' : 'Expandir janela'}
+              className="w-6 h-6 rounded bg-white/[0.06] hover:bg-white/[0.14] text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
+            >
+              {isExpanded ? (
+                <Minimize2 className="w-3 h-3" />
+              ) : (
+                <Maximize2 className="w-3 h-3" />
+              )}
+            </button>
 
-          <button
-            type="button"
-            onClick={() => sendCmd('return-focus')}
-            title="Voltar ao player normal"
-            className="px-2 py-1 rounded bg-[#DC2626] hover:bg-[#EF4444] text-[10px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-          >
-            <CornerUpLeft className="w-3 h-3" />
-            Voltar ao player
-          </button>
+            <button
+              type="button"
+              onClick={() => sendCmd('toggle-fullscreen')}
+              title={isFullscreen ? 'Sair da tela cheia (Esc)' : 'Tela cheia no Mini Tela'}
+              aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+              className="w-6 h-6 rounded bg-white/[0.06] hover:bg-white/[0.14] text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
+            >
+              {isFullscreen ? (
+                <Shrink className="w-3 h-3 text-[#EF4444]" />
+              ) : (
+                <Expand className="w-3 h-3" />
+              )}
+            </button>
 
+            <button
+              type="button"
+              onClick={() => sendCmd('return-focus')}
+              title="Voltar ao player normal"
+              className="px-2 py-1 rounded bg-[#DC2626] hover:bg-[#EF4444] text-[10px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              <CornerUpLeft className="w-3 h-3" />
+              Voltar ao player
+            </button>
+          </div>
+        </div>
+
+        <div
+          data-testid="mini-tela-close-region"
+          className="bs-no-drag flex items-center pr-2.5 pl-0.5 py-1.5 shrink-0"
+        >
           <button
             type="button"
             onClick={() => sendCmd('close')}
@@ -1485,7 +1499,7 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
                 : 'Fechar Mini Tela'
             }
             aria-label="Fechar Mini Tela"
-            className="w-6 h-6 rounded bg-white/[0.06] hover:bg-[#DC2626]/40 text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
+            className="bs-no-drag w-6 h-6 rounded bg-white/[0.06] hover:bg-[#DC2626]/40 text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
           >
             <X className="w-3 h-3" />
           </button>
@@ -1497,7 +1511,7 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
         <section
           data-testid="mini-tela-broadcast-panel"
           aria-label="Aba Transmitir do Mini Tela"
-          className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-[#070609] text-xs"
+          className="bs-no-drag flex-1 overflow-y-auto p-3 space-y-2.5 bg-[#070609] text-xs"
         >
           {/* Status da transmissão compartilhada */}
           <div className="rounded-xl border border-white/[0.08] bg-[#0D0A0E] px-3 py-2 flex items-center justify-between gap-2">

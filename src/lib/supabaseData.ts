@@ -1,8 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   getNotificationAutoCleanMs,
-  type ChatCustomizationConfig,
-  type DirectMessage,
   type FriendRequestRecord,
   type FriendsSnapshot,
   type FriendSummary,
@@ -36,10 +34,8 @@ import {
   resolveEffectivePresenceFromTimestamp,
 } from './presenceHeartbeat';
 import {
-  DEFAULT_CHAT_CUSTOMIZATION,
   DEFAULT_PROFILE_CUSTOMIZATION,
   DEFAULT_PROFILE_PRIVACY,
-  migrateChatCustomization,
   migrateProfileCustomization,
   sanitizeMediaUrl,
   sanitizeProfilePrivacy,
@@ -96,17 +92,8 @@ interface CustomizationsRow {
   schema_version: number;
   preferences: unknown;
   profile_customization: unknown;
-  chat_customization: unknown;
   player_settings: unknown;
   updated_at?: string;
-}
-
-interface DirectMessageRow {
-  id: string;
-  from_user_id: string;
-  to_user_id: string;
-  text: string;
-  created_at: string;
 }
 
 interface NotificationRow {
@@ -141,7 +128,6 @@ interface LegacyMigrationPayload {
     createdAt: number;
     preferences: UserPreferences;
     profileCustomization: ProfileCustomizationConfig;
-    chatCustomization: ChatCustomizationConfig;
     privacy: ProfilePrivacyConfig;
     notificationSettings: NotificationSettings;
     playerSettings?: PlayerSettingsConfig;
@@ -150,8 +136,6 @@ interface LegacyMigrationPayload {
     avatar?: LegacyExportMediaBlob | null;
     banner?: LegacyExportMediaBlob | null;
     background?: LegacyExportMediaBlob | null;
-    chatBackground?: LegacyExportMediaBlob | null;
-    perFriendChatBackgrounds?: Record<string, LegacyExportMediaBlob>;
   };
 }
 
@@ -192,21 +176,11 @@ function sanitizeNotificationSettingsClient(
   fallback?: NotificationSettings,
 ): NotificationSettings {
   const base: NotificationSettings = fallback ?? {
-    enableMessages: true,
-    mutedPeerIds: [],
     muteAllUntil: null,
     autoCleanInterval: 'manual',
   };
   const src =
     raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const rawMuted = Array.isArray(src.mutedPeerIds)
-    ? src.mutedPeerIds
-        .filter(
-          (id): id is string =>
-            typeof id === 'string' && /^[a-zA-Z0-9_-]{3,64}$/.test(id),
-        )
-        .slice(0, 200)
-    : base.mutedPeerIds;
   const rawMuteUntil = src.muteAllUntil;
   const muteAllUntil =
     typeof rawMuteUntil === 'number' &&
@@ -218,11 +192,6 @@ function sanitizeNotificationSettingsClient(
         : base.muteAllUntil;
 
   return {
-    enableMessages:
-      typeof src.enableMessages === 'boolean'
-        ? src.enableMessages
-        : base.enableMessages,
-    mutedPeerIds: Array.from(new Set(rawMuted)),
     muteAllUntil,
     autoCleanInterval: sanitizeAutoCleanIntervalClient(
       src.autoCleanInterval,
@@ -273,11 +242,6 @@ function buildPublicUser(
     ? migrateProfileCustomization(rawProfileCustom, DEFAULT_PROFILE_CUSTOMIZATION)
     : { ...DEFAULT_PROFILE_CUSTOMIZATION };
 
-  const rawChatCustom = customizations?.chat_customization;
-  const chatCustomization = isNonEmptyObject(rawChatCustom)
-    ? migrateChatCustomization(rawChatCustom, DEFAULT_CHAT_CUSTOMIZATION)
-    : { ...DEFAULT_CHAT_CUSTOMIZATION };
-
   const rawPlayer = customizations?.player_settings;
   const playerSettings = isNonEmptyObject(rawPlayer)
     ? sanitizePlayerSettingsPayload(rawPlayer)
@@ -309,7 +273,6 @@ function buildPublicUser(
     createdAt: createdMs,
     preferences,
     profileCustomization,
-    chatCustomization,
     privacy,
     playerSettings,
   };
@@ -571,40 +534,6 @@ async function applyLegacyDataToSupabaseAccount(
     migratedPreferences.backgroundImageDataUrl = uploaded.ref;
   }
 
-  const migratedChat = {
-    ...legacy.user.chatCustomization,
-    perFriendOverrides: {
-      ...(legacy.user.chatCustomization.perFriendOverrides ?? {}),
-    },
-  };
-  if (legacy.mediaBlobs.chatBackground) {
-    const uploaded = await uploadMediaVariantsToSupabase({
-      userId: authUserId,
-      kind: 'chatbg',
-      fullBlob: base64ToBlob(
-        legacy.mediaBlobs.chatBackground.mime,
-        legacy.mediaBlobs.chatBackground.base64,
-      ),
-    });
-    migratedChat.backgroundImageUrl = uploaded.ref;
-  }
-  if (legacy.mediaBlobs.perFriendChatBackgrounds) {
-    for (const [peerId, blobInfo] of Object.entries(
-      legacy.mediaBlobs.perFriendChatBackgrounds,
-    )) {
-      if (!migratedChat.perFriendOverrides[peerId]) continue;
-      const uploaded = await uploadMediaVariantsToSupabase({
-        userId: authUserId,
-        kind: 'chatbg',
-        fullBlob: base64ToBlob(blobInfo.mime, blobInfo.base64),
-      });
-      migratedChat.perFriendOverrides[peerId] = {
-        ...migratedChat.perFriendOverrides[peerId],
-        backgroundImageUrl: uploaded.ref,
-      };
-    }
-  }
-
   // Preserve legacy profile & customizations without overwriting with defaults
   const profilePatch: Record<string, unknown> = {
     legacy_user_id: legacy.user.legacyUserId,
@@ -653,9 +582,6 @@ async function applyLegacyDataToSupabaseAccount(
         )
           ? customizations.profile_customization
           : legacy.user.profileCustomization,
-        chat_customization: isNonEmptyObject(customizations.chat_customization)
-          ? customizations.chat_customization
-          : migratedChat,
         player_settings: isNonEmptyObject(customizations.player_settings)
           ? customizations.player_settings
           : legacy.user.playerSettings ?? {},
@@ -2096,19 +2022,6 @@ export async function supabaseUpdateProfile(
     );
   }
 
-  if (input.chatCustomization) {
-    const current = isNonEmptyObject(customizations.chat_customization)
-      ? migrateChatCustomization(
-          customizations.chat_customization,
-          DEFAULT_CHAT_CUSTOMIZATION,
-        )
-      : { ...DEFAULT_CHAT_CUSTOMIZATION };
-    customPatch.chat_customization = migrateChatCustomization(
-      { ...current, ...input.chatCustomization },
-      current,
-    );
-  }
-
   if (Object.keys(customPatch).length > 0) {
     const { data: updatedCustom, error: customErr } = await supabase
       .from('user_customizations')
@@ -2161,7 +2074,7 @@ export async function supabaseSaveProfileBannerPreset(
 }
 
 export async function supabaseSaveUploadedMediaRef(params: {
-  kind: 'avatar' | 'banner' | 'background' | 'chatbg';
+  kind: 'avatar' | 'banner' | 'background';
   ref: string;
 }): Promise<PublicUser> {
   const supabase = requireClient();
@@ -2294,17 +2207,12 @@ function buildFriendSummary(
     isFriend: boolean;
     requestDirection?: 'incoming' | 'outgoing' | null;
     requestId?: string | null;
-    lastMessageAt?: number | null;
-    lastMessagePreview?: string | null;
   },
 ): FriendSummary {
   const privacy = sanitizeProfilePrivacy(row.privacy, DEFAULT_PROFILE_PRIVACY);
   const canViewProfile =
     privacy.profileVisibility === 'everyone' ||
     (privacy.profileVisibility === 'friends' && options.isFriend);
-  const canMessage =
-    privacy.allowDirectMessages === 'everyone' ||
-    (privacy.allowDirectMessages === 'friends' && options.isFriend);
 
   const presenceStatus = normalizePresence(row.presence_status);
   const lastSeenMs = parsePresenceTimestampMs(row.last_seen_at);
@@ -2343,9 +2251,6 @@ function buildFriendSummary(
     requestDirection: options.requestDirection ?? null,
     requestId: options.requestId ?? null,
     canViewProfile,
-    canMessage,
-    lastMessageAt: options.lastMessageAt ?? null,
-    lastMessagePreview: options.lastMessagePreview ?? null,
   };
 }
 
@@ -2377,7 +2282,7 @@ export async function supabaseFetchFriendsSnapshot(): Promise<FriendsSnapshot> {
   const me = await getAuthenticatedSupabaseUser(supabase);
   if (!me) throw new Error('Sessão não autenticada.');
 
-  const [friendshipsRes, requestsRes, messagesRes] = await Promise.all([
+  const [friendshipsRes, requestsRes] = await Promise.all([
     supabase
       .from('friendships')
       .select('user_a, user_b, created_at')
@@ -2387,12 +2292,6 @@ export async function supabaseFetchFriendsSnapshot(): Promise<FriendsSnapshot> {
       .select('id, from_user_id, to_user_id, created_at')
       .or(`from_user_id.eq.${me.id},to_user_id.eq.${me.id}`)
       .order('created_at', { ascending: false }),
-    supabase
-      .from('direct_messages')
-      .select('id, from_user_id, to_user_id, text, created_at')
-      .or(`from_user_id.eq.${me.id},to_user_id.eq.${me.id}`)
-      .order('created_at', { ascending: false })
-      .limit(250),
   ]);
 
   if (friendshipsRes.error) throw new Error(friendshipsRes.error.message);
@@ -2436,27 +2335,13 @@ export async function supabaseFetchFriendsSnapshot(): Promise<FriendsSnapshot> {
     }
   }
 
-  const lastMessageByPeer = new Map<string, { at: number; preview: string }>();
-  for (const m of (messagesRes.data ?? []) as DirectMessageRow[]) {
-    const peerId = m.from_user_id === me.id ? m.to_user_id : m.from_user_id;
-    if (!lastMessageByPeer.has(peerId)) {
-      lastMessageByPeer.set(peerId, {
-        at: Date.parse(m.created_at) || Date.now(),
-        preview: m.text.slice(0, 80),
-      });
-    }
-  }
-
   const friends: FriendSummary[] = [];
   for (const fid of friendIds) {
     const prof = profileMap.get(fid);
     if (!prof) continue;
-    const last = lastMessageByPeer.get(fid);
     friends.push(
       buildFriendSummary(prof, {
         isFriend: true,
-        lastMessageAt: last?.at ?? null,
-        lastMessagePreview: last?.preview ?? null,
       }),
     );
   }
@@ -2464,7 +2349,7 @@ export async function supabaseFetchFriendsSnapshot(): Promise<FriendsSnapshot> {
   friends.sort((a, b) => {
     const onlineDiff = Number(b.isOnline) - Number(a.isOnline);
     if (onlineDiff !== 0) return onlineDiff;
-    return (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0);
+    return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
   });
 
   const incomingRequests: FriendRequestRecord[] = [];
@@ -2717,73 +2602,6 @@ export async function supabaseFetchUserPublicProfile(
   return supabaseFetchPeerSummaryFast(targetUserId);
 }
 
-export async function supabaseFetchChatMessages(
-  friendId: string,
-  limit = 100,
-): Promise<DirectMessage[]> {
-  const supabase = requireClient();
-  const me = await getAuthenticatedSupabaseUser(supabase);
-  if (!me) throw new Error('Sessão não autenticada.');
-
-  const { data, error } = await supabase
-    .from('direct_messages')
-    .select('id, from_user_id, to_user_id, text, created_at')
-    .or(
-      `and(from_user_id.eq.${me.id},to_user_id.eq.${friendId}),and(from_user_id.eq.${friendId},to_user_id.eq.${me.id})`,
-    )
-    .order('created_at', { ascending: false })
-    .limit(Math.min(200, Math.max(10, limit)));
-
-  if (error) throw new Error(error.message);
-  return ((data ?? []) as DirectMessageRow[])
-    .map((m) => ({
-      id: m.id,
-      fromUserId: m.from_user_id,
-      toUserId: m.to_user_id,
-      text: m.text,
-      createdAt: Date.parse(m.created_at) || Date.now(),
-    }))
-    .reverse();
-}
-
-export async function supabaseSendChatMessage(
-  friendId: string,
-  text: string,
-): Promise<DirectMessage> {
-  const supabase = requireClient();
-  const me = await getAuthenticatedSupabaseUser(supabase);
-  if (!me) throw new Error('Sessão não autenticada.');
-
-  const cleanText = text.trim().slice(0, 1000);
-  if (!cleanText) {
-    throw new Error('Digite uma mensagem antes de enviar.');
-  }
-
-  const { data, error } = await supabase
-    .from('direct_messages')
-    .insert({
-      from_user_id: me.id,
-      to_user_id: friendId,
-      text: cleanText,
-    })
-    .select('id, from_user_id, to_user_id, text, created_at')
-    .single();
-
-  if (error || !data) {
-    throw new Error(
-      'Não foi possível enviar a mensagem. Verifique as permissões de conversa.',
-    );
-  }
-  const row = data as DirectMessageRow;
-  return {
-    id: row.id,
-    fromUserId: row.from_user_id,
-    toUserId: row.to_user_id,
-    text: row.text,
-    createdAt: Date.parse(row.created_at) || Date.now(),
-  };
-}
-
 function mapNotificationRow(row: NotificationRow): UserNotification {
   return {
     id: row.id,
@@ -2794,7 +2612,11 @@ function mapNotificationRow(row: NotificationRow): UserNotification {
     read: Boolean(row.read),
     dedupKey: row.dedup_key ?? undefined,
     actionType:
-      (row.action_type as UserNotification['actionType']) ?? undefined,
+      row.action_type === 'friends' ||
+      row.action_type === 'profile' ||
+      row.action_type === 'announcement'
+        ? row.action_type
+        : undefined,
     actionTargetId: row.action_target_id ?? null,
     createdAt: Date.parse(row.created_at) || Date.now(),
   };
@@ -2810,7 +2632,6 @@ async function pruneExpiredSupabaseNotifications(
   const cutoffMs = Date.now() - maxAgeMs;
   const cutoffIso = new Date(cutoffMs).toISOString();
   try {
-    // Strictly deletes ONLY expired rows from user_notifications — never touches direct_messages.
     await supabase
       .from('user_notifications')
       .delete()
@@ -2834,8 +2655,6 @@ export async function supabaseFetchNotifications(): Promise<{
       notifications: [],
       unreadCount: 0,
       settings: {
-        enableMessages: true,
-        mutedPeerIds: [],
         muteAllUntil: null,
         autoCleanInterval: 'manual',
       },
@@ -2867,9 +2686,10 @@ export async function supabaseFetchNotifications(): Promise<{
     settings,
   );
 
-  let notifications = ((notifsRes.data ?? []) as NotificationRow[]).map(
-    mapNotificationRow,
-  );
+  // Filter out any legacy private-DM notifications without mutating historical DB rows
+  let notifications = ((notifsRes.data ?? []) as NotificationRow[])
+    .filter((row) => row.type !== 'message' && row.action_type !== 'chat')
+    .map(mapNotificationRow);
   if (cutoffMs !== null) {
     notifications = notifications.filter((n) => n.createdAt >= cutoffMs);
   }
@@ -3003,46 +2823,8 @@ export function subscribeSupabaseRealtime(
     return () => {};
   }
 
-  const emitDirectMessage = (row: DirectMessageRow | undefined) => {
-    if (!row) return;
-    onEvent({
-      type: 'chat:message',
-      message: {
-        id: row.id,
-        fromUserId: row.from_user_id,
-        toUserId: row.to_user_id,
-        text: row.text,
-        createdAt: Date.parse(row.created_at) || Date.now(),
-      },
-    });
-  };
-
   const channel = supabase
     .channel(`bs-user-${userId}`)
-    .on(
-      'postgres_changes',
-      {
-        event: 'INSERT',
-        schema: 'public',
-        table: 'direct_messages',
-        filter: `to_user_id=eq.${userId}`,
-      },
-      (payload) => {
-        emitDirectMessage(payload.new as DirectMessageRow | undefined);
-      },
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: 'INSERT',
-        schema: 'public',
-        table: 'direct_messages',
-        filter: `from_user_id=eq.${userId}`,
-      },
-      (payload) => {
-        emitDirectMessage(payload.new as DirectMessageRow | undefined);
-      },
-    )
     .on(
       'postgres_changes',
       {
@@ -3084,6 +2866,9 @@ export function subscribeSupabaseRealtime(
       (payload) => {
         const row = payload.new as NotificationRow | undefined;
         if (!row) return;
+        if (row.type === 'message' || row.action_type === 'chat') {
+          return;
+        }
         onEvent({
           type: 'notification:new',
           notification: mapNotificationRow(row),

@@ -23,6 +23,7 @@ export function DesktopWindowsSettingsCard() {
   const [settings, setSettings] = useState<DesktopAppSettings>(DEFAULT_SETTINGS);
   const [supportsLoginItem, setSupportsLoginItem] = useState(true);
   const [isPackaged, setIsPackaged] = useState(true);
+  const [disabledByWindows, setDisabledByWindows] = useState(false);
   const [loading, setLoading] = useState(true);
   const [savingKey, setSavingKey] = useState<keyof DesktopAppSettings | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -41,6 +42,7 @@ export function DesktopWindowsSettingsCard() {
         setSettings(res.settings);
         setSupportsLoginItem(Boolean(res.supportsLoginItem));
         setIsPackaged(Boolean(res.isPackaged));
+        setDisabledByWindows(Boolean(res.startupStatus?.disabledByWindows));
       })
       .catch(() => {
         if (active) {
@@ -70,8 +72,13 @@ export function DesktopWindowsSettingsCard() {
         if (res?.settings) {
           setSettings(res.settings);
         }
+        setDisabledByWindows(Boolean(res?.disabledByWindows));
         if (res?.error) {
           setErrorMessage(res.error);
+        } else if (key === 'launchAtLogin' && nextValue && res?.loginItemVerified) {
+          setStatusMessage('Inicialização automática registrada e verificada no Windows.');
+        } else if (key === 'launchAtLogin' && !nextValue) {
+          setStatusMessage('Inicialização automática removida do Windows.');
         } else {
           setStatusMessage('Preferência salva no aplicativo Windows.');
         }
@@ -136,6 +143,11 @@ export function DesktopWindowsSettingsCard() {
                 {!supportsLoginItem && ' (Disponível no aplicativo instalado para Windows.)'}
                 {supportsLoginItem && !isPackaged && ' (Aplicado automaticamente no aplicativo instalado.)'}
               </p>
+              {settings.launchAtLogin && disabledByWindows && (
+                <p className="text-[11px] text-amber-300 leading-relaxed">
+                  Aviso: o Windows marcou o BLACK STREAM como desativado em &ldquo;Aplicativos de Inicialização&rdquo; (Gerenciador de Tarefas). Desmarque e marque novamente esta opção ou reative pelo Windows.
+                </p>
+              )}
             </div>
             <input
               type="checkbox"

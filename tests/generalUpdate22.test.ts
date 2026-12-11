@@ -6,7 +6,6 @@ import test from 'node:test';
 import WebSocket from 'ws';
 import { AccountStore } from '../src/server/accountStore.ts';
 import type {
-  DirectMessage,
   FeedbackListResponse,
   FeedbackReportPublic,
   NotificationSettings,
@@ -99,7 +98,7 @@ function connectUserWs(
   });
 }
 
-test('Notification auto-cleanup: enforces 1h/2h/24h/30d/manual, persists across reload, NEVER deletes chat messages', async () => {
+test('Notification auto-cleanup: enforces 1h/2h/24h/30d/manual, persists across reload, preserves friendships', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-autoclean-'));
   try {
     const store = new AccountStore({ dataDir });
@@ -114,14 +113,12 @@ test('Notification auto-cleanup: enforces 1h/2h/24h/30d/manual, persists across 
       password: 'Password123!',
     });
 
-    // Make Alice & Bob friends and send a chat message so we can verify chat is NEVER touched
+    // Make Alice & Bob friends so we can verify friendships are preserved during auto-cleanup
     store.sendFriendRequest(alice.id, bob.id);
     const bobFriends = store.getFriendsSnapshot(bob.id);
     const reqId = bobFriends.incomingRequests[0]?.id;
     assert.ok(reqId);
     store.respondFriendRequest(bob.id, reqId, 'accept');
-    const chatMsg = store.sendChatMessage(bob.id, alice.id, 'Mensagem importante no chat');
-    assert.ok(chatMsg.id);
 
     // Default autoCleanInterval is 'manual'
     const initialSnap = store.getNotificationsSnapshot(alice.id);
@@ -227,10 +224,10 @@ test('Notification auto-cleanup: enforces 1h/2h/24h/30d/manual, persists across 
     assert.ok(!snap24h.notifications.some((n) => n.id === n25h.id));
     assert.ok(snap24h.notifications.some((n) => n.id === nRecent.id));
 
-    // CRITICAL: Verify chat messages were NEVER deleted!
-    const chatAfter = reloaded30d.getChatMessages(alice.id, bob.id);
-    assert.equal(chatAfter.messages.length, 1);
-    assert.equal(chatAfter.messages[0].text, 'Mensagem importante no chat');
+    // CRITICAL: Verify friendship records were NEVER touched!
+    const friendsAfter = reloaded30d.getFriendsSnapshot(alice.id);
+    assert.equal(friendsAfter.friends.length, 1);
+    assert.equal(friendsAfter.friends[0].id, bob.id);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
@@ -364,7 +361,7 @@ test('Feedback center, away presence status, chat realtime, and admin edit/delet
       );
       assert.equal(invEvt.type, 'presence:update');
 
-      // --- 2. Chat Realtime Send/Receive & History Integrity ---
+      // --- 2. Private direct chat endpoints are deactivated (410 Gone) ---
       const chatSendRes = await fetch(`${baseUrl}/api/chat/${bob.user.id}`, {
         method: 'POST',
         headers: {
@@ -374,15 +371,7 @@ test('Feedback center, away presence status, chat realtime, and admin edit/delet
         },
         body: JSON.stringify({ text: 'Oi Bob, mensagem instantânea!' }),
       });
-      assert.equal(chatSendRes.status, 201);
-      const sentBody = (await chatSendRes.json()) as { message: DirectMessage };
-      assert.equal(sentBody.message.text, 'Oi Bob, mensagem instantânea!');
-
-      const bobMsgEvt = await bobWs.waitFor(
-        (e) =>
-          e.type === 'chat:message' && e.message.id === sentBody.message.id,
-      );
-      assert.equal(bobMsgEvt.type, 'chat:message');
+      assert.equal(chatSendRes.status, 410);
 
       // --- 3. Feedback / Complaints Center Permissions & Anti-Abuse ---
       // Visitor CANNOT publish (must return 401)

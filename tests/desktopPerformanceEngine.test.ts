@@ -268,7 +268,7 @@ test('Electron Windows capture engine builds WGC + D3D11 flags and DXGI fallback
   assert.ok(wgc.enableFeatures.includes('WebRtcAllowWgcWindowCapturer'));
   assert.ok(wgc.enableFeatures.includes('WebRtcAllowWgcScreenCapturer'));
   assert.ok(wgc.enableFeatures.includes('PlatformHEVCEncoderSupport'));
-  assert.equal(wgc.disableFeatures.length, 0);
+  assert.deepEqual(wgc.disableFeatures, ['WebRtcAllowWgcZeroHz']);
 
   const dxgi = perfTelemetryMod.buildWindowsCaptureFeatureFlags('dxgi');
   assert.equal(dxgi.captureEngine, 'dxgi');
@@ -280,15 +280,19 @@ test('Electron Windows capture engine builds WGC + D3D11 flags and DXGI fallback
   const cfgPath = path.join(tmpDir, 'desktop-performance.json');
   assert.deepEqual(perfTelemetryMod.loadDesktopPerformanceConfig(cfgPath), {
     captureEngine: 'wgc',
+    gpuPreference: 'auto',
+    lastGpuSummary: null,
   });
   perfTelemetryMod.saveDesktopPerformanceConfig(cfgPath, { captureEngine: 'dxgi' });
   assert.deepEqual(perfTelemetryMod.loadDesktopPerformanceConfig(cfgPath), {
     captureEngine: 'dxgi',
+    gpuPreference: 'auto',
+    lastGpuSummary: null,
   });
   // Invalid value sanitizes back to wgc
   assert.deepEqual(
     perfTelemetryMod.saveDesktopPerformanceConfig(cfgPath, { captureEngine: 'invalid' }),
-    { captureEngine: 'wgc' },
+    { captureEngine: 'wgc', gpuPreference: 'auto', lastGpuSummary: null },
   );
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

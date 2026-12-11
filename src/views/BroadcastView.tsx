@@ -82,6 +82,7 @@ import {
   type StatsPrevSnapshot,
 } from '../lib/hardwareAcceleration';
 import { identifyPipelineBottleneck } from '../lib/desktopSmartQualityEngine';
+import { evaluateDesktopAdaptiveNetworkPlan } from '../lib/desktopVideoPipeline';
 import {
   BlackNetworkEngine,
   buildBlackHardwareProfileFromReport,
@@ -191,6 +192,9 @@ import { DesktopPerformancePanel } from '../components/DesktopPerformancePanel';
 import {
   DEFAULT_DESKTOP_PERFORMANCE_PROFILE,
   loadDesktopPerformanceProfile,
+  resolveDesktopCodecForActiveGpu,
+  resolveDesktopEffectiveGpuInfo,
+  resolveEffectiveDesktopHardwareMode,
   saveDesktopPerformanceProfile,
 } from '../lib/desktopPerformanceEngine';
 import {
@@ -522,6 +526,14 @@ export function BroadcastView({
     );
   const [desktopSysTelemetry, setDesktopSysTelemetry] =
     useState<DesktopSystemTelemetryPayload | null>(null);
+  const desktopSysTelemetryRef = useRef<DesktopSystemTelemetryPayload | null>(null);
+  desktopSysTelemetryRef.current = desktopSysTelemetry;
+  const desktopGpuPreferenceRef = useRef<'auto' | 'dedicated' | 'integrated' | 'cpu'>(
+    desktopPerfSupported ? (desktopPerfProfile.gpuPreference ?? 'auto') : 'auto',
+  );
+  desktopGpuPreferenceRef.current = desktopPerfSupported
+    ? (desktopPerfProfile.gpuPreference ?? 'auto')
+    : 'auto';
   const desktopPreferredCodecRef = useRef<DesktopCodecPreference>(
     desktopPerfSupported ? desktopPerfProfile.preferredCodec : 'auto',
   );
@@ -817,7 +829,14 @@ export function BroadcastView({
     diagOverride?: LiveEncoderDiagnostics | null,
   ) {
     const diag = diagOverride ?? liveDiagRef.current;
-    const gpu = (capsOverride ?? activeCapsRef.current)?.gpu ?? null;
+    const baseGpu = (capsOverride ?? activeCapsRef.current)?.gpu ?? null;
+    const gpu = desktopPerfSupported
+      ? resolveDesktopEffectiveGpuInfo(
+          baseGpu,
+          desktopSysTelemetryRef.current,
+          desktopGpuPreferenceRef.current,
+        )
+      : baseGpu;
     const hasLiveSample =
       diag.encodeFps !== null ||
       diag.encodeTimeMs !== null ||
@@ -2269,6 +2288,8 @@ export function BroadcastView({
             activeLayersCount: telemetry.connectedPeers > 0 ? 1 : 0,
             qpDelta: telemetry.qpDelta ?? null,
             framesEncodedDelta: telemetry.framesEncodedDelta ?? null,
+            packetSendDelayMs: telemetry.packetSendDelayMs ?? null,
+            keyFramesEncoded: telemetry.keyFramesEncoded ?? null,
             powerEfficientEncoder: telemetry.powerEfficientEncoder ?? null,
           };
           liveDiagRef.current = p2pDiag;
@@ -2277,27 +2298,47 @@ export function BroadcastView({
             createBroadcasterDiagnosticSample(p2pDiag, now),
           );
 
+          const targetP2pBitrateBps = resolveTargetBitrateBps(
+            qualityRef.current,
+            fpsRef.current,
+            manualBitrateMbpsRef.current,
+          );
           const p2pNetEval = blackNetworkEngineRef.current.evaluate({
             rttMs: telemetry.rttMs,
             jitterMs: telemetry.jitterMs,
             packetLossRate: telemetry.packetLossRate,
             availableOutgoingBitrateBps: telemetry.availableOutgoingBitrateBps ?? null,
-            targetBitrateBps: resolveTargetBitrateBps(
-              qualityRef.current,
-              fpsRef.current,
-              manualBitrateMbpsRef.current,
-            ),
+            targetBitrateBps: targetP2pBitrateBps,
             bandwidthLimited: telemetry.qualityLimitationReason === 'bandwidth',
             candidateType: telemetry.dominantCandidateType,
             transport: 'p2p',
             now,
+          });
+          const desktopNetPlan = evaluateDesktopAdaptiveNetworkPlan({
+            availableOutgoingBitrateBps: telemetry.availableOutgoingBitrateBps ?? null,
+            targetBitrateBps: targetP2pBitrateBps,
+            actualBitrateBps: telemetry.aggregateOutboundBitrateBps,
+            rttMs: telemetry.rttMs,
+            jitterMs: telemetry.jitterMs,
+            packetLossRate: telemetry.packetLossRate,
+            configuredQuality: qualityRef.current,
+            configuredFps: fpsRef.current,
+            realEncodeFps,
+            realSentFps,
+            bandwidthLimited: telemetry.qualityLimitationReason === 'bandwidth',
+            manualBitrateMbps: manualBitrateMbpsRef.current,
+            previousBitrateScale: p2pNetEval.recommendedBitrateScale,
           });
           if (
             manualBitrateMbpsRef.current === null &&
             !reconfiguringRef.current &&
             telemetry.connectedPeers > 0
           ) {
-            void p2p.applyAdaptiveBitrateScale(p2pNetEval.recommendedBitrateScale);
+            const effectiveScale = Math.min(
+              p2pNetEval.recommendedBitrateScale,
+              desktopNetPlan.effectiveBitrateScale,
+            );
+            void p2p.applyAdaptiveBitrateScale(effectiveScale);
           }
 
           const hwProfile =
@@ -2832,19 +2873,43 @@ export function BroadcastView({
       room.engine as { serverVersion?: string } | undefined
     )?.serverVersion;
 
+    const effectiveHwMode = desktopPerfSupported
+      ? resolveEffectiveDesktopHardwareMode(desktopGpuPreferenceRef.current, hwMode)
+      : hwMode;
+    const desktopCodecDecision = desktopPerfSupported
+      ? resolveDesktopCodecForActiveGpu({
+          preferredCodec: desktopPreferredCodecRef.current,
+          gpuPreference: desktopGpuPreferenceRef.current,
+          sysTelemetry: desktopSysTelemetryRef.current,
+          hwReport: resolvedCaps,
+          transport: 'livekit',
+        })
+      : null;
     const preferredCodec = desktopPerfSupported
-      ? desktopPreferredCodecRef.current
+      ? (desktopCodecDecision?.effectiveCodec ?? desktopPreferredCodecRef.current)
       : 'auto';
+    const effectiveDesktopGpu = desktopPerfSupported
+      ? resolveDesktopEffectiveGpuInfo(
+          resolvedCaps?.gpu ?? null,
+          desktopSysTelemetryRef.current,
+          desktopGpuPreferenceRef.current,
+        )
+      : null;
+    const effectiveCaps: HardwareCapabilitiesReport | null =
+      desktopPerfSupported && resolvedCaps && effectiveDesktopGpu
+        ? { ...resolvedCaps, gpu: effectiveDesktopGpu }
+        : resolvedCaps;
+
     const queue = buildAdaptiveCodecQueue({
-      hwMode,
-      caps: resolvedCaps,
+      hwMode: effectiveHwMode,
+      caps: effectiveCaps,
       roomEnabledCodecs: room.localParticipant.enabledPublishVideoCodecs,
       avoidCodecs: demotedCodecsRef.current,
       preferredCodec,
     });
     const plan = optimizePublishCodecPlan({
-      hwMode,
-      caps: resolvedCaps,
+      hwMode: effectiveHwMode,
+      caps: effectiveCaps,
       roomEnabledCodecs: room.localParticipant.enabledPublishVideoCodecs,
       usingSimulcast: layerPlan.simulcastLayers.length > 0,
       quality: targetQuality,
@@ -3046,11 +3111,26 @@ export function BroadcastView({
     outgoingAudioVolumeRef.current = clampedVol;
     outgoingAudioMutedRef.current = nextMuted;
 
+    const smartBridge = smartAudioBridgeRef.current;
+    const isAppExclusiveWasapi =
+      Boolean(smartBridge) &&
+      smartBridge?.getState()?.mode === 'app-exclusive';
+
+    if (isAppExclusiveWasapi && smartBridge) {
+      const nextState = await smartBridge.updateMixer({
+        muted: nextMuted,
+        volume: clampedVol,
+      });
+      if (nextState) {
+        setDesktopSmartAudioState(nextState);
+      }
+    }
+
     if (localAudioTrackRef.current) {
       await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
         localAudioTrack: localAudioTrackRef.current,
         rawAudioTrack: captureRef.current?.audioTrack ?? null,
-        volume: clampedVol,
+        volume: isAppExclusiveWasapi ? 1 : clampedVol,
         muted: nextMuted,
       });
     }
@@ -3660,14 +3740,18 @@ export function BroadcastView({
             publishedAudioTrack,
             audioPlan.targetBitrateBps,
           );
+          const isAppExclusiveWasapi =
+            smartAudioBridgeRef.current?.getState()?.mode === 'app-exclusive';
           if (
             outgoingAudioMutedRef.current ||
-            outgoingAudioVolumeRef.current < 0.99
+            (!isAppExclusiveWasapi && outgoingAudioVolumeRef.current < 0.99)
           ) {
             await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
               localAudioTrack: publishedAudioTrack,
               rawAudioTrack: capture.audioTrack,
-              volume: outgoingAudioVolumeRef.current,
+              volume: isAppExclusiveWasapi
+                ? 1
+                : outgoingAudioVolumeRef.current,
               muted: outgoingAudioMutedRef.current,
             });
           }
@@ -3779,14 +3863,40 @@ export function BroadcastView({
 
     p2pTelemetryRef.current = null;
     blackNetworkEngineRef.current.reset();
+    const effectiveP2pHwMode = desktopPerfSupported
+      ? resolveEffectiveDesktopHardwareMode(desktopGpuPreferenceRef.current, hwMode)
+      : hwMode;
+    const effectiveP2pGpu = desktopPerfSupported
+      ? resolveDesktopEffectiveGpuInfo(
+          activeCapsRef.current?.gpu ?? null,
+          desktopSysTelemetryRef.current,
+          desktopGpuPreferenceRef.current,
+        )
+      : null;
+    const effectiveP2pCaps: HardwareCapabilitiesReport | null =
+      desktopPerfSupported && activeCapsRef.current && effectiveP2pGpu
+        ? { ...activeCapsRef.current, gpu: effectiveP2pGpu }
+        : activeCapsRef.current;
     const p2pCodecPlan = selectUniversalEncoderPlan({
       hardwareProfile: blackHardwareProfileRef.current,
-      caps: activeCapsRef.current,
-      hardwareMode: hwMode,
+      caps: effectiveP2pCaps,
+      hardwareMode: effectiveP2pHwMode,
       targetQuality,
       targetFps,
       transport: 'p2p',
     });
+    const desktopP2pCodecDecision = desktopPerfSupported
+      ? resolveDesktopCodecForActiveGpu({
+          preferredCodec: desktopPreferredCodecRef.current,
+          gpuPreference: desktopGpuPreferenceRef.current,
+          sysTelemetry: desktopSysTelemetryRef.current,
+          hwReport: effectiveP2pCaps,
+          transport: 'p2p',
+        })
+      : null;
+    const resolvedP2pPrimaryCodec = desktopPerfSupported
+      ? (desktopP2pCodecDecision?.p2pPrimaryCodec ?? p2pCodecPlan.primaryCodec)
+      : p2pCodecPlan.primaryCodec;
 
     const p2p = new P2PRoomSession({
       roomName,
@@ -3797,8 +3907,8 @@ export function BroadcastView({
         manualBitrateMbps: manualBitrateMbpsRef.current,
         nativeWidth: capture.actualWidth,
         nativeHeight: capture.actualHeight,
-        preferredCodec: p2pCodecPlan.primaryCodec,
-        hardwareCaps: activeCapsRef.current,
+        preferredCodec: resolvedP2pPrimaryCodec,
+        hardwareCaps: effectiveP2pCaps,
       },
       callbacks: {
         onPeerCountChange: (connectedCount) => {
@@ -3901,6 +4011,8 @@ export function BroadcastView({
       manualBitrateMbps: manualBitrateMbpsRef.current,
       nativeWidth: capture.actualWidth,
       nativeHeight: capture.actualHeight,
+      preferredCodec: resolvedP2pPrimaryCodec,
+      hardwareCaps: effectiveP2pCaps,
     });
     if (desktopPerfSupported && capture.audioTrack) {
       await p2p.applyDesktopAudioBitrate(desktopAudioBitrateKbpsRef.current);
@@ -3909,11 +4021,16 @@ export function BroadcastView({
     if (capture.audioTrack) {
       const audioShim = createP2PLocalAudioTrackShim(capture.audioTrack);
       localAudioTrackRef.current = audioShim;
-      if (outgoingAudioMutedRef.current || outgoingAudioVolumeRef.current < 0.99) {
+      const isAppExclusiveWasapi =
+        smartAudioBridgeRef.current?.getState()?.mode === 'app-exclusive';
+      if (
+        outgoingAudioMutedRef.current ||
+        (!isAppExclusiveWasapi && outgoingAudioVolumeRef.current < 0.99)
+      ) {
         await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
           localAudioTrack: audioShim,
           rawAudioTrack: capture.audioTrack,
-          volume: outgoingAudioVolumeRef.current,
+          volume: isAppExclusiveWasapi ? 1 : outgoingAudioVolumeRef.current,
           muted: outgoingAudioMutedRef.current,
         });
       }
@@ -4536,14 +4653,16 @@ export function BroadcastView({
         if (newCapture.audioTrack) {
           const audioShim = createP2PLocalAudioTrackShim(newCapture.audioTrack);
           localAudioTrackRef.current = audioShim;
+          const isAppExclusiveWasapi =
+            smartAudioBridgeRef.current?.getState()?.mode === 'app-exclusive';
           if (
             outgoingAudioMutedRef.current ||
-            outgoingAudioVolumeRef.current < 0.99
+            (!isAppExclusiveWasapi && outgoingAudioVolumeRef.current < 0.99)
           ) {
             await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
               localAudioTrack: audioShim,
               rawAudioTrack: newCapture.audioTrack,
-              volume: outgoingAudioVolumeRef.current,
+              volume: isAppExclusiveWasapi ? 1 : outgoingAudioVolumeRef.current,
               muted: outgoingAudioMutedRef.current,
             });
           }
@@ -4668,15 +4787,18 @@ export function BroadcastView({
       if (switchResult.audioMode !== 'unchanged') {
         outgoingAudioControllerRef.current.rebindReset();
       }
+      const isAppExclusiveWasapi =
+        smartAudioBridgeRef.current?.getState()?.mode === 'app-exclusive';
       if (
         switchResult.localAudioTrack &&
         finalCapture.audioTrack &&
-        (outgoingAudioMutedRef.current || outgoingAudioVolumeRef.current < 0.99)
+        (outgoingAudioMutedRef.current ||
+          (!isAppExclusiveWasapi && outgoingAudioVolumeRef.current < 0.99))
       ) {
         await outgoingAudioControllerRef.current.applyToLocalAudioTrack({
           localAudioTrack: switchResult.localAudioTrack,
           rawAudioTrack: finalCapture.audioTrack,
-          volume: outgoingAudioVolumeRef.current,
+          volume: isAppExclusiveWasapi ? 1 : outgoingAudioVolumeRef.current,
           muted: outgoingAudioMutedRef.current,
         });
       }
@@ -7037,6 +7159,7 @@ export function BroadcastView({
               )}
               configuredCodec={desktopPerfProfile.preferredCodec}
               hardwareMode={hwMode}
+              gpuPreference={desktopPerfProfile.gpuPreference ?? 'auto'}
               diagnostics={liveDiag}
               sysTelemetry={desktopSysTelemetry}
               connectionStateLabel={

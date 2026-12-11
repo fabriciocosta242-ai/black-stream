@@ -14,6 +14,7 @@ const {
   ipcMain,
   Menu,
   nativeImage,
+  powerSaveBlocker,
   protocol,
   screen,
   session,
@@ -50,6 +51,8 @@ const { createDesktopUpdaterController } = require('./updater.cjs');
 const {
   DEFAULT_DESKTOP_SETTINGS,
   applyDesktopLoginItemSettings,
+  inspectWindowsStartupStatus,
+  isMinimizedSecondInstanceArgv,
   loadDesktopSettings,
   resolveDesktopSettingsPath,
   sanitizeDesktopSettings,
@@ -68,6 +71,8 @@ const {
 const {
   DEFAULT_DESKTOP_PERFORMANCE_CONFIG,
   buildWindowsCaptureFeatureFlags,
+  buildWindowsGpuLaunchConfig,
+  extractLastGpuSummary,
   loadDesktopPerformanceConfig,
   mergeNativeVideoHardwareTelemetry,
   parseGpuTelemetry,
@@ -171,6 +176,7 @@ desktopDiagnostics.record('runtime', 'startup-config', {
 let desktopPerformanceConfigPath = null;
 let desktopPerformanceConfig = { ...DEFAULT_DESKTOP_PERFORMANCE_CONFIG };
 let launchedCaptureFlags = buildWindowsCaptureFeatureFlags('wgc');
+let launchedGpuConfig = buildWindowsGpuLaunchConfig(DEFAULT_DESKTOP_PERFORMANCE_CONFIG);
 
 try {
   desktopPerformanceConfigPath = resolveDesktopPerformanceConfigPath(
@@ -188,6 +194,9 @@ try {
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+// Prevent AudioContext / viewer <audio> from being silently suspended when streams
+// are started or watched via Mini Black (F10) / Mini Tela (F9) IPC without a main-window click.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 if (process.platform === 'win32') {
   launchedCaptureFlags = buildWindowsCaptureFeatureFlags(
     desktopPerformanceConfig.captureEngine,
@@ -206,6 +215,16 @@ if (process.platform === 'win32') {
   }
   const hasDisableGpuFlag = process.argv.some((a) => a === '--disable-gpu');
   if (!hasDisableGpuFlag) {
+    launchedGpuConfig = buildWindowsGpuLaunchConfig(desktopPerformanceConfig);
+    for (const entry of launchedGpuConfig.switches) {
+      if (Array.isArray(entry) && entry[0]) {
+        if (entry[1] !== undefined) {
+          app.commandLine.appendSwitch(entry[0], String(entry[1]));
+        } else {
+          app.commandLine.appendSwitch(entry[0]);
+        }
+      }
+    }
     app.commandLine.appendSwitch('enable-gpu-rasterization');
     app.commandLine.appendSwitch('enable-zero-copy');
   }
@@ -219,6 +238,27 @@ let activeAccelerator = null; // Legacy single-shortcut compat
 const registeredAccelerators = new Map(); // actionId -> accelerator
 let isQuitting = false;
 let isBroadcastLive = false;
+let livePowerSaveBlockerId = null;
+
+function syncLivePowerSaveBlocker(active) {
+  try {
+    if (active) {
+      if (
+        livePowerSaveBlockerId === null ||
+        !powerSaveBlocker.isStarted(livePowerSaveBlockerId)
+      ) {
+        livePowerSaveBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+      }
+    } else if (livePowerSaveBlockerId !== null) {
+      if (powerSaveBlocker.isStarted(livePowerSaveBlockerId)) {
+        powerSaveBlocker.stop(livePowerSaveBlockerId);
+      }
+      livePowerSaveBlockerId = null;
+    }
+  } catch {
+    // Ignore powerSaveBlocker failures in headless/restricted environments
+  }
+}
 let overlayVisible = false;
 let miniBlackVisible = false;
 let latestOverlayState = null;
@@ -424,8 +464,20 @@ function ensureDesktopUpdater() {
     currentVersion: app.getVersion(),
     resourcesPath: process.resourcesPath || '',
     updateFeedUrl: runtimeConfig.updateFeedUrl || '',
+    enableGithubApiFallback: true,
+    downloadDir: path.join(app.getPath('temp'), 'black-stream-updates'),
     onStateChange: broadcastUpdaterState,
     onBeforeInstallQuit: prepareAppForUpdateRestart,
+    onQuitAfterExternalInstaller: () => {
+      setTimeout(() => {
+        app.quit();
+      }, 250);
+    },
+    onOpenExternalUrl: (url) => {
+      if (isSafeExternalUrl(url)) {
+        void shell.openExternal(url);
+      }
+    },
   });
   desktopUpdater.init();
   return desktopUpdater;
@@ -787,6 +839,7 @@ function createMainWindow(options = {}) {
     backgroundColor: '#060608',
     autoHideMenuBar: true,
     show: !IS_SMOKE_TEST && !launchHidden,
+    paintWhenInitiallyHidden: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       additionalArguments: PRELOAD_ADDITIONAL_ARGS,
@@ -795,6 +848,14 @@ function createMainWindow(options = {}) {
       backgroundThrottling: false,
     },
   });
+
+  if (launchHidden) {
+    desktopDiagnostics.record('runtime', 'startup-hidden-to-tray', {
+      startMinimizedSetting: Boolean(desktopSettings.startMinimized),
+      hasStartMinimizedArg: process.argv.includes('--start-minimized'),
+      trayActive: Boolean(tray && !tray.isDestroyed()),
+    });
+  }
 
   mainWindow.webContents.on('did-finish-load', () => {
     if (pendingOAuthCallbackPayload && mainWindow && !mainWindow.isDestroyed()) {
@@ -1361,6 +1422,10 @@ ipcMain.handle('blackstream:updater-install', () => {
   return ensureDesktopUpdater().installAndRestart();
 });
 
+ipcMain.handle('blackstream:updater-open-manual-download', () => {
+  return ensureDesktopUpdater().openManualDownload();
+});
+
 ipcMain.handle('blackstream:start-desktop-oauth-session', async () => {
   try {
     const loopback = await desktopOAuthLoopback.startSession();
@@ -1467,11 +1532,17 @@ ipcMain.on('blackstream:unregister-shortcut', () => {
 });
 
 ipcMain.handle('blackstream:get-desktop-settings', () => {
+  const startupStatus = inspectWindowsStartupStatus(desktopSettings, {
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+  });
   return {
     settings: { ...desktopSettings },
     supportsLoginItem: process.platform === 'win32' || process.platform === 'darwin',
     isPackaged: app.isPackaged,
     platform: process.platform,
+    startupStatus,
   };
 });
 
@@ -1485,6 +1556,18 @@ ipcMain.handle('blackstream:update-desktop-settings', (_event, patch) => {
     platform: process.platform,
     isPackaged: app.isPackaged,
     execPath: process.execPath,
+    explicitUserToggle: Boolean(
+      patch && typeof patch === 'object' && ('launchAtLogin' in patch || 'startMinimized' in patch),
+    ),
+  });
+  desktopDiagnostics.record('runtime', 'desktop-settings-updated', {
+    launchAtLogin: desktopSettings.launchAtLogin,
+    startMinimized: desktopSettings.startMinimized,
+    closeToTray: desktopSettings.closeToTray,
+    applied: Boolean(loginResult.applied),
+    verified: Boolean(loginResult.verified),
+    disabledByWindows: Boolean(loginResult.disabledByWindows),
+    error: loginResult.error || null,
   });
   refreshTrayMenu();
   return {
@@ -1493,6 +1576,8 @@ ipcMain.handle('blackstream:update-desktop-settings', (_event, patch) => {
     supportsLoginItem: process.platform === 'win32' || process.platform === 'darwin',
     isPackaged: app.isPackaged,
     loginItemApplied: Boolean(loginResult.applied),
+    loginItemVerified: Boolean(loginResult.verified),
+    disabledByWindows: Boolean(loginResult.disabledByWindows),
     error: loginResult.error || null,
   };
 });
@@ -1516,13 +1601,46 @@ ipcMain.handle('blackstream:get-desktop-performance-telemetry', async () => {
     } catch {
       featureStatus = null;
     }
-    const parsedGpu = parseGpuTelemetry(rawGpuInfo, featureStatus);
+    const gpuSelectionOptions = {
+      gpuPreference: desktopPerformanceConfig.gpuPreference,
+      activePreferenceAtLaunch: launchedGpuConfig.preference,
+      launchSwitchesApplied: launchedGpuConfig.switchLabels,
+    };
+    const parsedGpu = parseGpuTelemetry(
+      rawGpuInfo,
+      featureStatus,
+      gpuSelectionOptions,
+    );
     const nativeVideoProbe = probeWindowsNativeVideoHardware();
     cachedGpuTelemetry = mergeNativeVideoHardwareTelemetry(
       parsedGpu,
       nativeVideoProbe,
+      gpuSelectionOptions,
     );
     cachedGpuTelemetryAt = now;
+
+    // Persist compact dGPU/iGPU capability summary so next boot selects safe GPU flags
+    try {
+      const nextSummary = extractLastGpuSummary(cachedGpuTelemetry);
+      if (
+        nextSummary &&
+        JSON.stringify(nextSummary) !==
+          JSON.stringify(desktopPerformanceConfig.lastGpuSummary)
+      ) {
+        if (!desktopPerformanceConfigPath) {
+          desktopPerformanceConfigPath = resolveDesktopPerformanceConfigPath(
+            app.getPath('userData'),
+          );
+        }
+        desktopPerformanceConfig = saveDesktopPerformanceConfig(
+          desktopPerformanceConfigPath,
+          { lastGpuSummary: nextSummary },
+          desktopPerformanceConfig,
+        );
+      }
+    } catch {
+      // Ignore non-critical summary cache write error
+    }
   }
 
   let appMetricsSummary = summarizeAppMetrics([]);
@@ -1581,6 +1699,7 @@ ipcMain.handle('blackstream:set-desktop-capture-engine', (_event, engine) => {
   desktopPerformanceConfig = saveDesktopPerformanceConfig(
     desktopPerformanceConfigPath,
     { captureEngine: engine },
+    desktopPerformanceConfig,
   );
   return {
     ok: true,
@@ -1590,6 +1709,57 @@ ipcMain.handle('blackstream:set-desktop-capture-engine', (_event, engine) => {
     requiresRestart:
       desktopPerformanceConfig.captureEngine !== launchedCaptureFlags.captureEngine,
   };
+});
+
+ipcMain.handle('blackstream:set-desktop-gpu-preference', (_event, gpuPreference) => {
+  if (!desktopPerformanceConfigPath) {
+    desktopPerformanceConfigPath = resolveDesktopPerformanceConfigPath(
+      app.getPath('userData'),
+    );
+  }
+  desktopPerformanceConfig = saveDesktopPerformanceConfig(
+    desktopPerformanceConfigPath,
+    { gpuPreference },
+    desktopPerformanceConfig,
+  );
+  // Invalidate cached telemetry so next poll immediately reflects updated selection & restart state
+  cachedGpuTelemetry = null;
+  cachedGpuTelemetryAt = 0;
+
+  const projectedLaunch = buildWindowsGpuLaunchConfig(desktopPerformanceConfig);
+  const requiresRestart =
+    desktopPerformanceConfig.gpuPreference !== launchedGpuConfig.preference ||
+    projectedLaunch.effectiveTargetMode !== launchedGpuConfig.effectiveTargetMode;
+
+  desktopDiagnostics.record('gpu', 'preference-updated', {
+    configured: desktopPerformanceConfig.gpuPreference,
+    activeAtLaunch: launchedGpuConfig.preference,
+    effectiveTargetMode: projectedLaunch.effectiveTargetMode,
+    requiresRestart,
+  });
+
+  return {
+    ok: true,
+    configured: desktopPerformanceConfig.gpuPreference,
+    activeAtLaunch: launchedGpuConfig.preference,
+    effectiveTargetMode: projectedLaunch.effectiveTargetMode,
+    launchSwitchesProjected: projectedLaunch.switchLabels,
+    requiresRestart,
+  };
+});
+
+ipcMain.handle('blackstream:relaunch-desktop-app', () => {
+  try {
+    isQuitting = true;
+    app.relaunch();
+    app.exit(0);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:consume-pending-oauth-callback', () => {
@@ -1606,6 +1776,7 @@ ipcMain.on('blackstream:set-live-state', (_event, liveFlag) => {
   const nextLive = Boolean(liveFlag);
   if (isBroadcastLive !== nextLive) {
     isBroadcastLive = nextLive;
+    syncLivePowerSaveBlocker(nextLive);
     refreshTrayMenu();
   }
 });
@@ -1634,6 +1805,7 @@ ipcMain.on('blackstream:overlay-state', (_event, state) => {
   latestOverlayState = state || null;
   if (state && typeof state.live === 'boolean' && state.live !== isBroadcastLive) {
     isBroadcastLive = state.live;
+    syncLivePowerSaveBlocker(state.live);
     refreshTrayMenu();
   }
   if (overlayWindow && !overlayWindow.isDestroyed()) {
@@ -2080,7 +2252,7 @@ app.on('open-url', (event, rawUrl) => {
 
 app.on('second-instance', (_event, commandLine) => {
   const result = protocolLifecycle.handleArgv(commandLine);
-  if (!result.handled) {
+  if (!result.handled && !isMinimizedSecondInstanceArgv(commandLine)) {
     showAndFocusMainWindow(undefined, 'second-instance');
   }
 });
@@ -2105,10 +2277,18 @@ if (hasSingleInstanceLock) {
 
     desktopSettingsPath = resolveDesktopSettingsPath(app.getPath('userData'));
     desktopSettings = loadDesktopSettings(desktopSettingsPath);
-    applyDesktopLoginItemSettings(app, desktopSettings, {
+    const startupSyncResult = applyDesktopLoginItemSettings(app, desktopSettings, {
       platform: process.platform,
       isPackaged: app.isPackaged,
       execPath: process.execPath,
+    });
+    desktopDiagnostics.record('runtime', 'windows-startup-sync', {
+      launchAtLogin: desktopSettings.launchAtLogin,
+      startMinimized: desktopSettings.startMinimized,
+      applied: Boolean(startupSyncResult.applied),
+      verified: Boolean(startupSyncResult.verified),
+      disabledByWindows: Boolean(startupSyncResult.disabledByWindows),
+      error: startupSyncResult.error || null,
     });
 
     setupLocalDistProtocol();
@@ -2161,6 +2341,7 @@ if (hasSingleInstanceLock) {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  syncLivePowerSaveBlocker(false);
   windowFocusController.clearPendingPulse();
   windowsAudioService.shutdown();
   if (desktopOAuthLoopback) {
@@ -2174,6 +2355,7 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  syncLivePowerSaveBlocker(false);
   windowsAudioService.shutdown();
   if (desktopOAuthLoopback) {
     desktopOAuthLoopback.stopSession();

@@ -291,6 +291,8 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
     ipcRenderer.invoke('blackstream:updater-defer'),
   installDesktopUpdateAndRestart: () =>
     ipcRenderer.invoke('blackstream:updater-install'),
+  openDesktopManualUpdateDownload: () =>
+    ipcRenderer.invoke('blackstream:updater-open-manual-download'),
   onDesktopUpdaterState: (cb) => {
     const listener = (_event, payload) => {
       if (typeof cb === 'function' && payload && typeof payload === 'object') {
@@ -310,6 +312,10 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
     ipcRenderer.invoke('blackstream:get-desktop-performance-telemetry'),
   setDesktopCaptureEngine: (captureEngine) =>
     ipcRenderer.invoke('blackstream:set-desktop-capture-engine', captureEngine),
+  setDesktopGpuPreference: (gpuPreference) =>
+    ipcRenderer.invoke('blackstream:set-desktop-gpu-preference', gpuPreference),
+  relaunchDesktopApp: () =>
+    ipcRenderer.invoke('blackstream:relaunch-desktop-app'),
   openMainWindow: (targetView) => {
     ipcRenderer.send('blackstream:open-main-window', targetView);
   },

@@ -4,7 +4,6 @@ import {
   Clock,
   Eye,
   Lock,
-  MessageSquare,
   Play,
   Radio,
   Search,
@@ -44,7 +43,6 @@ export type PresenceUpdateMap = Record<
 >;
 
 interface ProfileFriendsPanelProps {
-  onOpenChatWithFriend: (friend: FriendSummary) => void;
   presenceUpdates?: PresenceUpdateMap;
   refreshKey?: number;
   streams?: PublicStream[];
@@ -57,7 +55,6 @@ interface ProfileFriendsPanelProps {
 }
 
 export function ProfileFriendsPanel({
-  onOpenChatWithFriend,
   presenceUpdates,
   refreshKey = 0,
   streams = [],
@@ -156,7 +153,7 @@ export function ProfileFriendsPanel({
       const bOnline = resolveFriendPresence(b) !== 'offline' ? 1 : 0;
       if (aOnline !== bOnline) return bOnline - aOnline;
 
-      return (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0);
+      return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
     });
   }, [snapshot.friends, activeStreamsByHost, resolveFriendPresence]);
 
@@ -278,7 +275,7 @@ export function ProfileFriendsPanel({
               Encontrar amigos no BLACK STREAM
             </h3>
             <p className="text-xs text-[#A1A1AA]">
-              Busque pelo nome de exibição ou @usuario para adicionar amigos e conversar.
+              Busque pelo nome de exibição ou @usuario para adicionar amigos e acompanhar transmissões juntos.
             </p>
           </div>
         </div>
@@ -398,14 +395,10 @@ export function ProfileFriendsPanel({
                             Assistir
                           </button>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => onOpenChatWithFriend(candidate)}
-                            className="min-h-[34px] px-3 rounded-lg bg-emerald-600/25 border border-emerald-400/40 text-xs font-semibold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5" />
-                            Chat
-                          </button>
+                          <span className="px-2.5 py-1.5 rounded-lg bg-emerald-600/15 border border-emerald-400/30 text-[11px] font-semibold text-emerald-200 inline-flex items-center gap-1">
+                            <UserCheck className="w-3.5 h-3.5" />
+                            Amigo
+                          </span>
                         )
                       ) : candidate.requestDirection === 'outgoing' ? (
                         <span className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] text-[11px] text-[#A1A1AA] inline-flex items-center gap-1">
@@ -576,7 +569,7 @@ export function ProfileFriendsPanel({
               Sua lista de amigos ainda está vazia
             </p>
             <p className="text-xs text-[#A1A1AA]">
-              Use a busca acima para adicionar amigos pelo @usuario e liberar o chat privado.
+              Use a busca acima para adicionar amigos pelo @usuario e acompanhar quem está online ou ao vivo.
             </p>
           </div>
         ) : (
@@ -683,19 +676,11 @@ export function ProfileFriendsPanel({
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button
                       type="button"
-                      onClick={() => onOpenChatWithFriend(friend)}
-                      className="bs-fx-btn flex-1 min-h-[36px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" />
-                      Conversar
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => setInspectedUser(friend)}
-                      className="min-h-[36px] px-3 rounded-lg border border-white/[0.12] bg-[#121016] hover:bg-white/[0.08] text-xs text-[#E4E4E7] inline-flex items-center gap-1.5 cursor-pointer"
+                      className="flex-1 min-h-[36px] px-3 rounded-lg border border-white/[0.12] bg-[#121016] hover:bg-white/[0.08] text-xs font-medium text-[#E4E4E7] inline-flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                       <Eye className="w-3.5 h-3.5" />
-                      Perfil
+                      Ver perfil
                     </button>
                     <button
                       type="button"
@@ -770,21 +755,6 @@ export function ProfileFriendsPanel({
                     >
                       <Play className="w-3.5 h-3.5 fill-current" />
                       Assistir ao vivo
-                    </button>
-                  )}
-
-                  {inspectedUser.canMessage && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target = inspectedUser;
-                        setInspectedUser(null);
-                        onOpenChatWithFriend(target);
-                      }}
-                      className="bs-fx-btn min-h-[38px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" />
-                      Enviar mensagem
                     </button>
                   )}
                 </div>

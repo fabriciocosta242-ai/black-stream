@@ -803,7 +803,7 @@ export function AdminPanelSection({
                       rows={4}
                       value={improvementsText}
                       onChange={(e) => setImprovementsText(e.target.value)}
-                      placeholder="Personalização 4K de chat&#10;Sincronização em tempo real"
+                      placeholder="Otimização de vídeo em alta definição&#10;Sincronização em tempo real"
                       className="w-full px-3 py-2 rounded-xl border border-white/[0.12] bg-[#0B0D10] text-white"
                     />
                   </label>

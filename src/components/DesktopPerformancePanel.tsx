@@ -5,6 +5,7 @@ import {
   Gauge,
   Monitor,
   RefreshCw,
+  RotateCcw,
   Sliders,
   Sparkles,
   Zap,
@@ -13,6 +14,7 @@ import {
   buildRecommendedDesktopProfile,
   evaluateDesktopCodecOptions,
   evaluateDesktopFpsOptions,
+  evaluateDesktopGpuOptions,
   evaluateDesktopResolutionOptions,
   getDesktopBitrateBounds,
   loadDesktopPerformanceProfile,
@@ -26,6 +28,7 @@ import {
   MIN_MANUAL_BITRATE_MBPS,
   type DesktopCaptureEngine,
   type DesktopCodecPreference,
+  type DesktopGpuPreference,
   type DesktopPerformanceMode,
   type DesktopPerformanceProfile,
   type HardwareAccelerationMode,
@@ -68,6 +71,9 @@ export function DesktopPerformancePanel({
   const [internalTelemetry, setInternalTelemetry] =
     useState<DesktopSystemTelemetryPayload | null>(null);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [gpuNotice, setGpuNotice] = useState<string | null>(null);
+  const [gpuNeedsRestart, setGpuNeedsRestart] = useState(false);
+  const [relaunchingApp, setRelaunchingApp] = useState(false);
   const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
 
   const profile = controlledProfile ?? internalProfile;
@@ -133,6 +139,17 @@ export function DesktopPerformancePanel({
     [hwCapabilities, telemetry, hwMode, roomEnabledCodecs],
   );
 
+  const gpuOptions = useMemo(
+    () => evaluateDesktopGpuOptions(telemetry),
+    [telemetry],
+  );
+
+  const activeGpuPreference: DesktopGpuPreference =
+    profile.gpuPreference ?? (hwMode === 'disabled' ? 'cpu' : 'auto');
+  const activeGpuOptionMeta = gpuOptions.find((g) => g.id === activeGpuPreference);
+  const detectedGpuAdapters = telemetry?.gpu?.adapters ?? [];
+  const gpuSelectionState = telemetry?.gpu?.selection ?? null;
+
   const bitrateBounds = useMemo(
     () => getDesktopBitrateBounds(profile.quality, profile.fps),
     [profile.quality, profile.fps],
@@ -152,12 +169,62 @@ export function DesktopPerformancePanel({
         hwCapabilities,
         telemetry,
         profile.captureEngine,
+        activeGpuPreference,
       );
       commitProfile(recommended);
-      onChangeHardwareMode?.('auto');
+      onChangeHardwareMode?.(activeGpuPreference === 'cpu' ? 'disabled' : 'auto');
       return;
     }
     commitProfile({ ...profile, mode: 'manual' });
+  };
+
+  const handleGpuPreferenceChange = async (nextPref: DesktopGpuPreference) => {
+    const nextHwMode: HardwareAccelerationMode =
+      nextPref === 'cpu'
+        ? 'disabled'
+        : nextPref === 'auto'
+          ? 'auto'
+          : 'enabled';
+    commitProfile({
+      ...profile,
+      gpuPreference: nextPref,
+      hardwareAcceleration: nextHwMode,
+    });
+    onChangeHardwareMode?.(nextHwMode);
+
+    if (bridge?.setDesktopGpuPreference) {
+      try {
+        const res = await bridge.setDesktopGpuPreference(nextPref);
+        const restartNeeded = Boolean(res?.requiresRestart);
+        setGpuNeedsRestart(restartNeeded);
+        if (restartNeeded) {
+          setGpuNotice(
+            'Preferência de GPU salva no Electron. Reinicie o BLACK STREAM para trocar o adaptador gráfico D3D11/WebRTC.',
+          );
+        } else {
+          setGpuNotice(
+            nextPref === 'cpu'
+              ? 'Modo CPU/software ativo para codificação.'
+              : 'Preferência de GPU aplicada e sincronizada com o motor de transmissão.',
+          );
+        }
+        if (externalTelemetry === undefined) {
+          void refreshTelemetry();
+        }
+      } catch {
+        setGpuNotice('Preferência salva localmente; reinicie o app se desejar trocar a GPU física.');
+      }
+    }
+  };
+
+  const handleRelaunchForGpu = async () => {
+    if (!bridge?.relaunchDesktopApp || relaunchingApp) return;
+    setRelaunchingApp(true);
+    try {
+      await bridge.relaunchDesktopApp();
+    } catch {
+      setRelaunchingApp(false);
+    }
   };
 
   const handleCaptureEngineChange = async (engine: DesktopCaptureEngine) => {
@@ -218,11 +285,23 @@ export function DesktopPerformancePanel({
   };
 
   const handleHardwareChange = (nextHw: HardwareAccelerationMode) => {
+    const nextGpuPref: DesktopGpuPreference =
+      nextHw === 'disabled'
+        ? 'cpu'
+        : activeGpuPreference === 'cpu'
+          ? 'auto'
+          : activeGpuPreference;
     commitProfile({
       ...profile,
       hardwareAcceleration: nextHw,
+      gpuPreference: nextGpuPref,
     });
     onChangeHardwareMode?.(nextHw);
+    if (bridge?.setDesktopGpuPreference && nextGpuPref !== activeGpuPreference) {
+      void bridge.setDesktopGpuPreference(nextGpuPref).then((res) => {
+        if (res?.requiresRestart) setGpuNeedsRestart(true);
+      }).catch(() => {});
+    }
   };
 
   // STRICT WEB ISOLATION: NEVER render Performance Engine UI on Web or non-Windows.
@@ -321,6 +400,197 @@ export function DesktopPerformancePanel({
               : 'Zero-copy D3D11 no Windows'}
           </p>
         </div>
+      </div>
+
+      {/* GPU Selection & Multi-GPU Hardware Inventory (Windows Desktop Exclusive) */}
+      <div className="rounded-xl border border-white/[0.08] bg-[#070506] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="text-xs font-semibold text-white">
+              Seleção de GPU para Codificação (NVIDIA NVENC / AMD AMF / Intel Quick Sync)
+            </span>
+            <p className="text-[11px] text-[#A1A1AA]">
+              Prioriza automaticamente a GPU dedicada compatível sem forçar hardware incompatível e preserva PCs com GPU integrada.
+            </p>
+          </div>
+          {gpuSelectionState?.hasHybridMultiGpu && (
+            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/30 text-emerald-300">
+              Sistema Híbrido (iGPU + Dedicada)
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+          {gpuOptions.map((opt) => {
+            const selected = activeGpuPreference === opt.id;
+            const isDisabled = disabled || (!opt.available && opt.id !== 'auto' && opt.id !== 'cpu');
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={isDisabled}
+                title={opt.unavailableReason || opt.warning || opt.subtitle}
+                onClick={() => void handleGpuPreferenceChange(opt.id)}
+                className={`rounded-xl border p-2.5 text-left transition-colors ${
+                  selected
+                    ? 'border-[#DC2626] bg-[#24090F] text-white cursor-pointer'
+                    : !isDisabled
+                      ? 'border-white/[0.08] bg-[#0B080A] text-[#D4D4D8] hover:border-white/[0.2] cursor-pointer'
+                      : 'border-white/[0.05] bg-[#060506] text-[#52525B] cursor-not-allowed opacity-60'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-semibold truncate">{opt.label}</span>
+                  {opt.recommended && (
+                    <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-red-500/20 text-[#FCA5A5] shrink-0">
+                      Rec.
+                    </span>
+                  )}
+                </div>
+                <p className="text-[10px] text-[#A1A1AA] mt-1 line-clamp-2 leading-snug">
+                  {opt.unavailableReason || opt.subtitle}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+
+        {activeGpuOptionMeta?.warning && (
+          <p className="text-[11px] text-amber-300/90 flex items-start gap-1.5 leading-relaxed">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>{activeGpuOptionMeta.warning}</span>
+          </p>
+        )}
+
+        {(gpuNeedsRestart ||
+          gpuSelectionState?.requiresRestart ||
+          gpuSelectionState?.gpuMismatchDetected ||
+          gpuNotice) && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+            <span className="leading-relaxed">
+              {gpuSelectionState?.gpuMismatchDetected
+                ? `GPU selecionada (${gpuSelectionState.selectedGpuName}) difere da GPU ativa no Electron (${gpuSelectionState.activeElectronGpuName}). Reinicie o aplicativo para ativar o encoder na GPU selecionada.`
+                : gpuNotice ||
+                  'Reinicie o BLACK STREAM para que o Electron/D3D11 aplique a nova GPU selecionada.'}
+            </span>
+            {(gpuNeedsRestart ||
+              gpuSelectionState?.requiresRestart ||
+              gpuSelectionState?.gpuMismatchDetected) &&
+              bridge?.relaunchDesktopApp && (
+                <button
+                  type="button"
+                  disabled={relaunchingApp || isLive}
+                  title={
+                    isLive
+                      ? 'Encerre a transmissão antes de reiniciar o aplicativo'
+                      : 'Reiniciar BLACK STREAM para aplicar a seleção de GPU'
+                  }
+                  onClick={() => void handleRelaunchForGpu()}
+                  className="min-h-[30px] px-2.5 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  {relaunchingApp ? 'Reiniciando...' : 'Reiniciar para aplicar GPU'}
+                </button>
+              )}
+          </div>
+        )}
+
+        {detectedGpuAdapters.length > 0 && (
+          <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+            <span className="text-[11px] font-medium text-[#A1A1AA] block">
+              GPUs detectadas no computador ({detectedGpuAdapters.filter((a) => a.kind !== 'software').length || detectedGpuAdapters.length})
+            </span>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {detectedGpuAdapters
+                .filter((a) => a.kind !== 'software')
+                .map((gpu) => {
+                  const encList = [
+                    gpu.encodeCapabilities.h264 ? 'H.264' : null,
+                    gpu.encodeCapabilities.hevc ? 'HEVC' : null,
+                    gpu.encodeCapabilities.av1 ? 'AV1' : null,
+                    gpu.encodeCapabilities.vp9 ? 'VP9' : null,
+                  ].filter(Boolean);
+                  const decList = [
+                    gpu.decodeCapabilities.h264 ? 'H.264' : null,
+                    gpu.decodeCapabilities.hevc ? 'HEVC' : null,
+                    gpu.decodeCapabilities.av1 ? 'AV1' : null,
+                    gpu.decodeCapabilities.vp9 ? 'VP9' : null,
+                  ].filter(Boolean);
+                  const isCaptureGpu = gpuSelectionState?.captureGpuId === gpu.id;
+                  const isRecommended = gpuSelectionState?.recommendedGpuId === gpu.id;
+                  return (
+                    <div
+                      key={gpu.id}
+                      className="rounded-lg border border-white/[0.08] bg-[#0B080A] p-2.5 space-y-1 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-semibold text-white truncate">
+                          {gpu.name}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase ${
+                              gpu.kind === 'dedicated'
+                                ? 'bg-red-500/20 text-[#FCA5A5] border border-red-500/30'
+                                : 'bg-white/[0.07] text-[#D4D4D8] border border-white/[0.1]'
+                            }`}
+                          >
+                            {gpu.kind === 'dedicated' ? 'Dedicada' : 'Integrada'}
+                          </span>
+                          {gpu.activeInElectron && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                              Ativa no App
+                            </span>
+                          )}
+                          {isCaptureGpu && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-400/30">
+                              Captura
+                            </span>
+                          )}
+                          {isRecommended && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-white/[0.08] text-white">
+                              Recomendada
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="text-[10px] font-mono-tabular text-[#A1A1AA] flex flex-wrap gap-x-2 gap-y-0.5">
+                        <span>{gpu.encoderFamily}</span>
+                        {typeof gpu.vramMb === 'number' && gpu.vramMb > 0 && (
+                          <span>· {gpu.vramMb >= 1024 ? `${(gpu.vramMb / 1024).toFixed(gpu.vramMb % 1024 === 0 ? 0 : 1)} GB VRAM` : `${gpu.vramMb} MB VRAM`}</span>
+                        )}
+                        {gpu.d3d11FeatureLevel && <span>· D3D11 {gpu.d3d11FeatureLevel}</span>}
+                        {gpu.vramUsageMb !== null && gpu.vramBudgetMb !== null && gpu.vramBudgetMb > 0 && (
+                          <span>· Uso VRAM: {gpu.vramUsageMb}/{gpu.vramBudgetMb} MB</span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[#A1A1AA] space-y-0.5">
+                        <div>
+                          <span className="text-[#71717A]">Encode HW: </span>
+                          {gpu.encodeCapabilities.supported && encList.length > 0 ? (
+                            <span className="text-[#E4E4E7] font-mono-tabular">
+                              {encList.join(' / ')}
+                              {gpu.encodeCapabilities.verifiedByMft ? ' (MFT verificado)' : ''}
+                            </span>
+                          ) : (
+                            <span className="text-amber-300">
+                              {gpu.encodeCapabilities.incompatibleReason || 'Indisponível (CPU fallback)'}
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          <span className="text-[#71717A]">Decode HW: </span>
+                          <span className="text-[#D4D4D8] font-mono-tabular">
+                            {decList.length > 0 ? decList.join(' / ') : 'Indisponível'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Mode Switch: Auto vs Manual */}

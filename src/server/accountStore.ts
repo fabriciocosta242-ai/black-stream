@@ -8,13 +8,10 @@ import {
   sanitizeUserPreferences,
 } from '../lib/preferences.ts';
 import {
-  DEFAULT_CHAT_CUSTOMIZATION,
   DEFAULT_PROFILE_CUSTOMIZATION,
   DEFAULT_PROFILE_PRIVACY,
-  migrateChatCustomization,
   migrateProfileCustomization,
   sanitizeBio,
-  sanitizeChatCustomization,
   sanitizeMediaUrl,
   sanitizeProfileCustomization,
   sanitizeProfilePrivacy,
@@ -23,8 +20,6 @@ import {
 import {
   getNotificationAutoCleanMs,
   type AnnouncementStatus,
-  type ChatCustomizationConfig,
-  type DirectMessage,
   type FriendRequestRecord,
   type FriendsSnapshot,
   type FriendSummary,
@@ -62,7 +57,6 @@ interface StoredUserRecord {
   lastSeenAt: number;
   preferences: UserPreferences;
   profileCustomization: ProfileCustomizationConfig;
-  chatCustomization: ChatCustomizationConfig;
   privacy: ProfilePrivacyConfig;
   playerSettings?: PlayerSettingsConfig;
   friends: string[];
@@ -79,11 +73,6 @@ interface StoreFileShape {
   version: number;
   users: StoredUserRecord[];
   friendRequests?: StoredFriendRequest[];
-}
-
-interface MessagesFileShape {
-  version: number;
-  messages: DirectMessage[];
 }
 
 interface NotificationsFileShape {
@@ -205,8 +194,6 @@ function detectImageExtension(
 }
 
 const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
-  enableMessages: true,
-  mutedPeerIds: [],
   muteAllUntil: null,
   autoCleanInterval: 'manual',
 };
@@ -232,16 +219,6 @@ function sanitizeNotificationSettings(
   base: NotificationSettings = DEFAULT_NOTIFICATION_SETTINGS,
 ): NotificationSettings {
   const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const mutedPeerIds = Array.isArray(src.mutedPeerIds)
-    ? Array.from(
-        new Set(
-          src.mutedPeerIds.filter(
-            (id): id is string =>
-              typeof id === 'string' && /^[a-zA-Z0-9_-]{3,64}$/.test(id),
-          ),
-        ),
-      ).slice(0, 200)
-    : base.mutedPeerIds;
   const muteAllUntil =
     src.muteAllUntil === null
       ? null
@@ -252,11 +229,6 @@ function sanitizeNotificationSettings(
         : base.muteAllUntil;
 
   return {
-    enableMessages:
-      typeof src.enableMessages === 'boolean'
-        ? src.enableMessages
-        : base.enableMessages,
-    mutedPeerIds,
     muteAllUntil,
     autoCleanInterval: sanitizeAutoCleanInterval(
       src.autoCleanInterval,
@@ -308,7 +280,7 @@ function createBaselineV2Announcement(): OfficialAnnouncement {
     features: [
       'Suporte à resolução 2K (2560 × 1440) com codificação adaptativa',
       'Mini Black compacto e sistema completo de atalhos personalizáveis',
-      'Perfis personalizados em alta resolução até 4K, amigos e chat privado',
+      'Perfis personalizados em alta resolução até 4K e lista de amigos com presença em tempo real',
     ],
     improvements: [
       'Black Boost inteligente com proteção automática de áudio',
@@ -354,7 +326,6 @@ const MAX_SESSIONS_PER_USER = 25;
 export class AccountStore {
   private readonly baseDir: string;
   private readonly storePath: string;
-  private readonly messagesPath: string;
   private readonly notificationsPath: string;
   private readonly announcementsPath: string;
   private readonly adminPath: string;
@@ -365,7 +336,6 @@ export class AccountStore {
   private userIdByEmail = new Map<string, string>();
   private userIdByUsername = new Map<string, string>();
   private friendRequests: StoredFriendRequest[] = [];
-  private messages: DirectMessage[] = [];
   private notificationsByUser = new Map<string, UserNotification[]>();
   private announcements: OfficialAnnouncement[] = [];
   private adminClaim: AdminClaimFileShape | null = null;
@@ -383,7 +353,6 @@ export class AccountStore {
     this.baseDir = resolvedBase;
 
     const candidateStore = path.resolve(resolvedBase, 'accounts.json');
-    const candidateMsgs = path.resolve(resolvedBase, 'messages.json');
     const candidateNotifs = path.resolve(resolvedBase, 'notifications.json');
     const candidateAnn = path.resolve(resolvedBase, 'announcements.json');
     const candidateAdmin = path.resolve(resolvedBase, 'admin.json');
@@ -391,7 +360,6 @@ export class AccountStore {
     const candidateMedia = path.resolve(resolvedBase, 'media');
     if (
       !candidateStore.startsWith(resolvedBase + path.sep) ||
-      !candidateMsgs.startsWith(resolvedBase + path.sep) ||
       !candidateNotifs.startsWith(resolvedBase + path.sep) ||
       !candidateAnn.startsWith(resolvedBase + path.sep) ||
       !candidateAdmin.startsWith(resolvedBase + path.sep) ||
@@ -401,7 +369,6 @@ export class AccountStore {
       throw new Error('Invalid accounts store path.');
     }
     this.storePath = candidateStore;
-    this.messagesPath = candidateMsgs;
     this.notificationsPath = candidateNotifs;
     this.announcementsPath = candidateAnn;
     this.adminPath = candidateAdmin;
@@ -418,7 +385,6 @@ export class AccountStore {
       : crypto.randomBytes(32);
 
     this.loadFromDisk();
-    this.loadMessagesFromDisk();
     this.loadNotificationsFromDisk();
     this.loadAnnouncementsFromDisk();
     this.loadAdminClaimFromDisk();
@@ -485,7 +451,6 @@ export class AccountStore {
       createdAt: record.createdAt,
       preferences: record.preferences,
       profileCustomization: record.profileCustomization,
-      chatCustomization: record.chatCustomization,
       privacy: record.privacy,
       playerSettings: record.playerSettings,
     };
@@ -596,10 +561,6 @@ export class AccountStore {
             u.profileCustomization,
             DEFAULT_PROFILE_CUSTOMIZATION,
           ),
-          chatCustomization: migrateChatCustomization(
-            u.chatCustomization,
-            DEFAULT_CHAT_CUSTOMIZATION,
-          ),
           privacy: sanitizeProfilePrivacy(u.privacy, DEFAULT_PROFILE_PRIVACY),
           playerSettings: u.playerSettings
             ? sanitizePlayerSettingsPayload(u.playerSettings)
@@ -646,29 +607,6 @@ export class AccountStore {
     }
   }
 
-  private loadMessagesFromDisk(): void {
-    try {
-      if (!fs.existsSync(this.messagesPath)) return;
-      const raw = fs.readFileSync(this.messagesPath, 'utf8');
-      if (!raw.trim()) return;
-      const parsed = JSON.parse(raw) as Partial<MessagesFileShape>;
-      if (!Array.isArray(parsed.messages)) return;
-      this.messages = parsed.messages.filter(
-        (m): m is DirectMessage =>
-          Boolean(
-            m &&
-              typeof m.id === 'string' &&
-              typeof m.fromUserId === 'string' &&
-              typeof m.toUserId === 'string' &&
-              typeof m.text === 'string' &&
-              typeof m.createdAt === 'number',
-          ),
-      );
-    } catch {
-      this.messages = [];
-    }
-  }
-
   private loadNotificationsFromDisk(): void {
     try {
       if (!fs.existsSync(this.notificationsPath)) return;
@@ -682,7 +620,13 @@ export class AccountStore {
           uid,
           list.filter(
             (n): n is UserNotification =>
-              Boolean(n && typeof n.id === 'string' && typeof n.title === 'string'),
+              Boolean(
+                n &&
+                  typeof n.id === 'string' &&
+                  typeof n.title === 'string' &&
+                  (n.type as string) !== 'message' &&
+                  (n.actionType as string | undefined) !== 'chat',
+              ),
           ),
         );
       }
@@ -850,17 +794,6 @@ export class AccountStore {
     const tempPath = `${this.storePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), 'utf8');
     fs.renameSync(tempPath, this.storePath);
-  }
-
-  private persistMessagesToDisk(): void {
-    fs.mkdirSync(this.baseDir, { recursive: true });
-    const payload: MessagesFileShape = {
-      version: 1,
-      messages: this.messages.slice(-5000),
-    };
-    const tempPath = `${this.messagesPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), 'utf8');
-    fs.renameSync(tempPath, this.messagesPath);
   }
 
   private persistNotificationsToDisk(): void {
@@ -1049,10 +982,6 @@ export class AccountStore {
       lastSeenAt: now,
       preferences,
       profileCustomization: { ...DEFAULT_PROFILE_CUSTOMIZATION },
-      chatCustomization: {
-        ...DEFAULT_CHAT_CUSTOMIZATION,
-        perFriendOverrides: {},
-      },
       privacy: { ...DEFAULT_PROFILE_PRIVACY },
       friends: [],
     };
@@ -1140,22 +1069,6 @@ export class AccountStore {
     );
   }
 
-  private collectChatBackgroundUrls(cfg: ChatCustomizationConfig): Set<string> {
-    const urls = new Set<string>();
-    if (cfg.backgroundImageUrl && cfg.backgroundImageUrl.startsWith('/api/media/')) {
-      urls.add(cfg.backgroundImageUrl);
-    }
-    for (const override of Object.values(cfg.perFriendOverrides || {})) {
-      if (
-        override?.backgroundImageUrl &&
-        override.backgroundImageUrl.startsWith('/api/media/')
-      ) {
-        urls.add(override.backgroundImageUrl);
-      }
-    }
-    return urls;
-  }
-
   updateProfile(
     userId: string,
     input: {
@@ -1165,7 +1078,6 @@ export class AccountStore {
       bannerUrl?: unknown;
       presenceStatus?: unknown;
       profileCustomization?: unknown;
-      chatCustomization?: unknown;
       privacy?: unknown;
     },
   ): PublicUser {
@@ -1241,20 +1153,6 @@ export class AccountStore {
       );
     }
 
-    if (input.chatCustomization !== undefined) {
-      const prevUrls = this.collectChatBackgroundUrls(record.chatCustomization);
-      record.chatCustomization = sanitizeChatCustomization(
-        input.chatCustomization,
-        record.chatCustomization,
-      );
-      const nextUrls = this.collectChatBackgroundUrls(record.chatCustomization);
-      for (const oldUrl of prevUrls) {
-        if (!nextUrls.has(oldUrl)) {
-          this.removeOwnedMediaFile(oldUrl);
-        }
-      }
-    }
-
     if (input.privacy !== undefined) {
       record.privacy = sanitizeProfilePrivacy(input.privacy, record.privacy);
     }
@@ -1292,7 +1190,7 @@ export class AccountStore {
 
   saveProfileMediaBuffer(
     userId: string,
-    kind: 'avatar' | 'banner' | 'background' | 'chatbg',
+    kind: 'avatar' | 'banner' | 'background',
     buf: Buffer,
     declaredMime: string,
     options?: {
@@ -1364,8 +1262,6 @@ export class AccountStore {
         record.preferences.backgroundImageDataUrl = publicUrl;
         record.preferences.updatedAt = Date.now();
       }
-      // For 'chatbg', return url without mutating avatar/banner/app-background;
-      // caller persists it inside chatCustomization.
       record.lastSeenAt = Date.now();
       this.persistToDisk();
     }
@@ -1555,12 +1451,6 @@ export class AccountStore {
             DEFAULT_PROFILE_CUSTOMIZATION,
           )
         : { ...DEFAULT_PROFILE_CUSTOMIZATION },
-      chatCustomization: legacyMatch?.chatCustomization
-        ? migrateChatCustomization(
-            legacyMatch.chatCustomization,
-            DEFAULT_CHAT_CUSTOMIZATION,
-          )
-        : { ...DEFAULT_CHAT_CUSTOMIZATION, perFriendOverrides: {} },
       privacy: legacyMatch?.privacy ?? { ...DEFAULT_PROFILE_PRIVACY },
       playerSettings: legacyMatch?.playerSettings,
       friends: [],
@@ -1589,7 +1479,6 @@ export class AccountStore {
       const stamp = Date.now();
       const targetFiles = [
         this.storePath,
-        this.messagesPath,
         this.notificationsPath,
         this.announcementsPath,
         this.adminPath,
@@ -1635,19 +1524,6 @@ export class AccountStore {
   private buildLegacyExportPayload(record: StoredUserRecord) {
     this.createPreSupabaseBackup();
 
-    const perFriendChatBackgrounds: Record<
-      string,
-      { mime: string; base64: string }
-    > = {};
-    for (const [peerId, theme] of Object.entries(
-      record.chatCustomization.perFriendOverrides ?? {},
-    )) {
-      const blob = this.readLocalMediaAsBase64(theme?.backgroundImageUrl);
-      if (blob) {
-        perFriendChatBackgrounds[peerId] = blob;
-      }
-    }
-
     return {
       user: {
         legacyUserId: record.id,
@@ -1668,10 +1544,6 @@ export class AccountStore {
           record.profileCustomization,
           DEFAULT_PROFILE_CUSTOMIZATION,
         ),
-        chatCustomization: migrateChatCustomization(
-          record.chatCustomization,
-          DEFAULT_CHAT_CUSTOMIZATION,
-        ),
         privacy: sanitizeProfilePrivacy(
           record.privacy,
           DEFAULT_PROFILE_PRIVACY,
@@ -1685,10 +1557,6 @@ export class AccountStore {
         background: this.readLocalMediaAsBase64(
           record.preferences.backgroundImageDataUrl,
         ),
-        chatBackground: this.readLocalMediaAsBase64(
-          record.chatCustomization.backgroundImageUrl,
-        ),
-        perFriendChatBackgrounds,
       },
     };
   }
@@ -1755,23 +1623,11 @@ export class AccountStore {
       target.privacy.profileVisibility === 'everyone' ||
       (target.privacy.profileVisibility === 'friends' && isFriend);
 
-    const canMessage =
-      !isSelf &&
-      (target.privacy.allowDirectMessages === 'everyone' ||
-        (target.privacy.allowDirectMessages === 'friends' && isFriend));
-
     const pending = this.friendRequests.find(
       (r) =>
         (r.fromUserId === viewerId && r.toUserId === target.id) ||
         (r.fromUserId === target.id && r.toUserId === viewerId),
     );
-
-    const thread = this.messages.filter(
-      (m) =>
-        (m.fromUserId === viewerId && m.toUserId === target.id) ||
-        (m.fromUserId === target.id && m.toUserId === viewerId),
-    );
-    const lastMsg = thread.length > 0 ? thread[thread.length - 1] : null;
 
     const presenceStatus = this.computeEffectivePresence(target, viewerId);
     const isOnline = presenceStatus !== 'offline';
@@ -1799,9 +1655,6 @@ export class AccountStore {
           : null,
       requestId: isFriend ? null : pending?.id ?? null,
       canViewProfile,
-      canMessage,
-      lastMessageAt: lastMsg?.createdAt ?? null,
-      lastMessagePreview: lastMsg ? lastMsg.text.slice(0, 72) : null,
     };
   }
 
@@ -1823,7 +1676,11 @@ export class AccountStore {
       const f = this.usersById.get(fid);
       if (f) friends.push(this.buildFriendSummary(userId, f));
     }
-    friends.sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+    friends.sort((a, b) => {
+      const onlineDiff = Number(b.isOnline) - Number(a.isOnline);
+      if (onlineDiff !== 0) return onlineDiff;
+      return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+    });
 
     const incomingRequests: FriendRequestRecord[] = [];
     const outgoingRequests: FriendRequestRecord[] = [];
@@ -1955,7 +1812,7 @@ export class AccountStore {
           userId: fromUser.id,
           type: 'friend_accepted',
           title: `${toUser.name} aceitou seu pedido`,
-          description: `Vocês agora são amigos e já podem conversar pelo chat.`,
+          description: `Vocês agora são amigos e podem acompanhar transmissões juntos.`,
           actionType: 'friends',
           actionTargetId: toUser.id,
         });
@@ -1992,98 +1849,7 @@ export class AccountStore {
     return this.buildFriendSummary(viewerId, target);
   }
 
-  getChatMessages(userId: string, peerId: string): {
-    peer: FriendSummary;
-    messages: DirectMessage[];
-  } {
-    if (!this.usersById.has(userId)) {
-      throw new AccountAuthError('Sessão não autenticada.');
-    }
-    const peerRecord = this.usersById.get(peerId);
-    if (!peerRecord) {
-      throw new AccountValidationError('Conversa não encontrada.');
-    }
-    const peer = this.buildFriendSummary(userId, peerRecord);
-    const thread = this.messages
-      .filter(
-        (m) =>
-          (m.fromUserId === userId && m.toUserId === peerId) ||
-          (m.fromUserId === peerId && m.toUserId === userId),
-      )
-      .slice(-200);
-    return { peer, messages: thread };
-  }
-
-  sendChatMessage(
-    fromUserId: string,
-    toUserId: string,
-    rawText: unknown,
-  ): DirectMessage {
-    const sender = this.usersById.get(fromUserId);
-    const recipient = this.usersById.get(toUserId);
-    if (!sender || !recipient) {
-      throw new AccountValidationError('Destinatário não encontrado.');
-    }
-    if (sender.id === recipient.id) {
-      throw new AccountValidationError('Não é possível enviar mensagem para si mesmo.');
-    }
-    const isFriend = recipient.friends.includes(sender.id);
-    if (
-      recipient.privacy.allowDirectMessages === 'nobody' ||
-      (recipient.privacy.allowDirectMessages === 'friends' && !isFriend)
-    ) {
-      throw new AccountPermissionError(
-        'As configurações de privacidade deste usuário permitem mensagens apenas de amigos.',
-      );
-    }
-
-    const text =
-      typeof rawText === 'string' ? rawText.trim().slice(0, 1000) : '';
-    if (!text) {
-      throw new AccountValidationError('Digite uma mensagem antes de enviar.');
-    }
-
-    const msg: DirectMessage = {
-      id: `msg-${crypto.randomUUID().slice(0, 12)}`,
-      fromUserId,
-      toUserId,
-      text,
-      createdAt: Date.now(),
-    };
-    this.messages.push(msg);
-    this.persistMessagesToDisk();
-
-    if (!this.isMessageNotificationSilenced(recipient.id, sender.id)) {
-      this.createNotification({
-        userId: recipient.id,
-        type: 'message',
-        title: `Mensagem de ${sender.name}`,
-        description: text.slice(0, 120),
-        actionType: 'chat',
-        actionTargetId: sender.id,
-      });
-    }
-
-    return msg;
-  }
-
   // --- Notifications & Silencing ---
-
-  isMessageNotificationSilenced(
-    recipientId: string,
-    senderId: string,
-    now = Date.now(),
-  ): boolean {
-    const record = this.usersById.get(recipientId);
-    if (!record) return true;
-    const settings = record.notificationSettings;
-    if (!settings.enableMessages) return true;
-    if (settings.muteAllUntil !== null && settings.muteAllUntil > now) {
-      return true;
-    }
-    if (settings.mutedPeerIds.includes(senderId)) return true;
-    return false;
-  }
 
   getLatestNotificationForUser(userId: string): UserNotification | null {
     const list = this.notificationsByUser.get(userId);

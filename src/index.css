@@ -3964,8 +3964,8 @@ html[data-bs-motion="off"] .bs-mascot-alert-eye-glow,
   }
 }
 
-/* Desktop Electron frameless window dragging: allow dragging from any free area
-   while strictly keeping interactive controls, scrollbars, and selectable text non-draggable. */
+/* Desktop Electron frameless window dragging: strictly applied ONLY to top title-bar
+   drag strips while guaranteeing all buttons, controls, and content areas remain clickable. */
 .bs-window-drag {
   -webkit-app-region: drag;
   app-region: drag;
@@ -3979,12 +3979,12 @@ html[data-bs-motion="off"] .bs-mascot-alert-eye-glow,
 .bs-window-drag label,
 .bs-window-drag [role="button"],
 .bs-window-drag [role="tab"],
+.bs-window-drag [role="tablist"],
 .bs-window-drag [role="slider"],
 .bs-window-drag [role="listbox"],
 .bs-window-drag [role="option"],
 .bs-window-drag .select-text,
 .bs-no-drag {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
 }
-

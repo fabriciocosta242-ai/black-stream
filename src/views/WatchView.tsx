@@ -66,6 +66,10 @@ import {
 } from '../lib/miniBlackState';
 import { identifyPipelineBottleneck } from '../lib/desktopSmartQualityEngine';
 import {
+  computeDesktopEndToEndVideoMetrics,
+  computeDesktopReceiverTargetBufferMs,
+} from '../lib/desktopVideoPipeline';
+import {
   AdvancedViewerAdaptiveController,
   applyReceiverHardwareCodecPreference,
   applySyncPlayoutDelay,
@@ -90,6 +94,7 @@ import {
 } from '../lib/viewerOptimization';
 import {
   collectViewerAudioTelemetry,
+  isDesktopWindowsAudioEnhancedRuntime,
   type ViewerAudioPrevSnapshot,
   type ViewerAudioTelemetry,
 } from '../lib/audioOptimization';
@@ -183,6 +188,9 @@ interface ReceivedStats {
   decoderImplementation: string | null;
   layerLabel: string | null;
   decodeTimeMs: number | null;
+  jitterMs: number | null;
+  jitterBufferMs: number | null;
+  targetBufferMs: number | null;
 }
 
 const EMPTY_RECEIVED_STATS: ReceivedStats = {
@@ -202,6 +210,9 @@ const EMPTY_RECEIVED_STATS: ReceivedStats = {
   decoderImplementation: null,
   layerLabel: null,
   decodeTimeMs: null,
+  jitterMs: null,
+  jitterBufferMs: null,
+  targetBufferMs: null,
 };
 
 function formatBitrate(bps: number | null): string {
@@ -518,6 +529,7 @@ export function WatchView({
   const internalTelemetryRef = useRef<ViewerInternalTelemetry | null>(null);
   const viewerAudioPrevRef = useRef<ViewerAudioPrevSnapshot | null>(null);
   const viewerAudioStatsRef = useRef<ViewerAudioTelemetry | null>(null);
+  const desktopTargetBufferMsRef = useRef<number | null>(null);
   const rvfcFramesRef = useRef<number>(0);
   const stageSizeRef = useRef<{ width: number; height: number }>({
     width: 0,
@@ -2718,6 +2730,26 @@ export function WatchView({
             telemetry.decodedFps ??
             telemetry.receivedFps;
 
+          // Desktop Windows P2P low-latency adaptive jitter buffer (Parsec-inspired):
+          // dynamically keeps playout around 18-35 ms on healthy connections and expands
+          // smoothly under jitter/loss without breaking A/V sync.
+          if (isDesktopWindowsAudioEnhancedRuntime() && p2pSessionRef.current) {
+            const bufferDecision = computeDesktopReceiverTargetBufferMs({
+              jitterMs: telemetry.jitterMs,
+              lossRate: telemetry.lossRate,
+              freezeDelta: telemetry.freezeDelta,
+              fps: effectiveFps ?? getSourceMaxFps(streamInfoRef.current),
+              previousTargetMs: desktopTargetBufferMsRef.current,
+              preferUltraLowLatency: true,
+            });
+            desktopTargetBufferMsRef.current = bufferDecision.targetMs;
+            applySyncPlayoutDelay(
+              track,
+              aTrack,
+              bufferDecision.playoutDelaySeconds,
+            );
+          }
+
           const currentSourceMaxH = getSourceMaxHeight(
             streamInfoRef.current,
             videoPubRef.current,
@@ -2910,7 +2942,10 @@ export function WatchView({
               prev.decoderMode === telemetry.decoderMode &&
               prev.decoderImplementation === telemetry.decoderImplementation &&
               prev.layerLabel === nextLayerLabel &&
-              prev.decodeTimeMs === telemetry.decodeTimeMs
+              prev.decodeTimeMs === telemetry.decodeTimeMs &&
+              prev.jitterMs === telemetry.jitterMs &&
+              prev.jitterBufferMs === telemetry.jitterBufferMs &&
+              prev.targetBufferMs === desktopTargetBufferMsRef.current
             ) {
               return prev;
             }
@@ -2932,6 +2967,9 @@ export function WatchView({
               decoderImplementation: telemetry.decoderImplementation,
               layerLabel: nextLayerLabel,
               decodeTimeMs: telemetry.decodeTimeMs,
+              jitterMs: telemetry.jitterMs,
+              jitterBufferMs: telemetry.jitterBufferMs,
+              targetBufferMs: desktopTargetBufferMsRef.current,
             };
           });
         }
@@ -4371,16 +4409,28 @@ export function WatchView({
             </div>
 
             <div>
-              <span className="block text-[#71717A]">FPS efetivo</span>
+              <span className="block text-[#71717A]">FPS recebido / origem</span>
               <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
                 {receivedStats.fps !== null
                   ? `${receivedStats.fps} FPS`
                   : 'Indisponível'}
+                <span className="text-xs font-normal text-[#A1A1AA]">
+                  {' '}
+                  / alvo {selectedFpsLabel === 'Auto' ? `${sourceMaxFps} FPS` : selectedFpsLabel}
+                </span>
               </span>
               <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
-                Rec {receivedStats.receivedFps ?? 'Indisp.'} · Dec{' '}
-                {receivedStats.decodedFps ?? 'Indisp.'} · Exib{' '}
-                {receivedStats.renderedFps ?? 'Indisp.'}
+                Rec {receivedStats.receivedFps ?? '—'} · Dec{' '}
+                {receivedStats.decodedFps ?? '—'} · Exib{' '}
+                {receivedStats.renderedFps ?? '—'}
+                {streamInfo?.originDiagnostics?.captureFps !== null &&
+                streamInfo?.originDiagnostics?.captureFps !== undefined
+                  ? ` · Cap ${streamInfo.originDiagnostics.captureFps}`
+                  : ''}
+                {streamInfo?.originDiagnostics?.encodeFps !== null &&
+                streamInfo?.originDiagnostics?.encodeFps !== undefined
+                  ? ` · Enc ${streamInfo.originDiagnostics.encodeFps}`
+                  : ''}
               </span>
             </div>
 
@@ -4479,11 +4529,33 @@ export function WatchView({
             </div>
           </div>
 
-          {/* Desktop-only real pipeline bottleneck & Mini Tela telemetry */}
+          {/* Desktop-only real pipeline bottleneck, 6-stage FPS & end-to-end latency telemetry */}
           {Boolean(window.blackStreamDesktop) && (() => {
+            const requestedFpsVal =
+              typeof selectedFps === 'number' ? selectedFps : sourceMaxFps;
+            const e2eMetrics = computeDesktopEndToEndVideoMetrics({
+              requestedFps: requestedFpsVal,
+              capturedFps: streamInfo?.originDiagnostics?.captureFps ?? null,
+              encodedFps: streamInfo?.originDiagnostics?.encodeFps ?? null,
+              sentFps: streamInfo?.originDiagnostics?.sentFps ?? null,
+              receivedFps: receivedStats.receivedFps ?? null,
+              displayedFps: receivedStats.renderedFps ?? receivedStats.fps ?? null,
+              encodeTimeMs: streamInfo?.originDiagnostics?.encodeTimeMs ?? null,
+              rttMs: p2pTelemetry?.rttMs ?? null,
+              jitterMs: receivedStats.jitterMs ?? p2pTelemetry?.jitterMs ?? null,
+              jitterBufferMs:
+                receivedStats.jitterBufferMs ?? p2pTelemetry?.jitterBufferMs ?? null,
+              decodeTimeMs:
+                receivedStats.decodeTimeMs ?? p2pTelemetry?.decodeTimeMs ?? null,
+              packetLossRate: receivedStats.lossRate ?? p2pTelemetry?.packetLossRate ?? null,
+              qualityLimitationReason:
+                streamInfo?.originDiagnostics?.qualityLimitationReason ?? null,
+              encoderMode: streamInfo?.originDiagnostics?.encoderMode ?? 'unknown',
+              decoderMode: receivedStats.decoderMode,
+              droppedFrames: receivedStats.framesDroppedTotal ?? null,
+            });
             const bottleneck = identifyPipelineBottleneck({
-              configuredFps:
-                typeof selectedFps === 'number' ? selectedFps : sourceMaxFps,
+              configuredFps: requestedFpsVal,
               sourceHeight:
                 streamInfo?.originDiagnostics?.sourceHeight ?? sourceMaxHeight,
               captureFps: streamInfo?.originDiagnostics?.captureFps ?? null,
@@ -4503,22 +4575,77 @@ export function WatchView({
               miniBlackStats: miniBlackPipelineStats,
             });
             return (
-              <div className="pt-3 border-t border-white/[0.06] space-y-2 text-xs">
+              <div className="pt-3 border-t border-white/[0.06] space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold uppercase tracking-wider text-[#A1A1AA]">
-                    Diagnóstico de gargalo (Desktop real)
+                    Diagnóstico de Pipeline & Latência (Desktop real)
                   </span>
                   <span
                     className={`font-mono-tabular text-[11px] font-semibold ${
+                      e2eMetrics.bottleneckStage === 'optimal' &&
                       bottleneck.stage === 'none'
                         ? 'text-emerald-400'
                         : 'text-[#FCA5A5]'
                     }`}
                   >
-                    {bottleneck.label}
+                    {e2eMetrics.bottleneckStage !== 'optimal'
+                      ? e2eMetrics.bottleneckLabel
+                      : bottleneck.label}
                   </span>
                 </div>
-                <p className="text-[11px] text-[#A1A1AA]">{bottleneck.detail}</p>
+                <p className="text-[11px] text-[#A1A1AA]">
+                  {e2eMetrics.bottleneckStage !== 'optimal'
+                    ? e2eMetrics.bottleneckDetail
+                    : bottleneck.detail}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono-tabular text-[11px]">
+                  <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-2.5 py-2 space-y-0.5">
+                    <span className="text-[10px] text-[#71717A] block">
+                      Cadeia de FPS (Alvo → Cap → Enc → Env → Rec → Exib)
+                    </span>
+                    <span className="text-[#E4E4E7] font-semibold">
+                      {e2eMetrics.requestedFps} → {e2eMetrics.capturedFps ?? '—'} →{' '}
+                      {e2eMetrics.encodedFps ?? '—'} → {e2eMetrics.sentFps ?? '—'} →{' '}
+                      {e2eMetrics.receivedFps ?? '—'} → {e2eMetrics.displayedFps ?? '—'}
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-2.5 py-2 space-y-0.5">
+                    <span className="text-[10px] text-[#71717A] block">
+                      Tempos (Cap / Enc / JB / Dec)
+                    </span>
+                    <span className="text-[#E4E4E7] font-semibold">
+                      {e2eMetrics.captureIntervalMs !== null
+                        ? `${e2eMetrics.captureIntervalMs.toFixed(1).replace('.', ',')}ms`
+                        : '—'}{' '}
+                      /{' '}
+                      {e2eMetrics.encodeTimeMs !== null
+                        ? `${e2eMetrics.encodeTimeMs.toFixed(1).replace('.', ',')}ms`
+                        : '—'}{' '}
+                      /{' '}
+                      {e2eMetrics.jitterBufferMs !== null
+                        ? `${Math.round(e2eMetrics.jitterBufferMs)}ms`
+                        : '—'}{' '}
+                      /{' '}
+                      {e2eMetrics.decodeTimeMs !== null
+                        ? `${e2eMetrics.decodeTimeMs.toFixed(1).replace('.', ',')}ms`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-2.5 py-2 space-y-0.5">
+                    <span className="text-[10px] text-[#71717A] block">
+                      Latência Est. Vídeo · RTT · Buffer Alvo
+                    </span>
+                    <span className="text-[#E4E4E7] font-semibold">
+                      {e2eMetrics.totalVideoLatencyMs !== null
+                        ? `~${Math.round(e2eMetrics.totalVideoLatencyMs)} ms`
+                        : '—'}{' '}
+                      · RTT {p2pTelemetry?.rttMs !== null && p2pTelemetry?.rttMs !== undefined ? `${p2pTelemetry.rttMs} ms` : '—'}
+                      {receivedStats.targetBufferMs !== null
+                        ? ` · Alvo ${receivedStats.targetBufferMs} ms`
+                        : ''}
+                    </span>
+                  </div>
+                </div>
                 {miniBlackPipelineStats && (
                   <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-3 py-2 flex flex-wrap items-center justify-between gap-2 font-mono-tabular text-[11px] text-[#D4D4D8]">
                     <span>

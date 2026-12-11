@@ -119,6 +119,8 @@ export interface LiveEncoderDiagnostics {
   activeLayerRids: string[];
   qpDelta?: number | null;
   framesEncodedDelta?: number | null;
+  packetSendDelayMs?: number | null;
+  keyFramesEncoded?: number | null;
   powerEfficientEncoder?: boolean | null;
 }
 
@@ -127,6 +129,7 @@ export interface StatsPrevSnapshot {
   framesEncoded: number | null;
   framesSent: number | null;
   totalEncodeTime: number | null;
+  totalPacketSendDelay?: number | null;
   qpSum?: number | null;
   packetsSent: number;
   packetsLost: number;
@@ -1594,6 +1597,8 @@ export async function readLiveEncoderDiagnostics(
       framesSent?: number;
       framesDropped?: number;
       totalEncodeTime?: number;
+      totalPacketSendDelay?: number;
+      keyFramesEncoded?: number;
       qpSum?: number;
       packetsSent?: number;
       remoteId?: string;
@@ -1656,6 +1661,8 @@ export async function readLiveEncoderDiagnostics(
         framesSent?: number;
         framesDropped?: number;
         totalEncodeTime?: number;
+        totalPacketSendDelay?: number;
+        keyFramesEncoded?: number;
         qpSum?: number;
         packetsSent?: number;
         remoteId?: string;
@@ -1788,10 +1795,21 @@ export async function readLiveEncoderDiagnostics(
       : null;
   let sentFps: number | null = null;
   let encodeTimeMs: number | null = null;
+  let packetSendDelayMs: number | null = null;
   let qpDelta: number | null = null;
   let framesEncodedDelta: number | null = null;
   let packetLossRate: number | null = null;
   let qualityLimitationDurationsDelta: QualityLimitationDurations | null = null;
+  const totalPacketSendDelay =
+    typeof primary.totalPacketSendDelay === 'number' &&
+    Number.isFinite(primary.totalPacketSendDelay)
+      ? primary.totalPacketSendDelay
+      : null;
+  const keyFramesEncoded =
+    typeof primary.keyFramesEncoded === 'number' &&
+    Number.isFinite(primary.keyFramesEncoded)
+      ? primary.keyFramesEncoded
+      : null;
 
   if (prevSnapshot && primary.timestamp > prevSnapshot.timestamp) {
     const dtSec = (primary.timestamp - prevSnapshot.timestamp) / 1000;
@@ -1800,6 +1818,18 @@ export async function readLiveEncoderDiagnostics(
         bitrateBps = Math.round(
           ((totalBytesSent - prevSnapshot.bytesSent) * 8) / dtSec,
         );
+      }
+      if (
+        totalPacketSendDelay !== null &&
+        typeof prevSnapshot.totalPacketSendDelay === 'number' &&
+        totalPacketSendDelay >= prevSnapshot.totalPacketSendDelay
+      ) {
+        const dPkts = Math.max(0, totalPacketsSent - prevSnapshot.packetsSent);
+        if (dPkts > 0) {
+          packetSendDelayMs = Number(
+            (((totalPacketSendDelay - prevSnapshot.totalPacketSendDelay) / dPkts) * 1000).toFixed(1),
+          );
+        }
       }
       if (
         framesEncoded !== null &&
@@ -1987,6 +2017,8 @@ export async function readLiveEncoderDiagnostics(
       activeLayerRids,
       qpDelta,
       framesEncodedDelta,
+      packetSendDelayMs,
+      keyFramesEncoded,
       powerEfficientEncoder:
         typeof primary.powerEfficientEncoder === 'boolean'
           ? primary.powerEfficientEncoder
@@ -1997,6 +2029,7 @@ export async function readLiveEncoderDiagnostics(
       framesEncoded,
       framesSent,
       totalEncodeTime,
+      totalPacketSendDelay,
       qpSum,
       packetsSent: totalPacketsSent,
       packetsLost: totalPacketsLost,

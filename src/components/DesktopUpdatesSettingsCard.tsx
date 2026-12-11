@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   RefreshCw,
   RotateCw,
   ShieldCheck,
@@ -22,6 +23,7 @@ export function DesktopUpdatesSettingsCard() {
     downloadUpdate,
     deferUpdate,
     installAndRestart,
+    openManualDownload,
   } = useDesktopUpdater();
 
   if (!isAvailable || !state) {
@@ -77,6 +79,18 @@ export function DesktopUpdatesSettingsCard() {
             >
               <RotateCw className="w-3.5 h-3.5" />
               Instalar e reiniciar
+            </button>
+          )}
+
+          {(isAvailableUpdate || state.status === 'error') && state.manualDownloadUrl && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void openManualDownload()}
+              className="min-h-[34px] px-3 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              Baixar manualmente
             </button>
           )}
         </div>
@@ -199,7 +213,7 @@ export function DesktopUpdatesSettingsCard() {
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
           <span>
-            Integridade SHA-512 verificada. Conta, sessão, perfil e configurações são preservados.
+            Integridade SHA-512 / SHA-256 verificada. Conta, sessão, perfil e configurações são preservados.
           </span>
         </span>
         {state.lastCheckedAt && (

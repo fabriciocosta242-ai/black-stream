@@ -301,6 +301,9 @@ function createWindowsAudioMixerEngine(options = {}) {
   let availableApps = [];
   let sequence = 0;
   let mixTimer = null;
+  let lastIncomingPcmAt = 0;
+  let lastPartialFlushAt = 0;
+  let pendingDeviceReconnect = false;
 
   // Map<appKey, { appKey, pid, pids, processName, displayName, enabled, muted, volume, status, peakLevel }>
   const mixerApps = new Map();
@@ -410,11 +413,63 @@ function createWindowsAudioMixerEngine(options = {}) {
     }
   }
 
+  function getMaxActiveQueueFloats() {
+    let maxLen = 0;
+    for (const rec of activeCaptures.values()) {
+      if (rec.queue.length > maxLen) {
+        maxLen = rec.queue.length;
+      }
+    }
+    return maxLen;
+  }
+
+  function drainReadyMixFrames(nowMs = Date.now()) {
+    if (mode === 'muted' || activeCaptures.size === 0) {
+      return [];
+    }
+
+    // On Windows, default Node timer resolution (~15.6 ms) causes setInterval(20)
+    // to fire every ~31.25 ms. Draining all complete 20 ms frames currently queued
+    // keeps output locked 1:1 to the real 48 kHz WASAPI clock with zero drift,
+    // zero queue overflow drops, and zero silence gaps.
+    const MAX_FRAMES_PER_TICK = 4;
+    const emitted = [];
+    let drainedCount = 0;
+
+    while (
+      drainedCount < MAX_FRAMES_PER_TICK &&
+      getMaxActiveQueueFloats() >= FRAME_FLOATS_20MS
+    ) {
+      const pkt = flushMixTick();
+      drainedCount += 1;
+      if (pkt) {
+        emitted.push(pkt);
+      }
+    }
+
+    // Flush trailing partial samples (<20 ms) when source stops producing audio
+    // so short sound effects are never stranded in the queue.
+    if (
+      drainedCount === 0 &&
+      getMaxActiveQueueFloats() > 0 &&
+      nowMs - lastIncomingPcmAt >= 20 &&
+      nowMs - lastPartialFlushAt >= 20
+    ) {
+      lastPartialFlushAt = nowMs;
+      const pkt = flushMixTick();
+      if (pkt) {
+        emitted.push(pkt);
+      }
+    }
+
+    return emitted;
+  }
+
   function startMixLoop() {
     if (mixTimer) return;
     mixTimer = setInterval(() => {
-      flushMixTick();
-    }, 20);
+      drainReadyMixFrames();
+    }, 10);
     if (typeof mixTimer.unref === 'function') {
       mixTimer.unref();
     }
@@ -454,10 +509,11 @@ function createWindowsAudioMixerEngine(options = {}) {
     if (rec.queue.length > MAX_SOURCE_QUEUE_FLOATS) {
       rec.queue.splice(0, rec.queue.length - MAX_SOURCE_QUEUE_FLOATS);
     }
+    lastIncomingPcmAt = Date.now();
     rec.framesReceived += normalized.length / 2;
     rec.peakLevel = Math.min(1, peak);
     if (peak > 0.001) {
-      rec.lastAudioAt = Date.now();
+      rec.lastAudioAt = lastIncomingPcmAt;
     }
 
     const appEntry = mixerApps.get(rec.appKey);
@@ -491,6 +547,7 @@ function createWindowsAudioMixerEngine(options = {}) {
 
     if (eventType === 'device-invalidated') {
       stopCaptureByPid(pid);
+      pendingDeviceReconnect = true;
       if (appKey && mixerApps.has(appKey)) {
         const entry = mixerApps.get(appKey);
         entry.status = 'reconnecting';
@@ -1035,26 +1092,33 @@ function createWindowsAudioMixerEngine(options = {}) {
   function refreshSessionsAndReconcile() {
     const current = listAudioApps();
 
-    // Auto-reattach Mode A target if it restarted with a new PID
+    // Auto-reattach Mode A target if it restarted with a new PID or after a Windows audio device change
     if (mode === 'app-exclusive' && targetApp && activeCaptures.size === 0) {
       const respawned = current.find(
         (a) =>
           a.appKey === targetApp.appKey ||
           a.processName === targetApp.processName,
       );
-      if (respawned && respawned.pid !== selfPid) {
-        targetApp.pid = respawned.pid;
+      const retryPid =
+        respawned && respawned.pid !== selfPid
+          ? respawned.pid
+          : pendingDeviceReconnect && targetApp.pid && targetApp.pid !== selfPid
+            ? targetApp.pid
+            : null;
+      if (retryPid) {
+        targetApp.pid = retryPid;
         const entry = mixerApps.get(targetApp.appKey);
         if (entry) {
-          entry.pid = respawned.pid;
-          entry.pids = [...respawned.pids];
+          entry.pid = retryPid;
+          entry.pids = respawned ? [...respawned.pids] : [retryPid];
         }
         const cap = ensureCaptureForPid(
-          respawned.pid,
+          retryPid,
           targetApp.appKey,
           targetApp.displayName,
         );
         if (cap.ok) {
+          pendingDeviceReconnect = false;
           status = 'active';
           errorCode = null;
           notice = null;
@@ -1108,6 +1172,7 @@ function createWindowsAudioMixerEngine(options = {}) {
     refreshSessionsAndReconcile,
     stopSession,
     flushMixTick,
+    drainReadyMixFrames,
     getState: buildSnapshot,
   };
 }

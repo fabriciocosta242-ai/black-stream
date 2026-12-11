@@ -1,6 +1,5 @@
 import type {
   AuthResponse,
-  DirectMessage,
   FriendsSnapshot,
   FriendSummary,
   LoginRequest,
@@ -26,10 +25,8 @@ import {
   supabaseCompleteDesktopOAuthPayload,
   supabaseCompleteOAuthCallbackFromUrl,
   supabaseDeleteProfileMedia,
-  supabaseFetchChatMessages,
   supabaseFetchCurrentUser,
   supabaseFetchFriendsSnapshot,
-  supabaseFetchPeerSummaryFast,
   supabaseFetchUserPublicProfile,
   supabaseLoginAccount,
   supabaseLogoutAccount,
@@ -42,7 +39,6 @@ import {
   supabaseSaveProfileBannerPreset,
   supabaseSaveUploadedMediaRef,
   supabaseSearchUsers,
-  supabaseSendChatMessage,
   supabaseSendFriendRequest,
   supabaseSignInWithGoogle,
   supabaseUpdatePassword,
@@ -432,7 +428,7 @@ export async function uploadProfileMedia(payload: {
 }
 
 async function uploadSingleMediaBlob(params: {
-  kind: 'avatar' | 'banner' | 'background' | 'chatbg';
+  kind: 'avatar' | 'banner' | 'background';
   role: 'full' | 'medium' | 'thumb' | 'original';
   blob: Blob;
   baseFilename?: string;
@@ -466,7 +462,7 @@ async function uploadSingleMediaBlob(params: {
 }
 
 export async function uploadMediaVariants(params: {
-  kind: 'avatar' | 'banner' | 'background' | 'chatbg';
+  kind: 'avatar' | 'banner' | 'background';
   fullBlob: Blob;
   originalBlob?: Blob | null;
   mediumBlob?: Blob | null;
@@ -711,60 +707,6 @@ export async function fetchUserPublicProfile(
   }
   const data = (await res.json()) as { profile: FriendSummary };
   return data.profile;
-}
-
-export async function fetchChatMessages(
-  peerId: string,
-  options?: { skipPeer?: boolean },
-): Promise<{
-  peer: FriendSummary | null;
-  messages: DirectMessage[];
-}> {
-  if (isSupabaseConfigured()) {
-    if (options?.skipPeer) {
-      const messages = await supabaseFetchChatMessages(peerId);
-      return { peer: null, messages };
-    }
-    const [peer, messages] = await Promise.all([
-      supabaseFetchPeerSummaryFast(peerId),
-      supabaseFetchChatMessages(peerId),
-    ]);
-    return { peer, messages };
-  }
-  const res = await apiFetch(`/api/chat/${encodeURIComponent(peerId)}`, {
-    credentials: 'include',
-  });
-  if (!res.ok) {
-    throw new Error(
-      await parseErrorMessage(res, 'Erro ao carregar mensagens.'),
-    );
-  }
-  return (await res.json()) as {
-    peer: FriendSummary;
-    messages: DirectMessage[];
-  };
-}
-
-export async function sendChatMessage(
-  peerId: string,
-  text: string,
-): Promise<DirectMessage> {
-  if (isSupabaseConfigured()) {
-    return supabaseSendChatMessage(peerId, text);
-  }
-  const res = await apiFetch(`/api/chat/${encodeURIComponent(peerId)}`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ text }),
-  });
-  if (!res.ok) {
-    throw new Error(
-      await parseErrorMessage(res, 'Não foi possível enviar a mensagem.'),
-    );
-  }
-  const data = (await res.json()) as { message: DirectMessage };
-  return data.message;
 }
 
 export async function saveAccountPreferences(

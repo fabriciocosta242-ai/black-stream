@@ -909,19 +909,40 @@ export async function applyVideoCaptureConstraints(
     preMeta.settingsHeight !== null &&
     preMeta.settingsHeight > targetPreset.height;
 
+  const isDesktop = isElectronDesktopEnvironment();
+  const desktopMinFps = fps >= 60 ? 30 : Math.min(24, fps);
+
   // Apply frameRate constraints by default, and only cap width/height when the
   // captured surface strictly exceeds the selected preset (e.g. 1440p/4K monitor
   // broadcasting at 1080p) so LiveKit announces accurate SFU layer heights while
   // never forcing upscaling or window down-throttling on <=1080p sources.
+  // On Windows Desktop Electron, include a safe min frameRate floor first so WGC
+  // sustains smooth 60/90/120 FPS pacing instead of settling at ~17 FPS.
   const candidateConstraints: Array<
     MediaTrackConstraints & Record<string, unknown>
   > = [
+    ...(isDesktop && captureExceedsPreset
+      ? [
+          {
+            width: { max: targetPreset.width },
+            height: { max: targetPreset.height },
+            frameRate: { ideal: fps, min: desktopMinFps },
+          },
+        ]
+      : []),
     ...(captureExceedsPreset
       ? [
           {
             width: { max: targetPreset.width },
             height: { max: targetPreset.height },
             frameRate: { ideal: fps },
+          },
+        ]
+      : []),
+    ...(isDesktop
+      ? [
+          {
+            frameRate: { ideal: fps, min: desktopMinFps },
           },
         ]
       : []),

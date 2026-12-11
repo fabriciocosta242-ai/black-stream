@@ -2,14 +2,16 @@
  * BLACK STREAM Desktop — Native Windows DXGI / D3D11 / Media Foundation Video Probe (N-API)
  *
  * Independent, optional C++17 native module for Windows 10/11 (x64):
- *  - Enumerates real physical GPUs via DXGI 1.1+ (adapter name, PCI vendor/device ID,
- *    dedicated VRAM MB, software adapter filtering).
- *  - Verifies real D3D11 hardware device creation & highest supported feature level.
- *  - Queries exact physical display modes & refresh rates via DXGI outputs + EnumDisplaySettingsExW.
+ *  - Enumerates ALL real physical GPUs via DXGI 1.1+/1.4 (adapter index, name, PCI vendor/device ID,
+ *    adapter LUID, dedicated VRAM MB, live DXGI VRAM usage/budget via IDXGIAdapter3, software filtering).
+ *  - Verifies real D3D11 hardware device creation & highest supported feature level PER adapter
+ *    (so hybrid Intel iGPU + NVIDIA/AMD dGPU machines report accurate D3D11 capabilities for every GPU).
+ *  - Maps physical display outputs & refresh rates to their exact owning DXGI adapter
+ *    (enabling honest identification of which GPU is used for capture).
  *  - Queries Windows Media Foundation Hardware MFTs (MFTEnumEx + MFT_ENUM_FLAG_HARDWARE)
- *    for H.264, HEVC (H.265), AV1, and VP9 encoders and decoders so BLACK STREAM knows
- *    with driver-level certainty whether AMD AMF/VCN, NVIDIA NVENC, or Intel Quick Sync
- *    hardware acceleration is genuinely active on the host PC.
+ *    for H.264, HEVC (H.265), AV1, and VP9 encoders and decoders, including vendor hints
+ *    so BLACK STREAM knows with driver-level certainty which GPUs expose NVIDIA NVENC,
+ *    AMD AMF/VCN, or Intel Quick Sync hardware encoders/decoders.
  *
  * Strictly read-only hardware probing with RAII COM cleanup and full JS fallback when absent.
  */
@@ -27,6 +29,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -90,6 +93,36 @@ std::string WideToUtf8(const wchar_t* wide) {
   return out;
 }
 
+std::string ToLowerAscii(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return value;
+}
+
+std::string InferMftVendorFromText(const std::string& friendlyName, const std::string& hardwareUrl) {
+  const std::string lower = ToLowerAscii(friendlyName + " " + hardwareUrl);
+  if (lower.find("nvidia") != std::string::npos ||
+      lower.find("nvenc") != std::string::npos ||
+      lower.find("ven_10de") != std::string::npos) {
+    return "nvidia";
+  }
+  if (lower.find("amd") != std::string::npos ||
+      lower.find("radeon") != std::string::npos ||
+      lower.find("amf") != std::string::npos ||
+      lower.find("ven_1002") != std::string::npos) {
+    return "amd";
+  }
+  if (lower.find("intel") != std::string::npos ||
+      lower.find("quick sync") != std::string::npos ||
+      lower.find("quicksync") != std::string::npos ||
+      lower.find("qsv") != std::string::npos ||
+      lower.find("ven_8086") != std::string::npos) {
+    return "intel";
+  }
+  return "unknown";
+}
+
 std::string FeatureLevelToString(D3D_FEATURE_LEVEL level) {
   switch (level) {
     case D3D_FEATURE_LEVEL_12_1:
@@ -113,6 +146,7 @@ struct MftProbeResult {
   bool available = false;
   uint32_t count = 0;
   std::vector<std::string> names;
+  std::vector<std::string> vendors;
 };
 
 MftProbeResult ProbeHardwareMfts(const GUID& category, const GUID& videoSubtype, bool isEncoder) {
@@ -146,17 +180,36 @@ MftProbeResult ProbeHardwareMfts(const GUID& category, const GUID& videoSubtype,
 
   for (UINT32 i = 0; i < count; ++i) {
     if (!activates[i]) continue;
+    std::string friendlyUtf8;
+    std::string urlUtf8;
+
     LPWSTR friendlyName = nullptr;
     UINT32 friendlyLen = 0;
     if (SUCCEEDED(activates[i]->GetAllocatedString(
             MFT_FRIENDLY_NAME_Attribute, &friendlyName, &friendlyLen)) &&
         friendlyName) {
-      std::string utf8 = WideToUtf8(friendlyName);
-      if (!utf8.empty()) {
-        result.names.push_back(std::move(utf8));
+      friendlyUtf8 = WideToUtf8(friendlyName);
+      if (!friendlyUtf8.empty()) {
+        result.names.push_back(friendlyUtf8);
       }
       CoTaskMemFree(friendlyName);
     }
+
+    LPWSTR hwUrl = nullptr;
+    UINT32 hwUrlLen = 0;
+    if (SUCCEEDED(activates[i]->GetAllocatedString(
+            MFT_ENUM_HARDWARE_URL_Attribute, &hwUrl, &hwUrlLen)) &&
+        hwUrl) {
+      urlUtf8 = WideToUtf8(hwUrl);
+      CoTaskMemFree(hwUrl);
+    }
+
+    std::string vendor = InferMftVendorFromText(friendlyUtf8, urlUtf8);
+    if (vendor != "unknown" &&
+        std::find(result.vendors.begin(), result.vendors.end(), vendor) == result.vendors.end()) {
+      result.vendors.push_back(std::move(vendor));
+    }
+
     activates[i]->Release();
   }
   CoTaskMemFree(activates);
@@ -172,6 +225,12 @@ Napi::Object MftProbeToJs(Napi::Env env, const MftProbeResult& probe) {
     names.Set(static_cast<uint32_t>(i), Napi::String::New(env, probe.names[i]));
   }
   obj.Set("names", names);
+
+  Napi::Array vendors = Napi::Array::New(env, probe.vendors.size());
+  for (size_t i = 0; i < probe.vendors.size(); ++i) {
+    vendors.Set(static_cast<uint32_t>(i), Napi::String::New(env, probe.vendors[i]));
+  }
+  obj.Set("vendors", vendors);
   return obj;
 }
 
@@ -213,17 +272,38 @@ Napi::Value ProbeHardwareVideoCapabilities(const Napi::CallbackInfo& info) {
           static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
       const uint64_t sharedMb =
           static_cast<uint64_t>(desc.SharedSystemMemory) / (1024ULL * 1024ULL);
+      const std::string adapterName = WideToUtf8(desc.Description);
 
       Napi::Object aObj = Napi::Object::New(env);
-      aObj.Set("name", Napi::String::New(env, WideToUtf8(desc.Description)));
+      aObj.Set("adapterIndex", Napi::Number::New(env, idx));
+      aObj.Set("name", Napi::String::New(env, adapterName));
       aObj.Set("vendorId", Napi::Number::New(env, desc.VendorId));
       aObj.Set("deviceId", Napi::Number::New(env, desc.DeviceId));
+      aObj.Set("luidHigh", Napi::Number::New(env, static_cast<double>(desc.AdapterLuid.HighPart)));
+      aObj.Set("luidLow", Napi::Number::New(env, static_cast<double>(desc.AdapterLuid.LowPart)));
       aObj.Set("dedicatedVideoMemoryMb", Napi::Number::New(env, static_cast<double>(dedicatedMb)));
       aObj.Set("sharedSystemMemoryMb", Napi::Number::New(env, static_cast<double>(sharedMb)));
       aObj.Set("isSoftware", Napi::Boolean::New(env, isSoftware));
 
-      // Verify D3D11 hardware device creation on first non-software GPU
-      if (!isSoftware && !d3d11Ready) {
+      // Query real local VRAM usage & budget via DXGI 1.4 IDXGIAdapter3 when supported
+      ComPtr<IDXGIAdapter3> adapter3;
+      if (!isSoftware && SUCCEEDED(adapter.As(&adapter3)) && adapter3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO memInfo = {};
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+                0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo))) {
+          const uint64_t usageMb =
+              static_cast<uint64_t>(memInfo.CurrentUsage) / (1024ULL * 1024ULL);
+          const uint64_t budgetMb =
+              static_cast<uint64_t>(memInfo.Budget) / (1024ULL * 1024ULL);
+          aObj.Set("vramUsageMb", Napi::Number::New(env, static_cast<double>(usageMb)));
+          aObj.Set("vramBudgetMb", Napi::Number::New(env, static_cast<double>(budgetMb)));
+        }
+      }
+
+      // Verify D3D11 hardware device creation for EVERY non-software GPU adapter
+      bool adapterD3d11Ready = false;
+      std::string adapterFeatureLevel = "unknown";
+      if (!isSoftware) {
         const D3D_FEATURE_LEVEL levels[] = {
             D3D_FEATURE_LEVEL_12_1,
             D3D_FEATURE_LEVEL_12_0,
@@ -245,15 +325,21 @@ Napi::Value ProbeHardwareVideoCapabilities(const Napi::CallbackInfo& info) {
             &obtained,
             &context);
         if (SUCCEEDED(d3dHr) && device) {
-          d3d11Ready = true;
-          d3d11FeatureLevel = FeatureLevelToString(obtained);
-          aObj.Set("d3d11FeatureLevel", Napi::String::New(env, d3d11FeatureLevel));
+          adapterD3d11Ready = true;
+          adapterFeatureLevel = FeatureLevelToString(obtained);
+          if (!d3d11Ready) {
+            d3d11Ready = true;
+            d3d11FeatureLevel = adapterFeatureLevel;
+          }
         }
       }
+      aObj.Set("d3d11Ready", Napi::Boolean::New(env, adapterD3d11Ready));
+      if (adapterD3d11Ready) {
+        aObj.Set("d3d11FeatureLevel", Napi::String::New(env, adapterFeatureLevel));
+      }
 
-      adaptersArr.Set(adapterOutIdx++, aObj);
-
-      // Enumerate active physical outputs connected to this GPU
+      // Enumerate active physical outputs connected to THIS GPU adapter
+      uint32_t attachedDisplayCount = 0;
       for (UINT outIdx = 0;; ++outIdx) {
         ComPtr<IDXGIOutput> output;
         if (adapter->EnumOutputs(outIdx, &output) == DXGI_ERROR_NOT_FOUND) {
@@ -280,14 +366,25 @@ Napi::Value ProbeHardwareVideoCapabilities(const Napi::CallbackInfo& info) {
           }
         }
 
+        const bool attached = outDesc.AttachedToDesktop != FALSE;
+        if (attached) {
+          attachedDisplayCount++;
+        }
+
         Napi::Object dObj = Napi::Object::New(env);
         dObj.Set("deviceName", Napi::String::New(env, WideToUtf8(outDesc.DeviceName)));
         dObj.Set("width", Napi::Number::New(env, width));
         dObj.Set("height", Napi::Number::New(env, height));
         dObj.Set("refreshRateHz", Napi::Number::New(env, refreshRateHz));
-        dObj.Set("attachedToDesktop", Napi::Boolean::New(env, outDesc.AttachedToDesktop != FALSE));
+        dObj.Set("attachedToDesktop", Napi::Boolean::New(env, attached));
+        dObj.Set("adapterIndex", Napi::Number::New(env, idx));
+        dObj.Set("adapterName", Napi::String::New(env, adapterName));
+        dObj.Set("adapterVendorId", Napi::Number::New(env, desc.VendorId));
         displaysArr.Set(displayOutIdx++, dObj);
       }
+
+      aObj.Set("attachedDisplayCount", Napi::Number::New(env, attachedDisplayCount));
+      adaptersArr.Set(adapterOutIdx++, aObj);
     }
   }
 

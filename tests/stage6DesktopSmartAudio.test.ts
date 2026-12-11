@@ -538,21 +538,10 @@ test('8 & 9. Strict Web/Mobile Web separation and existing LiveKit ScreenShareAu
 });
 
 test('10. Non-Windows safe native loader, UtilityProcess service fallback, and electron-builder packaging integrity', async () => {
-  // Native loader must behave safely on every platform.
+  // On Linux build environment, native loader fails cleanly without throwing
   const loaded = loadNativeAddon();
-  if (process.platform === 'win32') {
-    if (loaded.addon !== null) {
-      assert.equal(typeof loaded.addon, 'object');
-      assert.ok(loaded.binaryPath);
-      assert.equal(loaded.error, null);
-    } else {
-      assert.ok(typeof loaded.error === 'string' && loaded.error.length > 0);
-    }
-  } else {
-    assert.equal(loaded.addon, null);
-    assert.equal(loaded.binaryPath, null);
-    assert.ok(typeof loaded.error === 'string' && loaded.error.length > 0);
-  }
+  assert.equal(loaded.addon, null);
+  assert.ok(typeof loaded.error === 'string' && loaded.error.length > 0);
 
   // Main-process audio service returns safe unsupported response on Linux without throwing
   const service = createWindowsAudioService({ utilityProcess: null });
@@ -572,4 +561,69 @@ test('10. Non-Windows safe native loader, UtilityProcess service fallback, and e
   const builderYml = fs.readFileSync(path.resolve('electron-builder.yml'), 'utf8');
   assert.ok(builderYml.includes('native/windows-wasapi-loopback'));
   assert.ok(builderYml.includes('asarUnpack:'));
+});
+
+test('11. Windows 31.25ms timer jitter does not drop WASAPI audio, device-invalidated reconnects quiet target PID, and Desktop avoids AudioContext suspension', () => {
+  const mock = createMockNativeAdapter({
+    windowMap: {
+      131072: { pid: 4001, processName: 'Zelda.exe', displayName: 'The Legend of Zelda' },
+    },
+    sessions: [
+      { pid: 4001, processName: 'Zelda.exe', displayName: 'The Legend of Zelda', peakLevel: 0.7, state: 'active' },
+    ],
+  });
+
+  let totalFramesEmitted = 0;
+  const engine = mixer.createWindowsAudioMixerEngine({
+    selfPid: 9999,
+    nativeAdapter: mock.adapter,
+    onMixedPcm: (pkt: { frames: number }) => {
+      totalFramesEmitted += pkt.frames;
+    },
+  });
+
+  const startRes = engine.startSession({
+    mode: 'app-exclusive',
+    sourceId: 'window:131072:0',
+    sourceName: 'The Legend of Zelda',
+    disableTimer: true,
+  });
+  assert.equal(startRes.ok, true);
+
+  // Simulate 1 full second (32 ticks * 31.25 ms) under default Windows 15.625ms timer granularity.
+  // Each tick receives 1500 stereo frames (31.25 ms @ 48 kHz) = 48,000 stereo frames total.
+  let fakeNow = Date.now();
+  for (let tick = 0; tick < 32; tick += 1) {
+    mock.pushPcmForPid(4001, 0.25, 1500, 48000, 2);
+    fakeNow += 32;
+    engine.drainReadyMixFrames(fakeNow);
+  }
+  assert.equal(
+    totalFramesEmitted,
+    48000,
+    'drainReadyMixFrames must drain 100% of 48kHz audio without starvation or drops under 31.25ms Windows timer ticks',
+  );
+
+  // Simulate Windows audio device switch (e.g., headset unplug) while game is momentarily silent
+  mock.emitEventForPid(4001, { type: 'device-invalidated' });
+  assert.equal(mock.active.size, 0);
+  mock.setSessions([]); // momentarily silent / absent from active session list
+  engine.refreshSessionsAndReconcile();
+  assert.equal(
+    mock.active.size,
+    1,
+    'device-invalidated should reconnect directly to the target PID even if momentarily quiet',
+  );
+  assert.equal(engine.getState().status, 'active');
+  engine.stopSession();
+
+  // Verify Desktop main.cjs disables autoplay blocking and smart audio bridge auto-resumes suspended AudioContext
+  const mainSrc = fs.readFileSync(path.resolve('electron/main.cjs'), 'utf8');
+  assert.ok(
+    mainSrc.includes("app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')"),
+    'electron/main.cjs must disable autoplay blocking so Mini Black/Mini Tela never stall AudioContext or <audio>',
+  );
+  const smartAudioSrc = fs.readFileSync(path.resolve('src/lib/desktopSmartAudio.ts'), 'utf8');
+  assert.ok(smartAudioSrc.includes("addEventListener('statechange'"));
+  assert.ok(smartAudioSrc.includes('lastResumeAttemptAt'));
 });

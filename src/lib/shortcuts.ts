@@ -328,7 +328,7 @@ export const SHORTCUT_DEFINITIONS: ShortcutActionDefinition[] = [
     id: 'navAccount',
     category: 'navegacao',
     label: 'Abrir Perfil',
-    description: 'Abre seu perfil, amigos, chat ou criação de conta.',
+    description: 'Abre seu perfil, amigos ou criação de conta.',
     defaultBinding: createDefaultBinding('Digit4', '4', { altKey: true }),
     supportsGlobalDesktop: false,
     desktopScopeNote: 'Ativo dentro da janela do BLACK STREAM',

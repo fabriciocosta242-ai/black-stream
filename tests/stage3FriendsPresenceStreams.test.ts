@@ -140,7 +140,6 @@ async function main() {
     const now = 1_700_000_000_000;
     const visiblePrivacy = {
       profileVisibility: 'everyone' as const,
-      allowDirectMessages: 'friends' as const,
       friendsListVisibility: 'friends' as const,
       allowFriendRequests: 'everyone' as const,
       showActivityStatus: true,
@@ -529,7 +528,6 @@ async function main() {
         body: JSON.stringify({
           privacy: {
             profileVisibility: 'friends',
-            allowDirectMessages: 'friends',
             friendsListVisibility: 'friends',
             allowFriendRequests: 'nobody',
             showActivityStatus: true,

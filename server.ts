@@ -2202,8 +2202,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       if (
         kind !== 'avatar' &&
         kind !== 'banner' &&
-        kind !== 'background' &&
-        kind !== 'chatbg'
+        kind !== 'background'
       ) {
         res.status(400).json({ error: 'Tipo de mídia inválido.' });
         return;
@@ -2599,7 +2598,6 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         bannerUrl?: unknown;
         presenceStatus?: unknown;
         profileCustomization?: unknown;
-        chatCustomization?: unknown;
         privacy?: unknown;
       };
       const user = accountStore.updateProfile(userId, body);
@@ -2890,68 +2888,10 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     }
   });
 
-  app.get('/api/chat/:peerId', async (req: Request, res: Response) => {
-    const userId = await resolveRequestUserId(req);
-    if (!userId) {
-      res.status(401).json({ error: 'Sessão não autenticada.' });
-      return;
-    }
-    accountStore.touchUserActivity(userId);
-    try {
-      const data = accountStore.getChatMessages(
-        userId,
-        String(req.params.peerId || ''),
-      );
-      res.json(data);
-    } catch (err) {
-      if (err instanceof AccountAuthError) {
-        res.status(401).json({ error: err.message });
-        return;
-      }
-      if (err instanceof AccountValidationError) {
-        res.status(404).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: 'Erro ao carregar mensagens.' });
-    }
-  });
-
-  app.post('/api/chat/:peerId', async (req: Request, res: Response) => {
-    const { fromBearer } = getRequestSessionToken(req);
-    if (!isTrustedMutationRequest(req, fromBearer)) {
-      res.status(403).json({ error: 'Solicitação inválida.' });
-      return;
-    }
-    const userId = await resolveRequestUserId(req);
-    if (!userId) {
-      res.status(401).json({ error: 'Sessão não autenticada.' });
-      return;
-    }
-    accountStore.touchUserActivity(userId);
-    try {
-      const peerId = String(req.params.peerId || '');
-      const body = (req.body || {}) as { text?: unknown };
-      const message = accountStore.sendChatMessage(userId, peerId, body.text);
-      pushToUser(peerId, { type: 'chat:message', message });
-      pushToUser(userId, { type: 'chat:message', message });
-      if (!accountStore.isMessageNotificationSilenced(peerId, userId)) {
-        const latest = accountStore.getLatestNotificationForUser(peerId);
-        if (latest && latest.type === 'message' && latest.actionTargetId === userId) {
-          pushToUser(peerId, { type: 'notification:new', notification: latest });
-        }
-      }
-      res.status(201).json({ message });
-    } catch (err) {
-      if (err instanceof AccountPermissionError) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      if (err instanceof AccountValidationError) {
-        res.status(400).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: 'Erro ao enviar mensagem.' });
-    }
+  app.all(['/api/chat', '/api/chat/*'], (_req: Request, res: Response) => {
+    res.status(410).json({
+      error: 'Mensagens privadas entre amigos foram desativadas.',
+    });
   });
 
   // --- Presence Status & Real-Time Disconnect Routes ---
