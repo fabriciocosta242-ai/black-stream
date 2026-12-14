@@ -45,6 +45,8 @@ const {
   parseDesktopOAuthCallbackUrl,
   resolveDesktopRuntimeConfig,
   resolveLocalDistFile,
+  resolveMainWindowIconPath,
+  resolveTrayIconPath,
   resolveWindowIconPath,
 } = require('./runtimeConfig.cjs');
 const { createDesktopUpdaterController } = require('./updater.cjs');
@@ -102,6 +104,14 @@ const {
   createDesktopPublicConfigController,
   injectDesktopPublicConfigIntoHtml,
 } = require('./desktopPublicConfig.cjs');
+const {
+  ACTIVITY_STATES,
+  WINDOW_POWER_STATES,
+  createDesktopResourceController,
+} = require('./desktopResourceManager.cjs');
+const {
+  createDesktopBroadcastTeardown,
+} = require('./desktopBroadcastTeardown.cjs');
 
 const DEFAULT_ACCELERATOR = 'F10';
 const FAST_ENUM_TIMEOUT_MS = 2500;
@@ -146,7 +156,10 @@ const runtimeConfig = resolveDesktopRuntimeConfig({
   argv: process.argv,
   baseDir: __dirname,
 });
-const WINDOW_ICON_PATH = resolveWindowIconPath(__dirname, process.platform);
+// Main BrowserWindow & Windows Taskbar use Option 1 (window-icon.ico / .png);
+// System Tray uses Option 5 adapted for small DPI sizes (tray-icon.ico / .png).
+const WINDOW_ICON_PATH = resolveMainWindowIconPath(__dirname, process.platform);
+const TRAY_ICON_PATH = resolveTrayIconPath(__dirname, process.platform);
 const PRELOAD_ADDITIONAL_ARGS = runtimeConfig.apiBaseUrl
   ? [`--blackstream-api-url=${runtimeConfig.apiBaseUrl}`]
   : [];
@@ -189,11 +202,12 @@ try {
   desktopPerformanceConfig = { ...DEFAULT_DESKTOP_PERFORMANCE_CONFIG };
 }
 
-// Prevent Chromium/Electron from throttling screen capture, WebRTC pacing, and
-// hardware encoder queues when a fullscreen or borderless game occludes BLACK STREAM.
-app.commandLine.appendSwitch('disable-background-timer-throttling');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+// Desktop v1.0.6: Do NOT apply global disable-background-timer-throttling /
+// disable-renderer-backgrounding / disable-backgrounding-occluded-windows at boot.
+// Those global flags kept idle/occluded windows compositing on the GPU while games
+// like Fortnite ran in the foreground. Instead, electron/desktopResourceManager.cjs
+// dynamically toggles webContents.setBackgroundThrottling(false) + powerSaveBlocker
+// ONLY while broadcasting, watching, or displaying an active Mini Tela window.
 // Prevent AudioContext / viewer <audio> from being silently suspended when streams
 // are started or watched via Mini Black (F10) / Mini Tela (F9) IPC without a main-window click.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -225,8 +239,10 @@ if (process.platform === 'win32') {
         }
       }
     }
-    app.commandLine.appendSwitch('enable-gpu-rasterization');
-    app.commandLine.appendSwitch('enable-zero-copy');
+    if (launchedGpuConfig.effectiveTargetMode !== 'cpu') {
+      app.commandLine.appendSwitch('enable-gpu-rasterization');
+      app.commandLine.appendSwitch('enable-zero-copy');
+    }
   }
 }
 
@@ -256,9 +272,48 @@ function syncLivePowerSaveBlocker(active) {
       livePowerSaveBlockerId = null;
     }
   } catch {
-    // Ignore powerSaveBlocker failures in headless/restricted environments
+    // Ignore powerSaveBlocker errors on headless/unsupported hosts
   }
 }
+
+function applyDesktopResourcePolicy(policy) {
+  syncLivePowerSaveBlocker(Boolean(policy.powerSaveBlockerActive));
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.setBackgroundThrottling(
+        Boolean(policy.mainWindowBackgroundThrottling),
+      );
+      mainWindow.webContents.send('blackstream:desktop-power-state', policy);
+    }
+  } catch {
+    // Ignore transient window teardown errors
+  }
+  try {
+    if (miniBlackWindow && !miniBlackWindow.isDestroyed() && miniBlackWindow.webContents) {
+      miniBlackWindow.webContents.setBackgroundThrottling(
+        Boolean(policy.miniTelaBackgroundThrottling),
+      );
+      miniBlackWindow.webContents.send('blackstream:desktop-power-state', policy);
+    }
+  } catch {
+    // Ignore transient window teardown errors
+  }
+  try {
+    if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.webContents) {
+      overlayWindow.webContents.setBackgroundThrottling(
+        Boolean(policy.overlayBackgroundThrottling),
+      );
+    }
+  } catch {
+    // Ignore transient window teardown errors
+  }
+}
+
+const desktopResourceController = createDesktopResourceController({
+  onPolicyChange: (policy) => {
+    applyDesktopResourcePolicy(policy);
+  },
+});
 let overlayVisible = false;
 let miniBlackVisible = false;
 let latestOverlayState = null;
@@ -278,6 +333,13 @@ const miniBlackWindowController = createMiniBlackWindowController();
 
 const desktopApiProxy = createDesktopApiProxy({
   onDiagnostic: (category, eventName, details) => {
+    desktopDiagnostics.record(category, eventName, details);
+  },
+});
+const desktopBroadcastTeardown = createDesktopBroadcastTeardown({
+  invokeApiFetch: (baseUrl, payload) => desktopApiProxy.invokeApiFetch(baseUrl, payload),
+  getApiBaseUrl: () => runtimeConfig.apiBaseUrl,
+  recordDiagnostic: (category, eventName, details) => {
     desktopDiagnostics.record(category, eventName, details);
   },
 });
@@ -359,19 +421,22 @@ function destroyTraySafely() {
 }
 
 function resolveTrayIconImage() {
-  if (WINDOW_ICON_PATH && fs.existsSync(WINDOW_ICON_PATH)) {
-    const img = nativeImage.createFromPath(WINDOW_ICON_PATH);
+  const candidates = [
+    TRAY_ICON_PATH,
+    resolveWindowIconPath(__dirname, process.platform),
+    WINDOW_ICON_PATH,
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue;
+    const img = nativeImage.createFromPath(candidate);
     if (!img.isEmpty()) {
-      return process.platform === 'win32'
-        ? img.resize({ width: 16, height: 16 })
-        : img;
-    }
-  }
-  const pngFallback = path.join(__dirname, '..', 'build', 'icon.png');
-  if (fs.existsSync(pngFallback)) {
-    const img = nativeImage.createFromPath(pngFallback);
-    if (!img.isEmpty()) {
-      return img.resize({ width: 16, height: 16 });
+      // Multi-resolution .ico on Windows natively supplies 16/24/32/48px layers for crisp DPI scaling;
+      // only downscale fallback PNGs explicitly to 16x16 on Windows.
+      if (process.platform === 'win32' && !candidate.toLowerCase().endsWith('.ico')) {
+        return img.resize({ width: 16, height: 16, quality: 'best' });
+      }
+      return img;
     }
   }
   return nativeImage.createEmpty();
@@ -839,19 +904,26 @@ function createMainWindow(options = {}) {
     backgroundColor: '#060608',
     autoHideMenuBar: true,
     show: !IS_SMOKE_TEST && !launchHidden,
-    paintWhenInitiallyHidden: true,
+    paintWhenInitiallyHidden: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       additionalArguments: PRELOAD_ADDITIONAL_ARGS,
       contextIsolation: true,
       nodeIntegration: false,
-      backgroundThrottling: false,
+      backgroundThrottling: true,
     },
+  });
+
+  desktopResourceController.update({
+    mainWindowPowerState: launchHidden
+      ? WINDOW_POWER_STATES.HIDDEN
+      : WINDOW_POWER_STATES.ACTIVE,
   });
 
   if (launchHidden) {
     desktopDiagnostics.record('runtime', 'startup-hidden-to-tray', {
       startMinimizedSetting: Boolean(desktopSettings.startMinimized),
+      hasStartupArg: process.argv.includes('--startup'),
       hasStartMinimizedArg: process.argv.includes('--start-minimized'),
       trayActive: Boolean(tray && !tray.isDestroyed()),
     });
@@ -868,6 +940,13 @@ function createMainWindow(options = {}) {
     }
     if (desktopUpdater && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('blackstream:updater-state', desktopUpdater.getState());
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const currentPolicy = desktopResourceController.getPolicy();
+      mainWindow.webContents.setBackgroundThrottling(
+        Boolean(currentPolicy.mainWindowBackgroundThrottling),
+      );
+      mainWindow.webContents.send('blackstream:desktop-power-state', currentPolicy);
     }
   });
 
@@ -911,9 +990,49 @@ function createMainWindow(options = {}) {
         // ignore
       }
     }
+    desktopResourceController.update({
+      mainWindowPowerState: WINDOW_POWER_STATES.ACTIVE,
+    });
+  });
+
+  mainWindow.on('blur', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isVisible() || mainWindow.isMinimized()) {
+      desktopResourceController.update({
+        mainWindowPowerState: WINDOW_POWER_STATES.HIDDEN,
+      });
+    } else {
+      desktopResourceController.update({
+        mainWindowPowerState: WINDOW_POWER_STATES.UNFOCUSED,
+      });
+    }
+  });
+
+  mainWindow.on('show', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    desktopResourceController.update({
+      mainWindowPowerState: mainWindow.isFocused()
+        ? WINDOW_POWER_STATES.ACTIVE
+        : WINDOW_POWER_STATES.UNFOCUSED,
+    });
+  });
+
+  mainWindow.on('restore', () => {
+    desktopResourceController.update({
+      mainWindowPowerState: WINDOW_POWER_STATES.ACTIVE,
+    });
+  });
+
+  mainWindow.on('hide', () => {
+    desktopResourceController.update({
+      mainWindowPowerState: WINDOW_POWER_STATES.HIDDEN,
+    });
   });
 
   mainWindow.on('minimize', (event) => {
+    desktopResourceController.update({
+      mainWindowPowerState: WINDOW_POWER_STATES.HIDDEN,
+    });
     if (!isQuitting && desktopSettings.minimizeToTray && tray && !tray.isDestroyed()) {
       event.preventDefault();
       mainWindow.hide();
@@ -1021,7 +1140,7 @@ function ensureMiniBlackWindow() {
     minWidth: MINI_BLACK_MIN_WIDTH,
     minHeight: MINI_BLACK_MIN_HEIGHT,
     title: 'BLACK STREAM Mini Tela',
-    icon: resolveWindowIconPath(__dirname),
+    ...(WINDOW_ICON_PATH ? { icon: WINDOW_ICON_PATH } : {}),
     frame: false,
     transparent: false,
     resizable: true,
@@ -1038,6 +1157,7 @@ function ensureMiniBlackWindow() {
       additionalArguments: PRELOAD_ADDITIONAL_ARGS,
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -1048,6 +1168,12 @@ function ensureMiniBlackWindow() {
   miniBlackWindow.webContents.on('did-finish-load', () => {
     if (latestMiniBlackState && miniBlackWindow && !miniBlackWindow.isDestroyed()) {
       miniBlackWindow.webContents.send('blackstream:mini-black-state', latestMiniBlackState);
+    }
+    const currentPolicy = desktopResourceController.getPolicy();
+    if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+      miniBlackWindow.webContents.setBackgroundThrottling(
+        Boolean(currentPolicy.miniTelaBackgroundThrottling),
+      );
     }
     broadcastMiniBlackWindowState();
   });
@@ -1107,6 +1233,7 @@ function showOverlayWindow() {
   win.setAlwaysOnTop(true, 'screen-saver', 1);
   win.showInactive();
   overlayVisible = true;
+  desktopResourceController.update({ overlayVisible: true });
   refreshTrayMenu();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('blackstream:overlay-visibility', true);
@@ -1118,6 +1245,7 @@ function hideOverlayWindow() {
     overlayWindow.hide();
   }
   overlayVisible = false;
+  desktopResourceController.update({ overlayVisible: false });
   refreshTrayMenu();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('blackstream:overlay-visibility', false);
@@ -1146,6 +1274,17 @@ function showMiniBlackWindow(options = {}) {
     win.focus();
   }
   miniBlackVisible = true;
+  desktopResourceController.update({
+    miniTelaVisible: true,
+    miniTelaPlaying: Boolean(
+      latestMiniBlackState &&
+        latestMiniBlackState.hasWatchSession &&
+        !latestMiniBlackState.localPaused,
+    ),
+  });
+  if (win && !win.isDestroyed() && win.webContents) {
+    win.webContents.setBackgroundThrottling(false);
+  }
   broadcastMiniBlackWindowState();
 }
 
@@ -1160,8 +1299,15 @@ function hideMiniBlackWindow() {
       }
     }
     miniBlackWindow.hide();
+    if (miniBlackWindow.webContents) {
+      miniBlackWindow.webContents.setBackgroundThrottling(true);
+    }
   }
   miniBlackVisible = false;
+  desktopResourceController.update({
+    miniTelaVisible: false,
+    miniTelaPlaying: false,
+  });
   broadcastMiniBlackWindowState();
 }
 
@@ -1687,6 +1833,7 @@ ipcMain.handle('blackstream:get-desktop-performance-telemetry', async () => {
       totalMemoryGb,
       freeMemoryGb,
     },
+    resourcePolicy: desktopResourceController.getPolicy(),
   };
 });
 
@@ -1748,6 +1895,70 @@ ipcMain.handle('blackstream:set-desktop-gpu-preference', (_event, gpuPreference)
   };
 });
 
+// Lazy opt-in Experimental Native Engine (BLACK ENGINE — libdatachannel H.264, OFF by default)
+let lazyNativeEngineController = null;
+function getLazyNativeEngineController() {
+  if (!lazyNativeEngineController) {
+    const { NativeEngineDesktopController } = require('./nativeEngineDesktopController.cjs');
+    lazyNativeEngineController = new NativeEngineDesktopController({
+      // Em produção, o helper nativo fica fora do app.asar, em resources/native/.
+      // Em desenvolvimento, continua sendo resolvido pela raiz do projeto.
+      rootDir: app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..'),
+      userDataDir: app.getPath('userData'),
+      onRendererEvent: (payload) => {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+          mainWindow.webContents.send('blackstream:native-engine-event', payload);
+        }
+      },
+    });
+  }
+  return lazyNativeEngineController;
+}
+
+ipcMain.handle('blackstream:native-engine-status', () => {
+  return getLazyNativeEngineController().getStatus();
+});
+
+ipcMain.handle('blackstream:native-engine-set-enabled', async (_event, payload) => {
+  const enabled = Boolean(payload && typeof payload === 'object' ? payload.enabled : payload);
+  const preferredCaptureApi =
+    payload && typeof payload === 'object' ? payload.preferredCaptureApi : null;
+  return getLazyNativeEngineController().setEnabled(enabled, preferredCaptureApi);
+});
+
+ipcMain.handle('blackstream:native-engine-start', async (_event, sessionConfig) => {
+  return getLazyNativeEngineController().startSession(sessionConfig || {});
+});
+
+ipcMain.handle('blackstream:native-engine-signal', async (_event, envelope) => {
+  return getLazyNativeEngineController().handleSignal(envelope);
+});
+
+ipcMain.handle('blackstream:native-engine-stats', async () => {
+  return getLazyNativeEngineController().requestStats();
+});
+
+ipcMain.handle('blackstream:native-engine-audio-control', (_event, patch) => {
+  if (!lazyNativeEngineController) {
+    return { ok: false, running: false };
+  }
+  return lazyNativeEngineController.setAudioControl(patch || {});
+});
+
+ipcMain.handle('blackstream:native-engine-set-bitrate', (_event, bitrateMbps) => {
+  if (!lazyNativeEngineController) {
+    return { ok: false, running: false };
+  }
+  return lazyNativeEngineController.updateBitrateMbps(bitrateMbps);
+});
+
+ipcMain.handle('blackstream:native-engine-stop', async () => {
+  if (!lazyNativeEngineController) {
+    return { ok: true, running: false, fallbackEngine: 'chromium-webrtc' };
+  }
+  return lazyNativeEngineController.stopSession();
+});
+
 ipcMain.handle('blackstream:relaunch-desktop-app', () => {
   try {
     isQuitting = true;
@@ -1776,9 +1987,43 @@ ipcMain.on('blackstream:set-live-state', (_event, liveFlag) => {
   const nextLive = Boolean(liveFlag);
   if (isBroadcastLive !== nextLive) {
     isBroadcastLive = nextLive;
-    syncLivePowerSaveBlocker(nextLive);
+    const currentPolicy = desktopResourceController.getPolicy();
+    desktopResourceController.update({
+      activityState: nextLive
+        ? ACTIVITY_STATES.BROADCASTING
+        : currentPolicy.activityState === ACTIVITY_STATES.BROADCASTING
+          ? ACTIVITY_STATES.IDLE
+          : currentPolicy.activityState,
+    });
     refreshTrayMenu();
   }
+});
+
+ipcMain.on('blackstream:set-active-broadcast-session', (_event, payload) => {
+  desktopBroadcastTeardown.setActiveSession(payload);
+});
+
+ipcMain.handle('blackstream:end-active-broadcast-session', async (_event, payload) => {
+  return desktopBroadcastTeardown.endSession(payload, 'manual');
+});
+
+ipcMain.on('blackstream:set-desktop-activity-state', (_event, payload) => {
+  if (!payload || typeof payload !== 'object') return;
+  const patch = {};
+  if (typeof payload.state === 'string') {
+    patch.activityState = payload.state;
+  }
+  if (typeof payload.miniTelaPlaying === 'boolean') {
+    patch.miniTelaPlaying = payload.miniTelaPlaying;
+  }
+  if (typeof payload.diagnosticsExpanded === 'boolean') {
+    patch.diagnosticsExpanded = payload.diagnosticsExpanded;
+  }
+  desktopResourceController.update(patch);
+});
+
+ipcMain.handle('blackstream:get-desktop-resource-state', () => {
+  return desktopResourceController.getPolicy();
 });
 
 ipcMain.handle('blackstream:copy-text', (_event, rawText) => {
@@ -1838,6 +2083,10 @@ ipcMain.on('blackstream:toggle-mini-black', (_event, state) => {
     showMiniBlackWindow({
       focus: typeof state.focusWindow === 'boolean' ? state.focusWindow : undefined,
     });
+    desktopResourceController.update({
+      miniTelaVisible: true,
+      miniTelaPlaying: Boolean(state.hasWatchSession && !state.localPaused),
+    });
     if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
       miniBlackWindow.webContents.send('blackstream:mini-black-state', state);
     }
@@ -1852,14 +2101,23 @@ ipcMain.on('blackstream:mini-black-frame', (_event, dataUrl) => {
   }
 });
 
+let lastMiniBlackBinaryForwardAt = 0;
+
 ipcMain.on('blackstream:mini-black-frame-binary', (_event, packet) => {
   if (
     miniBlackVisible &&
     miniBlackWindow &&
     !miniBlackWindow.isDestroyed() &&
+    !miniBlackWindow.webContents.isLoading() &&
     packet &&
     typeof packet === 'object'
   ) {
+    const nowMs = Date.now();
+    // Guard against accidental <6ms duplicate IPC bursts without throttling 60 FPS (~16.6ms)
+    if (nowMs - lastMiniBlackBinaryForwardAt < 6) {
+      return;
+    }
+    lastMiniBlackBinaryForwardAt = nowMs;
     miniBlackWindow.webContents.send('blackstream:mini-black-frame-binary', packet);
   }
 });
@@ -2086,6 +2344,13 @@ ipcMain.handle('blackstream:select-desktop-source', (_event, payload) => {
 const windowsAudioService = createWindowsAudioService({
   utilityProcess,
   onPcmFrame: (packet) => {
+    try {
+      if (lazyNativeEngineController && lazyNativeEngineController.isSessionRunning()) {
+        lazyNativeEngineController.pushAudioPcmFrame(packet);
+      }
+    } catch {
+      // Never block WASAPI audio pipeline on native engine tap error
+    }
     try {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('blackstream:windows-audio-pcm', packet);
@@ -2328,8 +2593,9 @@ if (hasSingleInstanceLock) {
 
     protocolLifecycle.flushPendingOnReady();
 
-    ensureOverlayWindow();
-    ensureMiniBlackWindow();
+    // Desktop v1.0.6: Do NOT eagerly spawn overlayWindow (Mini Black F10) or
+    // miniBlackWindow (Mini Tela F9) on boot. Both are lazy-created on demand
+    // so idle boot uses only a single renderer and zero hidden DWM layers.
     const updater = ensureDesktopUpdater();
     updater.startAutoCheckSchedule();
 
@@ -2339,8 +2605,14 @@ if (hasSingleInstanceLock) {
   });
 }
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   isQuitting = true;
+  if (lazyNativeEngineController) {
+    void lazyNativeEngineController.dispose().catch(() => {});
+  }
+  if (desktopBroadcastTeardown.handleBeforeQuit(event, app)) {
+    return;
+  }
   syncLivePowerSaveBlocker(false);
   windowFocusController.clearPendingPulse();
   windowsAudioService.shutdown();
@@ -2355,6 +2627,9 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  if (lazyNativeEngineController) {
+    void lazyNativeEngineController.dispose().catch(() => {});
+  }
   syncLivePowerSaveBlocker(false);
   windowsAudioService.shutdown();
   if (desktopOAuthLoopback) {

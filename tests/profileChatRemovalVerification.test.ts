@@ -223,7 +223,7 @@ async function runTests() {
 
       // Verify version untouched (1.0.3) and non-destructive SQL migrations preserved
       const pkg = JSON.parse(readText('package.json'));
-      assert.equal(pkg.version, '1.0.3');
+      assert.equal(pkg.version, '1.0.6');
       const sql001 = readText('supabase/migrations/001_black_stream_schema.sql');
       assert.match(sql001, /create table if not exists public\.direct_messages/i);
 

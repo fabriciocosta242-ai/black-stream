@@ -165,7 +165,7 @@ export function SettingsModal({
                 BLACK BOOST (Upload)
               </span>
               <span className="text-[11px] text-[#71717A]">
-                Atua no bitrate Automático
+                Somente Automático adaptativo (inativo no Nativo CBR/Manual)
               </span>
             </div>
 

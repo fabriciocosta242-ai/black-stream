@@ -434,6 +434,15 @@ html[data-bs-video-active="true"] .bs-fx-panel::after,
 html[data-bs-video-active="true"] .bs-fx-sidebar::before,
 html[data-bs-video-active="true"] .bs-fx-sidebar::after {
   animation-play-state: paused !important;
+  will-change: auto !important;
+}
+
+/* During active streaming or watching (Web + Desktop), drop expensive backdrop-blur
+   recompositing on background chrome so GPU bandwidth goes 100% to video encode/decode.
+   Idle appearance remains 100% unchanged. */
+html[data-bs-video-active="true"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 /* Avoid expensive 60fps full-screen Gaussian blur recompositing when modals/popovers open over moving BLACK SMOKE waves */
@@ -3987,4 +3996,31 @@ html[data-bs-motion="off"] .bs-mascot-alert-eye-glow,
 .bs-no-drag {
   -webkit-app-region: no-drag !important;
   app-region: no-drag !important;
+}
+
+/* Desktop Windows ONLY (v1.0.6): Eliminate idle GPU compositor drain when the main
+   Electron window is unfocused/occluded behind a game or hidden in the system tray.
+   Strictly scoped to html[data-bs-platform="desktop"] — zero impact on Web. */
+html[data-bs-platform="desktop"][data-bs-desktop-power="idle-unfocused"] *,
+html[data-bs-platform="desktop"][data-bs-desktop-power="idle-unfocused"] *::before,
+html[data-bs-platform="desktop"][data-bs-desktop-power="idle-unfocused"] *::after,
+html[data-bs-platform="desktop"][data-bs-desktop-power="hidden"] *,
+html[data-bs-platform="desktop"][data-bs-desktop-power="hidden"] *::before,
+html[data-bs-platform="desktop"][data-bs-desktop-power="hidden"] *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0.01ms !important;
+}
+
+html[data-bs-platform="desktop"][data-bs-desktop-power="idle-unfocused"] .bs-smoke-bg,
+html[data-bs-platform="desktop"][data-bs-desktop-power="idle-unfocused"] .bs-anime-fx,
+html[data-bs-platform="desktop"][data-bs-desktop-power="hidden"] .bs-smoke-bg,
+html[data-bs-platform="desktop"][data-bs-desktop-power="hidden"] .bs-anime-fx {
+  visibility: hidden !important;
+  will-change: auto !important;
+}
+
+html[data-bs-platform="desktop"][data-bs-desktop-power="idle-unfocused"] [class*="backdrop-blur"],
+html[data-bs-platform="desktop"][data-bs-desktop-power="hidden"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }

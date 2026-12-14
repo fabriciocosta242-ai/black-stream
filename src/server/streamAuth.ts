@@ -316,10 +316,11 @@ export async function canUserAccessHostStream(
 }
 
 /**
- * Server-side pair check for background reconciliation, P2P signaling, and
- * revocation validation (when we have user IDs + optional auth token).
+ * Server-side pair check returning both authoritative status (`ok`) and result (`allowed`).
+ * Background sweeps MUST inspect `ok` so transient PostgREST glitches or expired viewer
+ * JWTs NEVER falsely evict active friends from an ongoing stream.
  */
-export async function areUsersAcceptedFriendsServerSide(
+export async function areUsersAcceptedFriendsServerSideWithStatus(
   userIdA: string,
   userIdB: string,
   authSource: 'local' | 'supabase',
@@ -329,29 +330,33 @@ export async function areUsersAcceptedFriendsServerSide(
     supabaseToken?: string;
     fallbackSupabaseToken?: string;
   },
-): Promise<boolean> {
-  if (!userIdA || !userIdB) return false;
-  if (userIdA === userIdB) return true;
+): Promise<{ ok: boolean; allowed: boolean }> {
+  if (!userIdA || !userIdB) return { ok: true, allowed: false };
+  if (userIdA === userIdB) return { ok: true, allowed: true };
 
   if (friendshipVerifierOverride) {
     try {
-      return Boolean(await friendshipVerifierOverride(userIdA, userIdB));
+      const allowed = Boolean(await friendshipVerifierOverride(userIdA, userIdB));
+      return { ok: true, allowed };
     } catch {
-      return false;
+      return { ok: false, allowed: false };
     }
   }
 
   if (authSource === 'local') {
     const friendsA = accountStore.getFriendIds(userIdA);
     const friendsB = accountStore.getFriendIds(userIdB);
-    return friendsA.includes(userIdB) && friendsB.includes(userIdA);
+    return {
+      ok: true,
+      allowed: friendsA.includes(userIdB) && friendsB.includes(userIdA),
+    };
   }
 
   const pairKey = makePairKey(userIdA, userIdB);
   if (!options?.bypassCache) {
     const cached = pairCache.get(pairKey);
     if (cached && Date.now() < cached.expiresAt) {
-      return cached.allowed;
+      return { ok: true, allowed: cached.allowed };
     }
   }
 
@@ -367,7 +372,32 @@ export async function areUsersAcceptedFriendsServerSide(
       expiresAt: Date.now() + PAIR_CACHE_TTL_MS,
     });
   }
-  return lookup.allowed;
+  return lookup;
+}
+
+/**
+ * Server-side pair check for initial access control, P2P signaling, and
+ * revocation validation (fail-closed on lookup error).
+ */
+export async function areUsersAcceptedFriendsServerSide(
+  userIdA: string,
+  userIdB: string,
+  authSource: 'local' | 'supabase',
+  accountStore: AccountStore,
+  options?: {
+    bypassCache?: boolean;
+    supabaseToken?: string;
+    fallbackSupabaseToken?: string;
+  },
+): Promise<boolean> {
+  const lookup = await areUsersAcceptedFriendsServerSideWithStatus(
+    userIdA,
+    userIdB,
+    authSource,
+    accountStore,
+    options,
+  );
+  return lookup.ok && lookup.allowed;
 }
 
 /**

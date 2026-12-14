@@ -463,8 +463,8 @@ async function runTests() {
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'),
     );
-    assert.equal(pkg.version, '1.0.3', 'Version must remain 1.0.3 (no release bump)');
-    console.log('✓ 8. Electron powerSaveBlocker, Desktop isolation & version 1.0.3 verified');
+    assert.equal(pkg.version, '1.0.6', 'Version must be 1.0.6');
+    console.log('✓ 8. Electron powerSaveBlocker, Desktop isolation & version 1.0.6 verified');
   }
 
   console.log('ALL 8 PARSEC-INSPIRED DESKTOP VIDEO OPTIMIZATION TESTS PASSED!');

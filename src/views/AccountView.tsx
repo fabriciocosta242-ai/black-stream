@@ -47,6 +47,7 @@ import {
   sanitizeProfileCustomization,
   sanitizeProfilePrivacy,
 } from '../lib/profilePresets';
+import { isElectronDesktopEnvironment } from '../lib/platform';
 import type {
   PresenceStatus,
   PrivacyAudience,
@@ -1659,17 +1660,28 @@ export function AccountView({
 
   return (
     <main className="flex-1 px-4 sm:px-8 lg:px-10 py-8 sm:py-10 max-w-4xl w-full mx-auto space-y-8">
-      <header className="border-b border-white/[0.08] pb-5">
-        <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
-          {authMode === 'register'
-            ? 'Criar conta'
-            : authMode === 'reset'
-              ? 'Recuperar senha'
-              : 'Entrar na conta'}
-        </h1>
-        <p className="mt-1.5 text-sm text-[#A1A1AA]">
-          Crie sua conta para desbloquear foto de perfil, banner de capa, amigos e sincronização online em qualquer dispositivo.
-        </p>
+      <header className="border-b border-white/[0.08] pb-5 flex items-center gap-4">
+        <img
+          src="/assets/black-stream-icon-01.png"
+          alt="BLACK STREAM"
+          width={64}
+          height={64}
+          decoding="async"
+          draggable={false}
+          className="w-14 h-14 sm:w-16 sm:h-16 object-contain shrink-0 select-none"
+        />
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
+            {authMode === 'register'
+              ? 'Criar conta'
+              : authMode === 'reset'
+                ? 'Recuperar senha'
+                : 'Entrar na conta'}
+          </h1>
+          <p className="mt-1.5 text-sm text-[#A1A1AA]">
+            Crie sua conta para desbloquear foto de perfil, banner de capa, amigos e sincronização online em qualquer dispositivo.
+          </p>
+        </div>
       </header>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1894,8 +1906,12 @@ export function AccountView({
                   </strong>
                   <span className="text-[11px] text-[#A1A1AA]">
                     {keepSignedIn
-                      ? 'Sua sessão continuará ativa e renovada automaticamente neste navegador até você sair manualmente.'
-                      : 'Quando desmarcada, a sessão vale apenas enquanto o navegador estiver aberto.'}
+                      ? isElectronDesktopEnvironment()
+                        ? 'Sua sessão continuará ativa e renovada automaticamente neste aplicativo Desktop até você sair manualmente.'
+                        : 'Sua sessão continuará ativa e renovada automaticamente neste navegador até você sair manualmente.'
+                      : isElectronDesktopEnvironment()
+                        ? 'Quando desmarcada, a sessão vale apenas enquanto o aplicativo estiver aberto.'
+                        : 'Quando desmarcada, a sessão vale apenas enquanto o navegador estiver aberto.'}
                   </span>
                 </span>
               </label>

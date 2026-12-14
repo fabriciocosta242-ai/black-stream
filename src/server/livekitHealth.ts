@@ -362,7 +362,7 @@ export async function resolveP2PIceServers(params?: {
 
   const rawTtl = Number.parseInt((env.TURN_TTL_SECONDS || '').trim(), 10);
   const ttlSeconds =
-    Number.isFinite(rawTtl) && rawTtl >= 300 ? Math.min(86_400, rawTtl) : 14_400;
+    Number.isFinite(rawTtl) && rawTtl >= 300 ? Math.min(86_400, rawTtl) : 21_600;
   const leanStunWhenTurn: P2PIceServerConfig[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
@@ -499,7 +499,7 @@ export function signP2PSignalingToken(
   payload: Omit<P2PSignalingTicketPayload, 'exp'>,
   options?: { ttlMs?: number; secret?: string },
 ): string {
-  const ttlMs = options?.ttlMs ?? 4 * 60 * 60 * 1000;
+  const ttlMs = options?.ttlMs ?? 6 * 60 * 60 * 1000;
   const full: P2PSignalingTicketPayload = {
     ...payload,
     exp: Date.now() + ttlMs,

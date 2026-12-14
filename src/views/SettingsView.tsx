@@ -58,30 +58,32 @@ interface SettingsViewProps {
   onChangeBlackBoostConfig?: (next: BlackBoostConfig) => void;
 }
 
-const MODE_OPTIONS: {
+function buildHardwareModeOptions(isDesktop: boolean): {
   value: HardwareAccelerationMode;
   title: string;
   description: string;
-}[] = [
-  {
-    value: 'auto',
-    title: 'Automática (recomendada)',
-    description:
-      'Detecta o suporte do navegador e prioriza codificação por GPU quando disponível, com alternativa automática em software.',
-  },
-  {
-    value: 'enabled',
-    title: 'Ativada, quando suportada',
-    description:
-      'Solicita codificação por hardware sempre que o navegador informar suporte compatível para WebRTC.',
-  },
-  {
-    value: 'disabled',
-    title: 'Desativada',
-    description:
-      'Força codificação padrão por software (VP8 em CPU), sem priorizar aceleração por GPU.',
-  },
-];
+}[] {
+  const runtimeLabel = isDesktop ? 'do aplicativo Desktop' : 'do navegador';
+  const runtimeSubject = isDesktop ? 'o aplicativo Desktop' : 'o navegador';
+  return [
+    {
+      value: 'auto',
+      title: 'Automática (recomendada)',
+      description: `Detecta o suporte ${runtimeLabel} e prioriza codificação por GPU quando disponível, com alternativa automática em software.`,
+    },
+    {
+      value: 'enabled',
+      title: 'Ativada, quando suportada',
+      description: `Solicita codificação por hardware sempre que ${runtimeSubject} informar suporte compatível para WebRTC.`,
+    },
+    {
+      value: 'disabled',
+      title: 'Desativada',
+      description:
+        'Força codificação padrão por software (VP8 em CPU), sem priorizar aceleração por GPU.',
+    },
+  ];
+}
 
 const BLACK_BOOST_MODES: {
   value: BlackBoostMode;
@@ -143,6 +145,8 @@ export function SettingsView({
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const isDesktopRuntime = getPlatformCapabilities().isDesktop;
+  const modeOptions = buildHardwareModeOptions(isDesktopRuntime);
 
   const loadSessions = useCallback(async () => {
     if (!user) {
@@ -271,7 +275,7 @@ export function SettingsView({
         </div>
 
         <p className="text-xs text-[#A1A1AA] leading-relaxed">
-          Quando o bitrate da transmissão está em Automático, o BLACK BOOST avalia em tempo real a capacidade de upload livre e ajusta o envio acima do preset base sem desperdiçar banda além do ganho visual útil. Em caso de perda de pacotes, RTT alto ou sobrecarga do codificador, recua imediatamente.
+          Quando o bitrate da transmissão está em Automático em sessões adaptativas (servidor LiveKit), o BLACK BOOST avalia em tempo real a capacidade de upload livre e ajusta o envio acima do preset base sem desperdiçar banda além do ganho visual útil. Em caso de perda de pacotes, RTT alto ou sobrecarga do codificador, recua imediatamente. Quando o bitrate está em modo Manual ou durante transmissões com o <strong className="text-[#E4E4E7]">BLACK ENGINE NATIVE</strong> (CBR fixo), o BLACK BOOST permanece inativo e respeita exatamente o bitrate configurado.
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -374,7 +378,7 @@ export function SettingsView({
         </div>
 
         <div className="space-y-2.5">
-          {MODE_OPTIONS.map((opt) => {
+          {modeOptions.map((opt) => {
             const selected = mode === opt.value;
             return (
               <button
@@ -410,12 +414,14 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Detected Hardware & Browser Capabilities */}
+      {/* Detected Hardware & Runtime Capabilities */}
       <section className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bg-[#0D0A0B] p-5 sm:p-6 space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
             <Cpu className="w-4 h-4 text-[#EF4444]" />
-            Detecção de hardware do navegador
+            {isDesktopRuntime
+              ? 'Detecção de hardware do aplicativo Desktop'
+              : 'Detecção de hardware do navegador'}
           </div>
           <button
             type="button"
@@ -558,7 +564,9 @@ export function SettingsView({
                       <span className="px-2 py-0.5 rounded-md bg-white/[0.05] border border-white/[0.08] text-[10px] text-[#D4D4D8]">
                         {ses.persistent
                           ? 'Conectado por 30 dias'
-                          : 'Somente enquanto o navegador estiver aberto'}
+                          : isDesktopRuntime
+                            ? 'Somente enquanto o aplicativo estiver aberto'
+                            : 'Somente enquanto o navegador estiver aberto'}
                       </span>
                     </div>
                     <p className="text-[11px] font-mono-tabular text-[#71717A]">

@@ -1,4 +1,5 @@
 import {
+  MAX_DESKTOP_MANUAL_BITRATE_MBPS,
   resolveTargetBitrateBps,
   type StreamFps,
   type StreamQuality,
@@ -10,6 +11,7 @@ export interface DesktopVideoSdpTuningOptions {
   fps: StreamFps;
   quality: StreamQuality;
   manualBitrateMbps?: number | null;
+  maxManualBitrateMbps?: number;
   enabled?: boolean;
 }
 
@@ -22,6 +24,13 @@ export interface DesktopVideoSdpBitrateBounds {
 export function computeDesktopVideoSdpBitrateBounds(
   options: DesktopVideoSdpTuningOptions,
 ): DesktopVideoSdpBitrateBounds {
+  const effectiveManualCapMbps =
+    typeof options.maxManualBitrateMbps === 'number' &&
+    Number.isFinite(options.maxManualBitrateMbps) &&
+    options.maxManualBitrateMbps > 0
+      ? options.maxManualBitrateMbps
+      : MAX_DESKTOP_MANUAL_BITRATE_MBPS;
+
   const safeTargetBps =
     typeof options.targetBitrateBps === 'number' &&
     Number.isFinite(options.targetBitrateBps) &&
@@ -31,13 +40,27 @@ export function computeDesktopVideoSdpBitrateBounds(
           options.quality,
           options.fps,
           options.manualBitrateMbps ?? null,
+          effectiveManualCapMbps,
         );
 
-  const maxKbps = Math.max(800, Math.min(35_000, Math.round(safeTargetBps / 1000)));
-  // Parsec-inspired fast ramp: start near 65% of target bitrate (minimum 2.5 Mbps when max allows)
-  // instead of Chromium WebRTC's ~300 kbps cold start that causes heavy motion macroblocking.
   const isManual =
     typeof options.manualBitrateMbps === 'number' && options.manualBitrateMbps > 0;
+  // Auto mode keeps <=1080p streams in a GPU-efficient ceiling (max 18 Mbps) so
+  // NVENC/AMF/QSV encoders do not spike encode time above ~10 ms during heavy 3D games,
+  // Auto 1440p/4K allows up to 50 Mbps, and Desktop manual bitrate respects up to 80 Mbps.
+  const ceilingKbps = isManual
+    ? Math.max(35_000, Math.round(effectiveManualCapMbps * 1000))
+    : options.quality === '480p' ||
+        options.quality === '720p' ||
+        options.quality === '1080p'
+      ? 18_000
+      : 50_000;
+  const maxKbps = Math.max(
+    800,
+    Math.min(ceilingKbps, Math.round(safeTargetBps / 1000)),
+  );
+  // Parsec-inspired fast ramp: start near 65% of target bitrate (minimum 2.5 Mbps when max allows)
+  // instead of Chromium WebRTC's ~300 kbps cold start that causes heavy motion macroblocking.
   const startRatio = isManual ? 0.75 : options.fps >= 60 ? 0.68 : 0.6;
   const startKbps = Math.max(
     Math.min(maxKbps, 2_500),
@@ -499,7 +522,11 @@ export function computeDesktopEndToEndVideoMetrics(
   if (input.capturedFps !== null && input.capturedFps > 0 && input.capturedFps < lowThreshold) {
     bottleneckStage = 'capture';
     bottleneckLabel = 'Gargalo na Captura (Windows)';
-    bottleneckDetail = `Captura entregando ${Math.round(input.capturedFps)} FPS para alvo de ${requestedFps} FPS (verifique WGC/janela/taxa de atualização).`;
+    const intervalNote =
+      captureIntervalMs !== null
+        ? ` (~${captureIntervalMs.toFixed(1).replace('.', ',')} ms/frame vs ${frameBudgetMs.toFixed(1).replace('.', ',')} ms alvo)`
+        : '';
+    bottleneckDetail = `Captura entregando ${Math.round(input.capturedFps)} FPS para alvo de ${requestedFps} FPS${intervalNote}. Verifique carga 3D/VRAM da GPU no jogo, cópia entre GPUs ou taxa do monitor.`;
   }
   // 2. Encode stage bottleneck
   else if (

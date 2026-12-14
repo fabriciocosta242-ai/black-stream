@@ -155,6 +155,11 @@ export interface DesktopLiveComparison {
   vramBudgetMb: number | null;
   vramUsagePercent: number | null;
   gpuMismatchDetected: boolean;
+  crossAdapterCopyLikely: boolean;
+  vramContentionRisk: 'high' | 'moderate' | 'low' | 'unknown';
+  gpuEngineMetricsLabel: string;
+  hybridGuidance: string | null;
+  resourceStateLabel: string;
   gpuRequiresRestart: boolean;
   softwareFallbackActive: boolean;
   softwareFallbackReason: string | null;
@@ -901,6 +906,7 @@ export function evaluateDesktopGpuOptions(
 export function resolveDesktopCodecForActiveGpu(params: {
   preferredCodec: DesktopCodecPreference;
   gpuPreference: DesktopGpuPreference;
+  hardwareMode?: HardwareAccelerationMode;
   sysTelemetry: DesktopSystemTelemetryPayload | null;
   hwReport: HardwareCapabilitiesReport | null;
   transport: 'livekit' | 'p2p';
@@ -910,14 +916,46 @@ export function resolveDesktopCodecForActiveGpu(params: {
   forcedSoftware: boolean;
   reason: string | null;
 } {
-  const { preferredCodec, gpuPreference, sysTelemetry, hwReport, transport } = params;
+  const {
+    preferredCodec,
+    gpuPreference,
+    hardwareMode = 'auto',
+    sysTelemetry,
+    hwReport,
+    transport,
+  } = params;
 
-  if (gpuPreference === 'cpu') {
+  const softwareForcedByConfig =
+    gpuPreference === 'cpu' || hardwareMode === 'disabled';
+
+  if (softwareForcedByConfig) {
+    // In explicit CPU mode, avoid slow OpenH264 when preferredCodec is 'h264' (preserve VP8 CPU contract).
+    // When hardwareMode is 'disabled' with a non-CPU profile and the user explicitly pinned a codec, honor it transparently.
+    if (
+      preferredCodec !== 'auto' &&
+      !(gpuPreference === 'cpu' && preferredCodec === 'h264')
+    ) {
+      const detail = hwReport?.codecs.find((c) => c.codec === preferredCodec);
+      const senderOk = detail ? detail.senderSupported : preferredCodec !== 'h265';
+      if (senderOk) {
+        const p2pCodec: SupportedVideoCodec =
+          preferredCodec === 'h265' ? 'vp8' : preferredCodec;
+        return {
+          effectiveCodec: preferredCodec === 'h265' ? 'auto' : preferredCodec,
+          p2pPrimaryCodec: p2pCodec,
+          forcedSoftware: true,
+          reason: `Aceleração de hardware desativada — respeitando codec solicitado (${p2pCodec.toUpperCase()}) em software.`,
+        };
+      }
+    }
     return {
       effectiveCodec: 'auto',
       p2pPrimaryCodec: 'vp8',
       forcedSoftware: true,
-      reason: 'Modo CPU/software ativo — usando codificação por software (VP8).',
+      reason:
+        gpuPreference === 'cpu'
+          ? 'Modo CPU/software ativo — priorizando política de software (VP8 com fallback compatível).'
+          : 'Aceleração de hardware desativada — ignorando suporte de hardware da GPU e priorizando política de software (VP8 com fallback compatível).',
     };
   }
 
@@ -992,6 +1030,30 @@ export function resolveDesktopCodecForActiveGpu(params: {
     p2pPrimaryCodec: fallbackP2p,
     forcedSoftware: false,
     reason: null,
+  };
+}
+
+export interface CodecAccelerationTransparency {
+  requestedCodec: string;
+  negotiatedCodec: string;
+  activeEncoder: string;
+  requestedHardwareAcceleration: 'auto' | 'enabled' | 'disabled';
+  effectiveHardwareAcceleration: 'hardware' | 'software' | 'unknown';
+}
+
+export function buildCodecAccelerationTransparency(input: {
+  requestedCodec?: string | null;
+  negotiatedCodec?: string | null;
+  encoderImplementation?: string | null;
+  requestedHardwareMode: HardwareAccelerationMode;
+  effectiveEncoderMode?: 'hardware' | 'software' | 'unknown' | null;
+}): CodecAccelerationTransparency {
+  return {
+    requestedCodec: input.requestedCodec ? input.requestedCodec.toUpperCase() : 'AUTO',
+    negotiatedCodec: input.negotiatedCodec ? input.negotiatedCodec.toUpperCase() : 'Não negociado',
+    activeEncoder: input.encoderImplementation?.trim() || 'Indisponível',
+    requestedHardwareAcceleration: input.requestedHardwareMode,
+    effectiveHardwareAcceleration: input.effectiveEncoderMode ?? 'unknown',
   };
 }
 
@@ -1160,6 +1222,32 @@ export function evaluateDesktopLiveComparison(params: {
         : 'Indisponível';
 
   const gpuMismatchDetected = Boolean(selection?.gpuMismatchDetected);
+  const crossAdapterCopyLikely = Boolean(selection?.crossAdapterCopyLikely);
+  const vramContentionRisk =
+    selection?.vramContentionRisk ??
+    (vramUsagePercent === null
+      ? 'unknown'
+      : vramUsagePercent >= 85
+        ? 'high'
+        : vramUsagePercent >= 70
+          ? 'moderate'
+          : 'low');
+  const gpuEngineMetricsLabel =
+    selection?.gpuEngineMetrics?.status === 'measured'
+      ? 'Medido'
+      : 'Indisponível (sem PDH Windows)';
+  const hybridGuidance = selection?.hybridGuidance ?? null;
+  const effectiveResourceState = sysTelemetry?.resourcePolicy?.effectiveState ?? null;
+  const resourceStateLabel =
+    effectiveResourceState === 'broadcasting'
+      ? 'Transmitindo (anti-throttle ativo)'
+      : effectiveResourceState === 'watching'
+        ? 'Assistindo (anti-throttle ativo)'
+        : effectiveResourceState === 'minimized-tray'
+          ? 'Bandeja (economia máxima)'
+          : effectiveResourceState === 'idle'
+            ? 'Idle (economia GPU)'
+            : 'Indisponível';
   const gpuRequiresRestart = Boolean(selection?.requiresRestart);
 
   const softwareFallbackActive = Boolean(
@@ -1211,6 +1299,42 @@ export function evaluateDesktopLiveComparison(params: {
       severity: 'info',
       title: 'Reinicie o app para aplicar a seleção de GPU',
       detail: `Preferência salva: ${gpuPreferenceLabel}. Reinicie o BLACK STREAM para aplicar no motor gráfico D3D11/WebRTC.`,
+    });
+  }
+
+  // 0b. Cross-adapter copy warning (display GPU != active Electron/encoder GPU)
+  if (crossAdapterCopyLikely) {
+    alerts.push({
+      id: 'gpu-cross-adapter-copy',
+      severity: 'warning',
+      title: 'Cópia entre GPUs detectada (Captura ≠ Encoder)',
+      detail: `Captura em ${captureGpuLabel} e compositor/encoder do app em ${activeElectronGpuLabel}. A cópia entre GPUs via PCIe pode limitar a captura em ~30–40 FPS sob carga de jogo.`,
+    });
+  }
+
+  // 0c. High VRAM pressure on active GPU (common on 6 GB GPUs during heavy 3D games)
+  if (vramUsagePercent !== null && vramUsagePercent >= 85) {
+    alerts.push({
+      id: 'gpu-vram-pressure',
+      severity: 'warning',
+      title: 'Uso elevado de VRAM na GPU ativa',
+      detail: `VRAM medida em ${vramUsageMb}/${vramBudgetMb} MB (${vramUsagePercent}%). Próximo do limite, a captura WGC e o encoder disputam memória com o jogo.`,
+    });
+  }
+
+  // 0d. High bitrate increasing encode time on 1080p
+  if (
+    configuredQuality === '1080p' &&
+    effectiveBitrateMbps !== null &&
+    effectiveBitrateMbps >= 20 &&
+    encodeTimeMs !== null &&
+    encodeTimeMs >= 9
+  ) {
+    alerts.push({
+      id: 'high-bitrate-encode-pressure',
+      severity: 'warning',
+      title: 'Bitrate elevado pressionando o tempo de codificação',
+      detail: `Bitrate efetivo em ${effectiveBitrateMbps} Mbps com codificação em ${encodeTimeMs.toFixed(1).replace('.', ',')} ms/frame. Em 1080p60 com jogos pesados, reduzir para 10–15 Mbps ajuda a manter 60 FPS estáveis.`,
     });
   }
 
@@ -1425,6 +1549,11 @@ export function evaluateDesktopLiveComparison(params: {
     vramBudgetMb,
     vramUsagePercent,
     gpuMismatchDetected,
+    crossAdapterCopyLikely,
+    vramContentionRisk,
+    gpuEngineMetricsLabel,
+    hybridGuidance,
+    resourceStateLabel,
     gpuRequiresRestart,
     softwareFallbackActive,
     softwareFallbackReason,

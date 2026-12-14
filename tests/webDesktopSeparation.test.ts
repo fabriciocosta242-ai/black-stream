@@ -382,7 +382,7 @@ test('DESKTOP WINDOWS UI: Startup/Tray settings, F10 global shortcut, Mini Panel
       { execPath: 'C:\\Program Files\\BLACK STREAM\\BLACK STREAM.exe' },
     );
     assert.equal(loginCfg.openAtLogin, true);
-    assert.deepEqual(loginCfg.args, ['--start-minimized']);
+    assert.deepEqual(loginCfg.args, ['--startup', '--start-minimized']);
     assert.equal(
       desktopSettingsMod.shouldHideToTrayOnClose({
         isQuitting: false,
@@ -598,7 +598,7 @@ test('Shared features work on BOTH Web and Desktop Windows with full bidirection
 
 test('Structural guards ensure Web cannot trigger Electron HUD routes, F10 mini panel, Desktop cards, or alter updater/version', () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as { version: string };
-  assert.equal(pkg.version, '1.0.3', 'package.json version must stay 1.0.3');
+  assert.equal(pkg.version, '1.0.6', 'package.json version must be 1.0.6');
 
   const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
   assert.ok(appSrc.includes('if (!isElectronDesktopEnvironment()) return null;'));

@@ -322,6 +322,72 @@ function resolveWindowIconPath(baseDir, platform = process.platform, existsSync 
   return undefined;
 }
 
+/**
+ * Resolves the official main BrowserWindow & Windows Taskbar icon (Opção 1: window-icon.ico / .png),
+ * falling back to icon.ico / icon.png if absent.
+ */
+function resolveMainWindowIconPath(baseDir, platform = process.platform, existsSync = fs.existsSync) {
+  const assetsDir = path.resolve(baseDir, 'assets');
+  const candidates =
+    platform === 'win32'
+      ? [
+          path.join(assetsDir, 'window-icon.ico'),
+          path.join(assetsDir, 'window-icon.png'),
+          path.join(assetsDir, 'icon.ico'),
+          path.join(assetsDir, 'icon.png'),
+        ]
+      : [
+          path.join(assetsDir, 'window-icon.png'),
+          path.join(assetsDir, 'window-icon.ico'),
+          path.join(assetsDir, 'icon.png'),
+          path.join(assetsDir, 'icon.ico'),
+        ];
+
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves the official Windows System Tray icon (Opção 5 adapted for small DPI sizes: tray-icon.ico / .png),
+ * falling back to icon.ico / icon.png if absent.
+ */
+function resolveTrayIconPath(baseDir, platform = process.platform, existsSync = fs.existsSync) {
+  const assetsDir = path.resolve(baseDir, 'assets');
+  const candidates =
+    platform === 'win32'
+      ? [
+          path.join(assetsDir, 'tray-icon.ico'),
+          path.join(assetsDir, 'tray-icon.png'),
+          path.join(assetsDir, 'icon.ico'),
+          path.join(assetsDir, 'icon.png'),
+        ]
+      : [
+          path.join(assetsDir, 'tray-icon.png'),
+          path.join(assetsDir, 'tray-icon.ico'),
+          path.join(assetsDir, 'icon.png'),
+          path.join(assetsDir, 'icon.ico'),
+        ];
+
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
+}
+
 function isSafeExternalUrl(rawUrl) {
   return parseHttpUrl(rawUrl) !== null;
 }
@@ -518,5 +584,7 @@ module.exports = {
   readBundledDesktopApiBaseUrl,
   resolveDesktopRuntimeConfig,
   resolveLocalDistFile,
+  resolveMainWindowIconPath,
+  resolveTrayIconPath,
   resolveWindowIconPath,
 };

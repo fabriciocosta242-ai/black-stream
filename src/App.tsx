@@ -110,6 +110,7 @@ import {
   closePublishSession,
   closeWatchSession,
   createInitialSimultaneousState,
+  leavePublishWorkspace,
   openPublishWorkspace,
   openWatchSession,
   setSimultaneousLayoutMode,
@@ -262,10 +263,19 @@ function prefetchBroadcastChunk(): void {
 const ViewLoadingFallback = memo(function ViewLoadingFallback() {
   return (
     <div
-      className="flex-1 min-h-[320px] flex items-center justify-center px-6 py-16 text-xs text-[#A1A1AA]"
+      className="flex-1 min-h-[320px] flex flex-col items-center justify-center gap-3 px-6 py-16 text-xs text-[#A1A1AA]"
       aria-busy="true"
     >
-      Carregando...
+      <img
+        src="/assets/black-stream-icon-01.png"
+        alt="BLACK STREAM"
+        width={64}
+        height={64}
+        decoding="async"
+        draggable={false}
+        className="w-16 h-16 object-contain select-none"
+      />
+      <span>Carregando...</span>
     </div>
   );
 });
@@ -1404,6 +1414,72 @@ function MainBlackStreamApp() {
       document.documentElement.removeAttribute('data-bs-video-active');
     };
   }, [simultaneousState.watch, isBroadcastLive]);
+
+  // Desktop-only (v1.0.6): sync real app activity state (idle / broadcasting / watching)
+  // to Electron's state-based resource manager so idle/unfocused windows drop GPU usage near 0%
+  // while active streams and Mini Tela remain unthrottled and fluid.
+  useEffect(() => {
+    if (!getPlatformCapabilities().isDesktop) return undefined;
+    const bridge = window.blackStreamDesktop;
+    const nextState: 'idle' | 'broadcasting' | 'watching' = isBroadcastLive
+      ? 'broadcasting'
+      : simultaneousState.watch
+        ? 'watching'
+        : 'idle';
+    const miniTelaPlaying = Boolean(
+      desktopMiniBlackOpen &&
+        simultaneousState.watch &&
+        !watchMiniBlackSnapshot?.localPaused,
+    );
+    bridge?.setDesktopActivityState?.({
+      state: nextState,
+      miniTelaPlaying,
+    });
+    return undefined;
+  }, [
+    isBroadcastLive,
+    simultaneousState.watch,
+    desktopMiniBlackOpen,
+    watchMiniBlackSnapshot?.localPaused,
+  ]);
+
+  // Desktop-only (v1.0.6): apply OS window power state (active / idle-unfocused / hidden)
+  // strictly on Desktop so unfocused/occluded windows pause GPU animations when behind games.
+  useEffect(() => {
+    if (!getPlatformCapabilities().isDesktop) return undefined;
+    const bridge = window.blackStreamDesktop;
+    const applyPolicy = (policy: {
+      effectiveState?: string;
+      mainWindowPowerState?: string;
+      pauseAnimations?: boolean;
+    }) => {
+      const powerAttr =
+        policy.mainWindowPowerState === 'hidden'
+          ? 'hidden'
+          : policy.pauseAnimations
+            ? 'idle-unfocused'
+            : 'active';
+      document.documentElement.setAttribute('data-bs-desktop-power', powerAttr);
+      if (policy.effectiveState) {
+        document.documentElement.setAttribute(
+          'data-bs-desktop-activity',
+          policy.effectiveState,
+        );
+      }
+    };
+
+    void bridge?.getDesktopResourceState?.().then((policy) => {
+      if (policy) applyPolicy(policy);
+    });
+    const dispose = bridge?.onDesktopPowerState?.((policy) => {
+      applyPolicy(policy);
+    });
+    return () => {
+      dispose?.();
+      document.documentElement.removeAttribute('data-bs-desktop-power');
+      document.documentElement.removeAttribute('data-bs-desktop-activity');
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -3359,19 +3435,26 @@ function MainBlackStreamApp() {
     [],
   );
   const handleClosePublishSessionOnly = useCallback(() => {
+    if (
+      isBroadcastLiveRef.current ||
+      simultaneousStateRef.current.publish.isLive
+    ) {
+      navigateTo({ view: activeShellTab });
+      return;
+    }
     isBroadcastLiveRef.current = false;
     setIsBroadcastLive(false);
     setBroadcastOverlaySnapshot(null);
     window.blackStreamDesktop?.setDesktopLiveState?.(false);
     setSimultaneousState((prev) => {
-      const updated = closePublishSession(prev);
+      const updated = leavePublishWorkspace(prev, false);
       simultaneousStateRef.current = updated;
       return updated;
     });
     if (!simultaneousStateRef.current.watch) {
       setRoute({ view: activeShellTab });
     }
-  }, [activeShellTab]);
+  }, [activeShellTab, navigateTo]);
   const handleCloseWatchSessionOnly = useCallback(() => {
     setSimultaneousState((prev) => {
       const updated = closeWatchSession(prev);
@@ -4042,13 +4125,24 @@ function MainBlackStreamApp() {
 
         <footer className="border-t border-white/[0.06] py-5 px-4 sm:px-8 lg:px-10 mt-auto">
           <div className="max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#71717A]">
-            <span className="bs-brand-wordmark font-display font-semibold tracking-tight text-white/90 inline-flex items-center">
+            <span className="bs-brand-wordmark font-display font-semibold tracking-tight text-white/90 inline-flex items-center gap-2">
               {activeAnimeTheme ? (
                 <AnimeBrandLogo theme={activeAnimeTheme} size="footer" />
               ) : (
                 <>
-                  <span className="bs-brand-black">BLACK</span>{' '}
-                  <span className="bs-brand-stream text-[var(--bs-accent-bright)]">STREAM</span>
+                  <img
+                    src="/assets/black-stream-icon-01.png"
+                    alt=""
+                    width={24}
+                    height={24}
+                    decoding="async"
+                    draggable={false}
+                    className="w-6 h-6 object-contain shrink-0 select-none"
+                  />
+                  <span>
+                    <span className="bs-brand-black">BLACK</span>{' '}
+                    <span className="bs-brand-stream text-[var(--bs-accent-bright)]">STREAM</span>
+                  </span>
                 </>
               )}
             </span>

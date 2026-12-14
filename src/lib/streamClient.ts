@@ -16,6 +16,7 @@ import {
 } from '../shared/types';
 import { isBackendApiAvailable, resolveApiUrl } from './apiBase';
 import { isElectronDesktopEnvironment } from './platform';
+import { getPlatformRuntimeTerm } from './streamStabilityTracker';
 import {
   applyRawDisplayAudioConstraints,
   buildRawDisplayAudioConstraints,
@@ -196,6 +197,10 @@ export async function sendStreamHeartbeat(
   },
   streamMode: StreamMode = 'friends',
   onConnectedViewers?: (viewers: ConnectedStreamViewer[]) => void,
+  options?: {
+    onNotFound?: () => void;
+    onEnded?: () => void;
+  },
 ): Promise<PublicStream | null> {
   try {
     const url = `${streamBasePath(streamMode)}/${encodeURIComponent(roomName)}/heartbeat`;
@@ -208,6 +213,14 @@ export async function sendStreamHeartbeat(
       },
       body,
     });
+    if (res.status === 410) {
+      options?.onEnded?.();
+      return null;
+    }
+    if (res.status === 404) {
+      options?.onNotFound?.();
+      return null;
+    }
     if (!res.ok) return null;
     const data = (await res.json()) as {
       stream?: PublicStream;
@@ -222,25 +235,108 @@ export async function sendStreamHeartbeat(
   }
 }
 
+export async function refreshStreamIceCredentials(params: {
+  roomName: string;
+  streamMode?: StreamMode;
+  hostSecret?: string | null;
+  peerId?: string | null;
+}): Promise<import('../shared/types').P2PSignalingBootstrap | null> {
+  const { roomName, streamMode = 'friends', hostSecret = null, peerId = null } = params;
+  try {
+    const url = `${streamBasePath(streamMode)}/${encodeURIComponent(roomName)}/refresh-ice`;
+    const extraHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (hostSecret) {
+      extraHeaders['X-Host-Secret'] = hostSecret;
+    }
+    const res = await fetchWithAuthRetry(url, {
+      method: 'POST',
+      extraHeaders,
+      body: JSON.stringify(peerId ? { peerId } : {}),
+      retryOn401: streamMode !== 'guest-private',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      p2p?: import('../shared/types').P2PSignalingBootstrap;
+    };
+    return data.p2p ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export interface EndStreamSessionResult {
+  ok: boolean;
+  status: number;
+  error: string | null;
+}
+
 export async function endStreamSession(
   roomName: string,
   hostSecret: string,
   streamMode: StreamMode = 'friends',
-): Promise<void> {
-  try {
-    const url = `${streamBasePath(streamMode)}/${encodeURIComponent(roomName)}/end`;
-    const body = JSON.stringify({ hostSecret });
-    await fetchWithAuthRetry(url, {
-      method: 'POST',
-      extraHeaders: {
-        'Content-Type': 'application/json',
-        'X-Host-Secret': hostSecret,
-      },
-      body,
-    });
-  } catch {
-    // Ignore network failures during teardown
+): Promise<EndStreamSessionResult> {
+  // Prefer Electron main-process authenticated proxy teardown on Desktop so the
+  // request cannot be cancelled if the user closes the window immediately after stopping.
+  const desktopBridge =
+    typeof window !== 'undefined' ? window.blackStreamDesktop : undefined;
+  if (typeof desktopBridge?.endDesktopBroadcastSession === 'function') {
+    try {
+      const guestSessionToken =
+        streamMode === 'guest-private' ? getStoredGuestStreamSessionToken() : null;
+      const mainRes = await desktopBridge.endDesktopBroadcastSession({
+        roomName,
+        hostSecret,
+        streamMode,
+        guestSessionToken,
+      });
+      if (mainRes?.ok) {
+        return {
+          ok: true,
+          status: typeof mainRes.status === 'number' ? mainRes.status : 200,
+          error: null,
+        };
+      }
+    } catch {
+      // Fall through to standard authenticated HTTP teardown below
+    }
   }
+
+  const url = `${streamBasePath(streamMode)}/${encodeURIComponent(roomName)}/end`;
+  const body = JSON.stringify({ hostSecret });
+  let lastStatus = 0;
+  let lastError: string | null = null;
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const res = await fetchWithAuthRetry(url, {
+        method: 'POST',
+        extraHeaders: {
+          'Content-Type': 'application/json',
+          'X-Host-Secret': hostSecret,
+        },
+        body,
+        retryOn401: streamMode !== 'guest-private',
+      });
+      lastStatus = res.status;
+      if (res.ok || res.status === 404 || res.status === 410) {
+        return { ok: true, status: res.status, error: null };
+      }
+      lastError = `HTTP ${res.status}`;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Falha de rede ao encerrar transmissão.';
+    }
+    if (attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
+  return {
+    ok: false,
+    status: lastStatus,
+    error: lastError ?? 'Não foi possível confirmar o encerramento no servidor.',
+  };
 }
 
 export function sendEndStreamBeacon(
@@ -328,10 +424,26 @@ export async function regenerateGuestStreamInvite(
   return data;
 }
 
+export interface RejoinRestoreMetadata {
+  restoreIfMissing: true;
+  title?: string;
+  quality?: StreamQuality;
+  fps?: StreamFps;
+  actualWidth?: number | null;
+  actualHeight?: number | null;
+  actualFps?: number | null;
+  hasTabAudio?: boolean;
+  displaySurface?: StartStreamRequest['displaySurface'];
+  isPrivate?: boolean;
+  inviteCode?: string | null;
+  p2pChannelId?: string | null;
+}
+
 export async function rejoinStreamSession(
   roomName: string,
   hostSecret: string,
   streamMode: StreamMode = 'friends',
+  restoreMetadata?: RejoinRestoreMetadata,
 ): Promise<RejoinStreamResponse> {
   const extraHeaders = {
     'Content-Type': 'application/json',
@@ -342,6 +454,8 @@ export async function rejoinStreamSession(
     {
       method: 'POST',
       extraHeaders,
+      ...(restoreMetadata ? { body: JSON.stringify(restoreMetadata) } : {}),
+      retryOn401: streamMode !== 'guest-private',
     },
   );
   const data = (await res.json()) as RejoinStreamResponse & { error?: string };
@@ -648,20 +762,12 @@ export async function captureExclusiveTabScreen(
     );
   }
 
-  const targetPreset = QUALITY_PRESETS[quality];
   const rawAudioConstraints = buildRawDisplayAudioConstraints();
   const baseVideoConstraints = {
     frameRate: { ideal: fps },
   };
-  const videoConstraints = isElectronDesktopEnvironment()
-    ? {
-        width: { ideal: targetPreset.width },
-        height: { ideal: targetPreset.height },
-        frameRate: { ideal: fps },
-      }
-    : baseVideoConstraints;
   const preferredVideoConstraints = {
-    ...videoConstraints,
+    ...baseVideoConstraints,
     displaySurface: preferredSurface,
   } as MediaTrackConstraints;
 
@@ -714,6 +820,8 @@ export async function captureExclusiveTabScreen(
         err.name === 'NotAllowedError' ||
         err.name === 'SecurityError'
       ) {
+        const isDesktop = isElectronDesktopEnvironment();
+        const runtimeTerm = getPlatformRuntimeTerm('chrome-or-app');
         if (
           msgLower.includes('policy') ||
           msgLower.includes('disallowed') ||
@@ -721,22 +829,26 @@ export async function captureExclusiveTabScreen(
         ) {
           throw new ScreenCaptureError(
             'iframe-policy',
-            'O navegador bloqueou a captura de tela dentro deste quadro (iframe). Abra o BLACK STREAM em uma nova guia do Chrome para compartilhar sua tela.',
+            isDesktop
+              ? 'O aplicativo Desktop bloqueou a política de captura de tela. Reinicie o aplicativo.'
+              : 'O navegador bloqueou a captura de tela dentro deste quadro (iframe). Abra o BLACK STREAM em uma nova guia do Chrome para compartilhar sua tela.',
             `${err.name}: ${err.message}`,
           );
         }
         if (msgLower.includes('system')) {
           throw new ScreenCaptureError(
             'system-denied',
-            'O sistema operacional bloqueou a gravação de tela para o Google Chrome. Ative a permissão de Gravação de Tela nas configurações de privacidade do sistema e reabra o Chrome.',
+            `O sistema operacional bloqueou a gravação de tela para ${runtimeTerm}. Ative a permissão de Gravação de Tela nas configurações de privacidade do sistema e reabra ${runtimeTerm}.`,
             `${err.name}: ${err.message}`,
           );
         }
         throw new ScreenCaptureError(
           'user-cancelled',
-          support.inIframe
-            ? 'Compartilhamento cancelado ou bloqueado pelo quadro incorporado. Se o seletor do Chrome não abriu, abra o BLACK STREAM em uma nova guia.'
-            : 'Compartilhamento cancelado no seletor do Chrome.',
+          isDesktop
+            ? 'Compartilhamento cancelado no seletor de captura do aplicativo Desktop.'
+            : support.inIframe
+              ? 'Compartilhamento cancelado ou bloqueado pelo quadro incorporado. Se o seletor do Chrome não abriu, abra o BLACK STREAM em uma nova guia.'
+              : 'Compartilhamento cancelado no seletor do Chrome.',
           `${err.name}: ${err.message}`,
         );
       } else {
@@ -820,8 +932,9 @@ export async function captureExclusiveTabScreen(
       audioTrack = await keepSingleLiveAudioTrack(liveAudioCandidate);
     } else {
       stopAllAudioTracks();
-      audioNotice =
-        'Tela inteira compartilhada sem áudio. O Chrome ou o sistema operacional não disponibilizou faixa de áudio para esta tela (ou a opção de compartilhar áudio não foi marcada no seletor).';
+      audioNotice = isElectronDesktopEnvironment()
+        ? 'Tela inteira compartilhada sem áudio. O Windows ou o aplicativo Desktop não disponibilizou faixa de áudio para esta tela (verifique a opção de captura de áudio).'
+        : 'Tela inteira compartilhada sem áudio. O Chrome ou o sistema operacional não disponibilizou faixa de áudio para esta tela (ou a opção de compartilhar áudio não foi marcada no seletor).';
     }
   } else if (displaySurface === 'window') {
     // Preserve strict isolated window audio by default: only keep system loopback audio
@@ -910,42 +1023,46 @@ export async function applyVideoCaptureConstraints(
     preMeta.settingsHeight > targetPreset.height;
 
   const isDesktop = isElectronDesktopEnvironment();
-  const desktopMinFps = fps >= 60 ? 30 : Math.min(24, fps);
+  const minFpsFloor = fps >= 60 ? 30 : Math.min(24, fps);
 
-  // Apply frameRate constraints by default, and only cap width/height when the
-  // captured surface strictly exceeds the selected preset (e.g. 1440p/4K monitor
-  // broadcasting at 1080p) so LiveKit announces accurate SFU layer heights while
-  // never forcing upscaling or window down-throttling on <=1080p sources.
-  // On Windows Desktop Electron, include a safe min frameRate floor first so WGC
-  // sustains smooth 60/90/120 FPS pacing instead of settling at ~17 FPS.
+  // Apply frameRate constraints on BOTH Web and Desktop, avoiding unnecessary capture-stage
+  // rescaling (`resizeMode: 'none'`) when the source fits the preset, and only capping width/height
+  // when the captured surface strictly exceeds the selected preset (e.g. 4K monitor broadcasting 1080p).
+  // A safe min frameRate floor keeps WGC/Chromium pacing active near 60/90/120 FPS with clean fallbacks.
   const candidateConstraints: Array<
     MediaTrackConstraints & Record<string, unknown>
   > = [
-    ...(isDesktop && captureExceedsPreset
+    ...(captureExceedsPreset
       ? [
           {
             width: { max: targetPreset.width },
             height: { max: targetPreset.height },
-            frameRate: { ideal: fps, min: desktopMinFps },
+            frameRate: { ideal: fps, min: minFpsFloor, max: fps },
           },
-        ]
-      : []),
-    ...(captureExceedsPreset
-      ? [
+          {
+            width: { max: targetPreset.width },
+            height: { max: targetPreset.height },
+            frameRate: { ideal: fps, min: minFpsFloor },
+          },
           {
             width: { max: targetPreset.width },
             height: { max: targetPreset.height },
             frameRate: { ideal: fps },
           },
         ]
-      : []),
-    ...(isDesktop
-      ? [
+      : [
           {
-            frameRate: { ideal: fps, min: desktopMinFps },
+            frameRate: { ideal: fps, min: minFpsFloor, max: fps },
+            resizeMode: 'none',
           },
-        ]
-      : []),
+          {
+            frameRate: { ideal: fps, max: fps },
+            resizeMode: 'none',
+          },
+        ]),
+    {
+      frameRate: { ideal: fps, min: minFpsFloor },
+    },
     {
       frameRate: { ideal: fps },
     },
@@ -990,7 +1107,8 @@ export async function applyVideoCaptureConstraints(
     const fpsLabel = effectiveCapFps
       ? `${effectiveCapFps} FPS`
       : 'taxa de quadros reduzida';
-    qualityNotice = `Seu navegador, tela ou dispositivo entregou ${fpsLabel} na captura (abaixo de ${fps} FPS solicitados).`;
+    const runtimeLabel = isDesktop ? 'O aplicativo Desktop' : 'Seu navegador';
+    qualityNotice = `${runtimeLabel}, tela ou dispositivo entregou ${fpsLabel} na captura (abaixo de ${fps} FPS solicitados).`;
   } else if (heightLimited) {
     qualityNotice = `A fonte capturada entregou ${actualWidth ?? '?'}×${actualHeight} (abaixo de ${targetPreset.height}p — verifique escala DPI do sistema ou tamanho da janela).`;
   }

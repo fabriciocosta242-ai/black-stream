@@ -798,6 +798,42 @@ function buildGpuSelectionSummary(params) {
         launchSwitchesApplied.includes('--force_low_power_gpu')
       ));
 
+  const crossAdapterCopyLikely = Boolean(
+    captureGpu &&
+      activeElectronGpu &&
+      captureGpu.id &&
+      activeElectronGpu.id &&
+      captureGpu.id !== activeElectronGpu.id,
+  );
+
+  const vramCandidate = activeElectronGpu || selectedGpu || null;
+  const vramPct =
+    vramCandidate && typeof vramCandidate.vramUsagePercent === 'number'
+      ? vramCandidate.vramUsagePercent
+      : null;
+  const vramContentionRisk =
+    vramPct === null
+      ? 'unknown'
+      : vramPct >= 85
+        ? 'high'
+        : vramPct >= 70
+          ? 'moderate'
+          : 'low';
+
+  const hasHybridMultiGpu = Boolean(bestDedicated && bestIntegrated);
+  let hybridGuidance = null;
+  if (hasHybridMultiGpu) {
+    if (crossAdapterCopyLikely) {
+      hybridGuidance = `Cópia entre adaptadores detectada: o monitor/captura está em ${captureGpu.name}, enquanto o Electron roda em ${activeElectronGpu.name}. Essa transferência via PCIe pode limitar a captura em ~30–40 FPS sob carga 3D.`;
+    } else if (effectiveTargetMode === 'dedicated' && vramContentionRisk === 'high') {
+      hybridGuidance = `VRAM alta na GPU dedicada (${bestDedicated.name}). Em jogos pesados, reduza o limite de FPS do jogo em ~10% ou teste GPU integrada (${bestIntegrated.name}) se o jogo sofrer engasgos.`;
+    } else if (effectiveTargetMode === 'dedicated') {
+      hybridGuidance = `Sistema híbrido (${bestDedicated.name} + ${bestIntegrated.name}): GPU dedicada selecionada para codificação HW (${bestDedicated.encoderFamily}). Evite 100% de carga 3D/VRAM no jogo para manter 60 FPS na captura WGC.`;
+    } else if (effectiveTargetMode === 'integrated') {
+      hybridGuidance = `Sistema híbrido usando GPU integrada (${bestIntegrated.name} · ${bestIntegrated.encoderFamily}) para aliviar a GPU dedicada (${bestDedicated.name}) durante jogos pesados.`;
+    }
+  }
+
   return {
     preference,
     activePreferenceAtLaunch,
@@ -816,7 +852,7 @@ function buildGpuSelectionSummary(params) {
     captureGpuId: captureGpu ? captureGpu.id : null,
     captureGpuName: captureGpu ? captureGpu.name : null,
     captureGpuKind: captureGpu ? captureGpu.kind : 'unknown',
-    hasHybridMultiGpu: Boolean(bestDedicated && bestIntegrated),
+    hasHybridMultiGpu,
     dedicatedGpuAvailable: Boolean(bestDedicated),
     dedicatedGpuCompatible,
     dedicatedGpuName: bestDedicated ? bestDedicated.name : null,
@@ -824,6 +860,19 @@ function buildGpuSelectionSummary(params) {
     integratedGpuCompatible,
     integratedGpuName: bestIntegrated ? bestIntegrated.name : null,
     gpuMismatchDetected,
+    crossAdapterCopyLikely,
+    vramContentionRisk,
+    gpuEngineMetrics: {
+      threeDPercent: null,
+      videoEncodePercent: null,
+      copyPercent: null,
+      status: 'unavailable',
+      reason:
+        'Windows/Electron não expõe uso por motor GPU (3D / Video Encode / Copy) sem contador PDH nativo.',
+    },
+    hybridGuidance,
+    chromiumGpuControlDisclosure:
+      'Electron controla a preferência de adaptador DXGI/ANGLE e aceleração de vídeo na inicialização; a GPU que renderiza o jogo e a saída física do monitor continuam sob controle do Windows e do driver.',
     requiresRestart,
     launchSwitchesApplied: Array.isArray(launchSwitchesApplied)
       ? [...launchSwitchesApplied]

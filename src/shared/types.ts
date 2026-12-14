@@ -379,6 +379,8 @@ export interface RejoinStreamResponse {
   wsUrl: string;
   token: string;
   hostIdentity: string;
+  hostSecret?: string;
+  restored?: boolean;
   streamMode?: StreamMode;
   accessCode?: string;
   inviteCode?: string;

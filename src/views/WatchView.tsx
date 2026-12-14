@@ -53,6 +53,7 @@ import {
   type ShortcutMap,
 } from '../lib/shortcuts';
 import {
+  createUnthrottledMiniTelaTicker,
   encodeCanvasToBinaryAsync,
   encodeCanvasToDataUrlAsync,
   MiniBlackFrameScheduler,
@@ -103,8 +104,10 @@ import {
   JoinStreamError,
   joinStreamSession,
   leaveStreamSession,
+  refreshStreamIceCredentials,
   subscribeStreamEvents,
 } from '../lib/streamClient';
+import { createBackgroundSafeInterval } from '../lib/streamStabilityTracker';
 import {
   recordRouteTransition,
   recordStreamLifecycleEvent,
@@ -128,6 +131,10 @@ import {
   VideoContinuityGuard,
   type InterruptionCause,
 } from '../lib/streamContinuity';
+import {
+  PresentedFrameTimingTracker,
+  type PresentedFrameTimingSnapshot,
+} from '../lib/webStreamOptimization';
 import {
   QUALITY_PRESETS,
   type JoinStreamResponse,
@@ -403,6 +410,8 @@ export function WatchView({
   externalMiniBlackViewportRef.current = externalMiniBlackViewport;
   const [miniBlackPipelineStats, setMiniBlackPipelineStats] =
     useState<MiniBlackSchedulerStats | null>(null);
+  const [miniBlackPresentedTiming, setMiniBlackPresentedTiming] =
+    useState<PresentedFrameTimingSnapshot | null>(null);
   const resolvedStreamMode: StreamMode =
     streamMode ??
     initialJoinResponse?.stream.streamMode ??
@@ -1117,7 +1126,7 @@ export function WatchView({
         setP2pTelemetry(null);
 
         if (resolvedTransport === 'p2p' && joinRes.p2p) {
-          const MAX_P2P_AUTO_RECONNECTS = 3;
+          const MAX_P2P_AUTO_RECONNECTS = 5;
 
           const clearPendingAutoReconnect = () => {
             if (p2pReconnectTimerRef.current !== null) {
@@ -2517,6 +2526,7 @@ export function WatchView({
     if (!isElectronMiniBlackActive) {
       miniBlackSchedulerRef.current = null;
       setMiniBlackPipelineStats(null);
+      setMiniBlackPresentedTiming(null);
       return undefined;
     }
     const bridge = window.blackStreamDesktop;
@@ -2539,10 +2549,10 @@ export function WatchView({
     }
 
     const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (!ctx) return undefined;
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
 
     const frameProfile = computeMiniBlackFrameProfile(
       externalMiniBlackWindowMode,
@@ -2562,22 +2572,105 @@ export function WatchView({
     miniBlackSchedulerRef.current = scheduler;
 
     let active = true;
-    let timerId: number | null = null;
     let lastStatsPublishAt = 0;
+    let lastRvfcAt = 0;
+    let latestPresentedFrames: number | null = null;
+    let rvfcHandle: number | null = null;
+    const presentedTimingTracker = new PresentedFrameTimingTracker(180);
+    let rvfcVideoRef: (HTMLVideoElement & {
+      requestVideoFrameCallback?: (
+        cb: (now: number, metadata: { presentedFrames?: number }) => void,
+      ) => number;
+      cancelVideoFrameCallback?: (handle: number) => void;
+    }) | null = null;
 
-    const runNextTick = async () => {
+    // Watchdog Web Worker ticker: yields completely while rVFC is delivering frames smoothly
+    // (eliminating concurrent render loops & IPC contention) and immediately takes over at
+    // full target FPS whenever Chromium pauses rVFC (mainWindow hidden/minimized behind a game).
+    const ticker = createUnthrottledMiniTelaTicker(() => {
+      if (!active) return;
+      const rvfcIsHealthy =
+        rvfcHandle !== null &&
+        lastRvfcAt > 0 &&
+        performance.now() - lastRvfcAt < 48;
+      if (rvfcIsHealthy) {
+        ticker.scheduleNext(Math.max(32, scheduler.getCurrentIntervalMs()));
+        return;
+      }
+      void pumpFrame(false);
+    });
+
+    const detachRvfc = () => {
+      if (rvfcHandle !== null && rvfcVideoRef?.cancelVideoFrameCallback) {
+        try {
+          rvfcVideoRef.cancelVideoFrameCallback(rvfcHandle);
+        } catch {
+          // ignore
+        }
+      }
+      rvfcHandle = null;
+      rvfcVideoRef = null;
+    };
+
+    const ensureRvfcAttached = (video: HTMLVideoElement | null) => {
+      if (!active || !video) return;
+      const extVideo = video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (
+          cb: (now: number, metadata: { presentedFrames?: number }) => void,
+        ) => number;
+        cancelVideoFrameCallback?: (handle: number) => void;
+      };
+      if (typeof extVideo.requestVideoFrameCallback !== 'function') return;
+      if (rvfcVideoRef === extVideo && rvfcHandle !== null) return;
+      detachRvfc();
+      rvfcVideoRef = extVideo;
+      const onVideoFrame = (
+        now: number,
+        metadata: { presentedFrames?: number },
+      ) => {
+        if (!active) return;
+        rvfcHandle = null;
+        lastRvfcAt = performance.now();
+        if (typeof metadata?.presentedFrames === 'number') {
+          latestPresentedFrames = metadata.presentedFrames;
+        }
+        presentedTimingTracker.recordPresentation(now, metadata?.presentedFrames);
+        void pumpFrame(true);
+        if (active && rvfcVideoRef === extVideo) {
+          try {
+            rvfcHandle = extVideo.requestVideoFrameCallback!(onVideoFrame);
+          } catch {
+            rvfcHandle = null;
+          }
+        }
+      };
+      try {
+        rvfcHandle = extVideo.requestVideoFrameCallback(onVideoFrame);
+      } catch {
+        rvfcHandle = null;
+      }
+    };
+
+    const pumpFrame = async (fromRvfc: boolean) => {
       if (!active) return;
       const video = videoElRef.current;
+      if (video && video.paused && !localPausedRef.current && video.readyState >= 2) {
+        void video.play().catch(() => {});
+      }
+      ensureRvfcAttached(video);
       await scheduler.tick({
         video,
         localPaused: localPausedRef.current,
+        presentedFrames: latestPresentedFrames,
+        liveStream: true,
         encodeFrame: async ({ width, height, quality, mimeType }) => {
           if (!active || !video) return null;
           if (canvas.width !== width || canvas.height !== height) {
             canvas.width = width;
             canvas.height = height;
             ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality = 'high';
+            ctx.imageSmoothingQuality =
+              externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
           }
           ctx.drawImage(video, 0, 0, width, height);
           if (useBinaryTransport) {
@@ -2588,17 +2681,17 @@ export function WatchView({
         onFrame: (frame, meta) => {
           if (!active) return;
           if (useBinaryTransport && frame instanceof Uint8Array) {
-            const statsSnap = scheduler.getStats();
+            const currentInterval = Math.max(1, scheduler.getCurrentIntervalMs());
             bridge?.sendElectronMiniBlackFrameBinary?.({
               bytes: frame,
-              mimeType: frameProfile.mimeType,
+              mimeType: meta.mimeType,
               width: meta.width,
               height: meta.height,
               sourceWidth: meta.sourceWidth,
               sourceHeight: meta.sourceHeight,
               capturedAt: Date.now(),
               encodeMs: meta.encodeMs,
-              targetFps: statsSnap.targetFps,
+              targetFps: Math.round(1000 / currentInterval),
               sequence: meta.sequence,
             });
           } else if (typeof frame === 'string') {
@@ -2608,24 +2701,29 @@ export function WatchView({
           if (now - lastStatsPublishAt >= 1000) {
             lastStatsPublishAt = now;
             setMiniBlackPipelineStats(scheduler.getStats());
+            const presentedSnap = presentedTimingTracker.getSnapshot();
+            setMiniBlackPresentedTiming(presentedSnap.sampleCount > 0 ? presentedSnap : null);
           }
         },
       });
       if (!active) return;
-      timerId = window.setTimeout(() => {
-        void runNextTick();
-      }, scheduler.getCurrentIntervalMs());
+      if (!fromRvfc) {
+        // Keep unthrottled Web Worker watchdog armed so if mainWindow becomes hidden/occluded
+        // and Chromium pauses rVFC, Mini Tela continues smoothly at full target FPS without
+        // competing with rVFC while mainWindow is visible.
+        ticker.scheduleNext(scheduler.getCurrentIntervalMs());
+      }
     };
 
-    void runNextTick();
+    void pumpFrame(false);
     return () => {
       active = false;
+      detachRvfc();
+      ticker.stop();
       scheduler.dispose();
+      presentedTimingTracker.reset();
       if (miniBlackSchedulerRef.current === scheduler) {
         miniBlackSchedulerRef.current = null;
-      }
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
       }
     };
   }, [isElectronMiniBlackActive, applyPreferencesToPublication]);
@@ -2649,6 +2747,40 @@ export function WatchView({
     muted,
     volume,
   ]);
+
+  // Proactive 50-minute Supabase auth + TURN & signaling token refresh while watching a P2P stream
+  // (keeps 1-hour Supabase JWTs and 4-6h TURN/signaling credentials continuously fresh on 2h-4h+ streams)
+  useEffect(() => {
+    if (activeTransport !== 'p2p' || connectionState !== ConnectionState.Connected) {
+      return undefined;
+    }
+    const FIFTY_MINUTES_MS = 50 * 60 * 1000;
+    let cancelled = false;
+
+    const stopRefresh = createBackgroundSafeInterval(() => {
+      if (cancelled || !p2pSessionRef.current) return;
+      void refreshStreamIceCredentials({
+        roomName,
+        streamMode,
+        peerId: viewerIdentityRef.current ?? undefined,
+      })
+        .then((res) => {
+          if (cancelled || !res || !p2pSessionRef.current) return;
+          p2pSessionRef.current.refreshIceServers(
+            res.iceServers as RTCIceServer[],
+            res.signalingToken,
+          );
+        })
+        .catch(() => {
+          // Non-fatal: active media stays alive and reconnect path will retry if needed
+        });
+    }, FIFTY_MINUTES_MS);
+
+    return () => {
+      cancelled = true;
+      stopRefresh();
+    };
+  }, [activeTransport, connectionState, roomName, streamMode]);
 
   // Read real WebRTC + playback telemetry in background and run independent per-viewer adaptation
   useEffect(() => {
@@ -2730,17 +2862,17 @@ export function WatchView({
             telemetry.decodedFps ??
             telemetry.receivedFps;
 
-          // Desktop Windows P2P low-latency adaptive jitter buffer (Parsec-inspired):
-          // dynamically keeps playout around 18-35 ms on healthy connections and expands
-          // smoothly under jitter/loss without breaking A/V sync.
-          if (isDesktopWindowsAudioEnhancedRuntime() && p2pSessionRef.current) {
+          // P2P synchronized A/V adaptive jitter buffer (Desktop Windows ultra-low-latency,
+          // Web & Mobile adaptive to Wi-Fi/cellular jitter without unnecessary frame drops or A/V drift).
+          if (p2pSessionRef.current) {
+            const isDesktopRuntime = isDesktopWindowsAudioEnhancedRuntime();
             const bufferDecision = computeDesktopReceiverTargetBufferMs({
               jitterMs: telemetry.jitterMs,
               lossRate: telemetry.lossRate,
               freezeDelta: telemetry.freezeDelta,
               fps: effectiveFps ?? getSourceMaxFps(streamInfoRef.current),
               previousTargetMs: desktopTargetBufferMsRef.current,
-              preferUltraLowLatency: true,
+              preferUltraLowLatency: isDesktopRuntime,
             });
             desktopTargetBufferMsRef.current = bufferDecision.targetMs;
             applySyncPlayoutDelay(
@@ -2756,6 +2888,8 @@ export function WatchView({
           );
           const currentSourceMaxFps = Math.max(
             getSourceMaxFps(streamInfoRef.current),
+            telemetry.receivedFps ?? 0,
+            telemetry.decodedFps ?? 0,
             effectiveFps ?? 0,
           );
 
@@ -3390,7 +3524,18 @@ export function WatchView({
       void handleUnlockAudio();
       return;
     }
+    const willUnmute = mutedRef.current;
     setMuted((m) => !m);
+    if (willUnmute) {
+      const audioEl = audioElRef.current;
+      if (audioEl) {
+        audioEl.muted = false;
+        audioEl.play().catch(() => {
+          setCanPlaybackAudio(false);
+        });
+      }
+      setAudioUnlockTrigger((n) => n + 1);
+    }
   }, [canPlaybackAudio, handleUnlockAudio]);
 
   pipKeyActionsRef.current = {
@@ -3565,11 +3710,13 @@ export function WatchView({
         ? `${streamInfo.actualHeight}p`
         : '--';
   const miniBlackFpsText =
-    receivedStats.fps && receivedStats.fps > 0
-      ? `${Math.round(receivedStats.fps)} FPS`
-      : streamInfo?.actualFps
-        ? `${Math.round(streamInfo.actualFps)} FPS`
-        : '--';
+    miniBlackPresentedTiming?.presentedFps && miniBlackPresentedTiming.presentedFps > 0
+      ? `${Math.round(miniBlackPresentedTiming.presentedFps)} FPS`
+      : receivedStats.fps && receivedStats.fps > 0
+        ? `${Math.round(receivedStats.fps)} FPS`
+        : streamInfo?.actualFps
+          ? `${Math.round(streamInfo.actualFps)} FPS`
+          : '--';
   const miniBlackIsReconnecting =
     connectionState === ConnectionState.Reconnecting ||
     isRecoveringVideo ||
@@ -4015,7 +4162,18 @@ export function WatchView({
                 onChange={(e) => {
                   const next = Number(e.target.value);
                   setVolume(next);
-                  if (next > 0 && muted) setMuted(false);
+                  if (next > 0 && (muted || !canPlaybackAudio)) {
+                    setMuted(false);
+                    setCanPlaybackAudio(true);
+                    const audioEl = audioElRef.current;
+                    if (audioEl) {
+                      audioEl.muted = false;
+                      audioEl.play().catch(() => {
+                        setCanPlaybackAudio(false);
+                      });
+                    }
+                    setAudioUnlockTrigger((n) => n + 1);
+                  }
                 }}
                 aria-label="Volume"
                 className="w-24 sm:w-32 accent-[#DC2626] cursor-pointer"
@@ -4359,7 +4517,18 @@ export function WatchView({
             {activeTransport === 'p2p' && (
               <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[11px] text-[#A1A1AA]">
                 <span>
+                  Rota: {p2pTelemetry?.connectionPathLabel ?? 'Desconhecido'}
+                </span>
+                <span className="text-[#52525B]">·</span>
+                <span>
                   ICE: {p2pTelemetry?.dominantCandidateType ?? 'aguardando'}
+                </span>
+                <span className="text-[#52525B]">·</span>
+                <span>
+                  Sinalização:{' '}
+                  {p2pTelemetry?.signalingConnected === false
+                    ? 'Reconectando'
+                    : 'Ativa'}
                 </span>
                 <span className="text-[#52525B]">·</span>
                 <span>
@@ -4386,6 +4555,29 @@ export function WatchView({
                       <span>RTT: {p2pTelemetry.rttMs} ms</span>
                     </>
                   )}
+                {typeof p2pTelemetry?.cumulativePacketLossRate === 'number' &&
+                  p2pTelemetry.cumulativePacketLossRate > 0 && (
+                    <>
+                      <span className="text-[#52525B]">·</span>
+                      <span>
+                        Perda acum.: {(p2pTelemetry.cumulativePacketLossRate * 100).toFixed(2)}%
+                      </span>
+                    </>
+                  )}
+                {typeof p2pTelemetry?.freezeCount === 'number' &&
+                  p2pTelemetry.freezeCount > 0 && (
+                    <>
+                      <span className="text-[#52525B]">·</span>
+                      <span>Freezes: {p2pTelemetry.freezeCount}</span>
+                    </>
+                  )}
+                {typeof p2pTelemetry?.recoveryAttempts === 'number' &&
+                  p2pTelemetry.recoveryAttempts > 0 && (
+                    <>
+                      <span className="text-[#52525B]">·</span>
+                      <span>Recup.: {p2pTelemetry.recoveryAttempts}</span>
+                    </>
+                  )}
               </div>
             )}
           </div>
@@ -4409,11 +4601,25 @@ export function WatchView({
             </div>
 
             <div>
-              <span className="block text-[#71717A]">FPS recebido / origem</span>
+              <span className="block text-[#71717A]">FPS recebido / exibido</span>
               <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
-                {receivedStats.fps !== null
-                  ? `${receivedStats.fps} FPS`
-                  : 'Indisponível'}
+                {(() => {
+                  const recFps = receivedStats.receivedFps ?? receivedStats.decodedFps;
+                  const exibFps = receivedStats.renderedFps ?? receivedStats.fps;
+                  const vsyncLimited =
+                    recFps !== null &&
+                    exibFps !== null &&
+                    recFps - exibFps >= 12;
+                  if (vsyncLimited) {
+                    return (
+                      <>
+                        {recFps} rec · {exibFps} exib
+                      </>
+                    );
+                  }
+                  const headlineFps = recFps ?? exibFps;
+                  return headlineFps !== null ? `${headlineFps} FPS` : 'Indisponível';
+                })()}
                 <span className="text-xs font-normal text-[#A1A1AA]">
                   {' '}
                   / alvo {selectedFpsLabel === 'Auto' ? `${sourceMaxFps} FPS` : selectedFpsLabel}
@@ -4423,6 +4629,11 @@ export function WatchView({
                 Rec {receivedStats.receivedFps ?? '—'} · Dec{' '}
                 {receivedStats.decodedFps ?? '—'} · Exib{' '}
                 {receivedStats.renderedFps ?? '—'}
+                {receivedStats.receivedFps !== null &&
+                receivedStats.renderedFps !== null &&
+                receivedStats.receivedFps - receivedStats.renderedFps >= 12
+                  ? ' (VSync local)'
+                  : ''}
                 {streamInfo?.originDiagnostics?.captureFps !== null &&
                 streamInfo?.originDiagnostics?.captureFps !== undefined
                   ? ` · Cap ${streamInfo.originDiagnostics.captureFps}`

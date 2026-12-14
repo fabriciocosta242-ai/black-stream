@@ -489,6 +489,76 @@ export function resolveBroadcastDegradationPreference(
   return 'maintain-framerate';
 }
 
+export interface ResolutionPreservationStatus {
+  mode: 'manual-locked' | 'adaptive';
+  requestedWidth: number;
+  requestedHeight: number;
+  deliveredWidth: number | null;
+  deliveredHeight: number | null;
+  isReducedBelowRequested: boolean;
+  reason: string | null;
+  notice: string | null;
+}
+
+/**
+ * Evaluates whether the delivered encoded resolution matches the requested quality
+ * preset, distinguishing Manual Resolution Lock from Adaptive mode and surfacing an
+ * honest notice if the browser/encoder/hardware still reduced resolution despite
+ * `degradationPreference: 'maintain-resolution'`.
+ */
+export function evaluateResolutionPreservationStatus(input: {
+  quality: StreamQuality;
+  manualResolutionLock: boolean;
+  deliveredWidth: number | null;
+  deliveredHeight: number | null;
+  qualityLimitationReason?: string | null;
+}): ResolutionPreservationStatus {
+  const preset = QUALITY_PRESETS[input.quality];
+  const requestedWidth = preset.width;
+  const requestedHeight = preset.height;
+  const deliveredWidth =
+    typeof input.deliveredWidth === 'number' && input.deliveredWidth > 0
+      ? Math.round(input.deliveredWidth)
+      : null;
+  const deliveredHeight =
+    typeof input.deliveredHeight === 'number' && input.deliveredHeight > 0
+      ? Math.round(input.deliveredHeight)
+      : null;
+
+  const isReducedBelowRequested =
+    deliveredHeight !== null && deliveredHeight < requestedHeight - 16;
+
+  const rawReason = input.qualityLimitationReason ?? null;
+  const reasonLabel =
+    rawReason === 'cpu'
+      ? 'sobrecarga de CPU/codificador'
+      : rawReason === 'bandwidth'
+        ? 'limitação de banda de rede'
+        : rawReason && rawReason !== 'none'
+          ? `restrição do navegador/encoder (${rawReason})`
+          : 'restrição interna do encoder/hardware';
+
+  let notice: string | null = null;
+  if (isReducedBelowRequested && deliveredWidth !== null && deliveredHeight !== null) {
+    if (input.manualResolutionLock) {
+      notice = `Resolução manual solicitada (${requestedWidth}×${requestedHeight}), porém o navegador/encoder entregou ${deliveredWidth}×${deliveredHeight} por ${reasonLabel}.`;
+    } else {
+      notice = `Modo adaptativo ajustou a resolução de ${requestedWidth}×${requestedHeight} para ${deliveredWidth}×${deliveredHeight} (${reasonLabel}).`;
+    }
+  }
+
+  return {
+    mode: input.manualResolutionLock ? 'manual-locked' : 'adaptive',
+    requestedWidth,
+    requestedHeight,
+    deliveredWidth,
+    deliveredHeight,
+    isReducedBelowRequested,
+    reason: isReducedBelowRequested ? rawReason ?? 'encoder-constraint' : null,
+    notice,
+  };
+}
+
 /**
  * Directly updates the active RTCRtpSender encoding parameters in a serialized lock
  * so quality caps (scaleResolutionDownBy by RID), target FPS (maxFramerate), bitrate,

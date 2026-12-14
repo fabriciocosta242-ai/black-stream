@@ -22,6 +22,11 @@ import type {
   StreamQuality,
 } from '../shared/types';
 
+import type {
+  GameCaptureDiagnosis,
+  StreamStabilitySummary,
+} from '../lib/streamStabilityTracker';
+
 export interface DesktopLiveDiagnosticsCardProps {
   configuredQuality: StreamQuality;
   configuredFps: StreamFps;
@@ -32,6 +37,12 @@ export interface DesktopLiveDiagnosticsCardProps {
   diagnostics: LiveEncoderDiagnostics | null;
   sysTelemetry: DesktopSystemTelemetryPayload | null;
   connectionStateLabel: string;
+  stabilitySummary?: StreamStabilitySummary | null;
+  gameCaptureDiagnosis?: GameCaptureDiagnosis | null;
+  connectionPathLabel?: string | null;
+  signalingConnected?: boolean | null;
+  recoveryAttempts?: number | null;
+  lastDisconnectReason?: string | null;
 }
 
 export function DesktopLiveDiagnosticsCard({
@@ -44,6 +55,12 @@ export function DesktopLiveDiagnosticsCard({
   diagnostics,
   sysTelemetry,
   connectionStateLabel,
+  stabilitySummary = null,
+  gameCaptureDiagnosis = null,
+  connectionPathLabel = null,
+  signalingConnected = null,
+  recoveryAttempts = null,
+  lastDisconnectReason = null,
 }: DesktopLiveDiagnosticsCardProps) {
   const caps = getPlatformCapabilities();
   const bridge = getDesktopBridge();
@@ -287,7 +304,7 @@ export function DesktopLiveDiagnosticsCard({
         <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-3 py-2 space-y-0.5 min-w-0">
           <span className="text-[#71717A] inline-flex items-center gap-1.5">
             <Activity className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
-            Uso de GPU / VRAM
+            Uso de GPU / VRAM (Medido)
           </span>
           <p
             className="font-mono-tabular font-semibold text-[#E4E4E7] truncate"
@@ -295,8 +312,80 @@ export function DesktopLiveDiagnosticsCard({
           >
             {comparison.gpuUsageLabel}
           </p>
+          <p
+            className="text-[10px] text-[#71717A] truncate"
+            title={comparison.gpuEngineMetricsLabel}
+          >
+            Motores 3D/Encode/Copy: {comparison.gpuEngineMetricsLabel}
+          </p>
         </div>
       </div>
+
+      {/* Desktop Resource State & Hybrid Multi-GPU Transparency */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+        <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-3 py-2 space-y-0.5 min-w-0">
+          <span className="text-[#71717A] block">Estado de Recursos Desktop (Medido)</span>
+          <p className="font-mono-tabular font-semibold text-[#E4E4E7] truncate">
+            {comparison.resourceStateLabel}
+          </p>
+          <p className="text-[10px] text-[#71717A] truncate">
+            Compositor Electron: {comparison.activeElectronGpuLabel}
+            {comparison.crossAdapterCopyLikely ? ' · Cópia entre GPUs ativa' : ''}
+          </p>
+        </div>
+
+        <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-3 py-2 space-y-0.5 min-w-0">
+          <span className="text-[#71717A] block">Nota Multi-GPU / Captura</span>
+          <p className="text-[11px] text-[#D4D4D8] leading-snug">
+            {gameCaptureDiagnosis && gameCaptureDiagnosis.category !== 'healthy'
+              ? `${gameCaptureDiagnosis.title}: ${gameCaptureDiagnosis.detail} ${gameCaptureDiagnosis.actionableTip}`
+              : comparison.hybridGuidance ||
+                'Captura WGC/D3D11 + Encoder WebRTC medidos em tempo real (sem valores simulados).'}
+          </p>
+        </div>
+      </div>
+
+      {/* Sustained Quality & Connection Stability Row (when metrics available) */}
+      {(stabilitySummary || connectionPathLabel || signalingConnected !== null) && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+          {stabilitySummary && (
+            <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-3 py-2 space-y-0.5 min-w-0">
+              <span className="text-[#71717A] block">Sustentação de FPS (janela contínua)</span>
+              <p
+                className={`font-mono-tabular font-semibold truncate ${
+                  stabilitySummary.isTargetFpsSustained
+                    ? 'text-emerald-300'
+                    : stabilitySummary.status === 'below-target'
+                      ? 'text-amber-300'
+                      : 'text-[#E4E4E7]'
+                }`}
+              >
+                {stabilitySummary.statusLabel}
+              </p>
+              {stabilitySummary.bitrateStabilityPercent !== null && (
+                <p className="text-[10px] text-[#71717A] font-mono-tabular">
+                  Estabilidade de bitrate: {stabilitySummary.bitrateStabilityPercent}% · Congelamentos: {stabilitySummary.cumulativeFreezes}
+                </p>
+              )}
+            </div>
+          )}
+          {(connectionPathLabel || signalingConnected !== null) && (
+            <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-3 py-2 space-y-0.5 min-w-0">
+              <span className="text-[#71717A] block">Estabilidade da Conexão (Sinalização / ICE)</span>
+              <p className="font-mono-tabular font-semibold text-[#E4E4E7] truncate">
+                {connectionPathLabel || 'WebRTC'} · Sinalização:{' '}
+                <span className={signalingConnected === false ? 'text-amber-300' : 'text-emerald-300'}>
+                  {signalingConnected === false ? 'Reconectando' : 'Ativa'}
+                </span>
+              </p>
+              <p className="text-[10px] text-[#71717A] font-mono-tabular truncate">
+                Recuperações: {recoveryAttempts ?? 0}
+                {lastDisconnectReason ? ` · Último evento: ${lastDisconnectReason}` : ''}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Explicit Software Fallback / GPU Mismatch Banner */}
       {(comparison.softwareFallbackReason || comparison.gpuMismatchDetected) && (

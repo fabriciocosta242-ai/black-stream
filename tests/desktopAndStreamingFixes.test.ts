@@ -598,12 +598,12 @@ test('Electron Desktop Settings & Start with Windows persistence and close-to-tr
     const reloaded = desktopSettingsMod.loadDesktopSettings(filePath);
     assert.deepEqual(reloaded, saved);
 
-    // Login item payload includes --start-minimized when startMinimized=true
+    // Login item payload includes --startup and --start-minimized when startMinimized=true
     const loginPayload = desktopSettingsMod.buildWindowsLoginItemSettings(reloaded, {
       execPath: 'C:\\Program Files\\BLACK STREAM\\BLACK STREAM.exe',
     });
     assert.equal(loginPayload.openAtLogin, true);
-    assert.deepEqual(loginPayload.args, [desktopSettingsMod.START_MINIMIZED_ARG]);
+    assert.deepEqual(loginPayload.args, ['--startup', desktopSettingsMod.START_MINIMIZED_ARG]);
     assert.equal(loginPayload.path, 'C:\\Program Files\\BLACK STREAM\\BLACK STREAM.exe');
 
     // Apply login item calls Electron app.setLoginItemSettings on packaged Windows builds
@@ -622,7 +622,7 @@ test('Electron Desktop Settings & Start with Windows persistence and close-to-tr
     assert.deepEqual(capturedLoginPayload, {
       openAtLogin: true,
       name: 'BLACK STREAM',
-      args: ['--start-minimized'],
+      args: ['--startup', '--start-minimized'],
       path: 'C:\\BLACK STREAM.exe',
     });
 
@@ -635,14 +635,18 @@ test('Electron Desktop Settings & Start with Windows persistence and close-to-tr
     assert.equal(skippedDev.applied, false);
     assert.equal(skippedDev.skippedUnpackaged, true);
 
-    // Start-minimized detection from CLI arg OR saved preference
+    // v1.0.6: Only explicit Windows startup CLI args hide to tray; manual launch ALWAYS shows main window
     assert.equal(
       desktopSettingsMod.shouldLaunchHiddenToTray(['app.exe', '--start-minimized'], { startMinimized: false }),
       true,
     );
     assert.equal(
-      desktopSettingsMod.shouldLaunchHiddenToTray(['app.exe'], { startMinimized: true }),
+      desktopSettingsMod.shouldLaunchHiddenToTray(['app.exe', '--startup'], { startMinimized: true }),
       true,
+    );
+    assert.equal(
+      desktopSettingsMod.shouldLaunchHiddenToTray(['app.exe'], { startMinimized: true }),
+      false,
     );
     assert.equal(
       desktopSettingsMod.shouldLaunchHiddenToTray(['app.exe'], { startMinimized: false }),
@@ -751,7 +755,7 @@ test('Structural verification: Electron shell preserves auto-updater, exposes Tr
   const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
     version: string;
   };
-  assert.equal(pkg.version, '1.0.3', 'App version must remain 1.0.3');
+  assert.equal(pkg.version, '1.0.6', 'App version must be 1.0.6');
 
   const mainSrc = fs.readFileSync(path.resolve('electron/main.cjs'), 'utf8');
   assert.ok(mainSrc.includes('new Tray('), 'electron/main.cjs must instantiate real Electron Tray');

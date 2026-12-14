@@ -314,6 +314,33 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
     ipcRenderer.invoke('blackstream:set-desktop-capture-engine', captureEngine),
   setDesktopGpuPreference: (gpuPreference) =>
     ipcRenderer.invoke('blackstream:set-desktop-gpu-preference', gpuPreference),
+  getExperimentalNativeEngineStatus: () =>
+    ipcRenderer.invoke('blackstream:native-engine-status'),
+  setExperimentalNativeEngineEnabled: (payload) =>
+    ipcRenderer.invoke('blackstream:native-engine-set-enabled', payload),
+  startExperimentalNativeEngineSession: (config) =>
+    ipcRenderer.invoke('blackstream:native-engine-start', config),
+  sendExperimentalNativeEngineSignal: (envelope) =>
+    ipcRenderer.invoke('blackstream:native-engine-signal', envelope),
+  getExperimentalNativeEngineStats: () =>
+    ipcRenderer.invoke('blackstream:native-engine-stats'),
+  setExperimentalNativeEngineAudioControl: (patch) =>
+    ipcRenderer.invoke('blackstream:native-engine-audio-control', patch),
+  setExperimentalNativeEngineBitrate: (bitrateMbps) =>
+    ipcRenderer.invoke('blackstream:native-engine-set-bitrate', bitrateMbps),
+  stopExperimentalNativeEngineSession: () =>
+    ipcRenderer.invoke('blackstream:native-engine-stop'),
+  onExperimentalNativeEngineEvent: (cb) => {
+    const listener = (_event, payload) => {
+      if (typeof cb === 'function' && payload && typeof payload === 'object') {
+        cb(payload);
+      }
+    };
+    ipcRenderer.on('blackstream:native-engine-event', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:native-engine-event', listener);
+    };
+  },
   relaunchDesktopApp: () =>
     ipcRenderer.invoke('blackstream:relaunch-desktop-app'),
   openMainWindow: (targetView) => {
@@ -321,6 +348,27 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
   },
   setDesktopLiveState: (isLive) => {
     ipcRenderer.send('blackstream:set-live-state', Boolean(isLive));
+  },
+  setActiveDesktopBroadcastSession: (payload) => {
+    ipcRenderer.send('blackstream:set-active-broadcast-session', payload ?? null);
+  },
+  endDesktopBroadcastSession: (payload) =>
+    ipcRenderer.invoke('blackstream:end-active-broadcast-session', payload ?? null),
+  setDesktopActivityState: (payload) => {
+    ipcRenderer.send('blackstream:set-desktop-activity-state', payload);
+  },
+  getDesktopResourceState: () =>
+    ipcRenderer.invoke('blackstream:get-desktop-resource-state'),
+  onDesktopPowerState: (cb) => {
+    const listener = (_event, state) => {
+      if (typeof cb === 'function' && state && typeof state === 'object') {
+        cb(state);
+      }
+    };
+    ipcRenderer.on('blackstream:desktop-power-state', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:desktop-power-state', listener);
+    };
   },
   copyTextToClipboard: (text) =>
     ipcRenderer.invoke('blackstream:copy-text', text),

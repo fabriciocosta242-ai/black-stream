@@ -25,11 +25,12 @@
     StrCmp $0 "" doneStartupSync refreshStartupPath
 
   refreshStartupPath:
-    ; Preserve --start-minimized if previously configured
-    StrCpy $1 '"$INSTDIR\${APP_EXECUTABLE_FILENAME}"'
+    ; Always include --startup on Windows Run entry so auto-boot launches in tray
+    ; while manual shortcut launches always open the main window visibly.
+    StrCpy $1 '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --startup'
     ${WordFind} "$0" "--start-minimized" "E+1{" $2
     IfErrors writeUpdatedStartup
-    StrCpy $1 '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --start-minimized'
+    StrCpy $1 '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --startup --start-minimized'
 
   writeUpdatedStartup:
     WriteRegStr SHELL_CONTEXT "Software\Microsoft\Windows\CurrentVersion\Run" "BLACK STREAM" '$1'

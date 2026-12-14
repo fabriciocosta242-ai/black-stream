@@ -135,7 +135,8 @@ export function computeMiniBlackFrameProfile(
     };
   }
 
-  // Compact mode: crisp supersampled HD-class output (960–1280px @ 45–60 FPS)
+  // Compact mode (v1.0.6): crisp HD-class output at full 60 FPS pacing so small/cornered
+  // Mini Tela windows stay just as fluid as expanded/fullscreen (eliminates 1 FPS stall).
   const dynamicMaxW =
     physicalViewportWidth > 0
       ? Math.max(960, Math.min(1280, Math.round(physicalViewportWidth * 1.25)))
@@ -145,16 +146,16 @@ export function computeMiniBlackFrameProfile(
     maxWidth: dynamicMaxW,
     minHeight: 360,
     quality: 0.88,
-    baseIntervalMs: 22, // ~45 FPS target (smoother and sharper without wasting CPU)
-    maxIntervalMs: 50, // 20 FPS worst-case floor
+    baseIntervalMs: 16, // 60 FPS target even when small/compact
+    maxIntervalMs: 36, // ~28 FPS worst-case floor
     mimeType: 'image/jpeg',
-    targetFps: 45,
+    targetFps: 60,
   };
 }
 
 export const DEFAULT_MINI_BLACK_FRAME_OPTIONS: Required<Omit<MiniBlackSchedulerOptions, 'now'>> = {
-  baseIntervalMs: 22,
-  maxIntervalMs: 50,
+  baseIntervalMs: 16,
+  maxIntervalMs: 36,
   maxWidth: 960,
   minHeight: 360,
   quality: 0.88,
@@ -208,6 +209,7 @@ export class MiniBlackFrameScheduler<TFrame = string> {
   private disposed = false;
   private currentIntervalMs: number;
   private lastVideoTime: number | null = null;
+  private lastPresentedFrames: number | null = null;
   private lastSentAt = 0;
   private framesSent = 0;
   private framesSkipped = 0;
@@ -286,6 +288,10 @@ export class MiniBlackFrameScheduler<TFrame = string> {
     video: MiniBlackVideoLike | null;
     localPaused?: boolean;
     now?: number;
+    /** Optional HTMLVideoElement.requestVideoFrameCallback presentedFrames counter. */
+    presentedFrames?: number | null;
+    /** When true (live WebRTC stream), never stall at 500ms if currentTime freezes while mainWindow is hidden/occluded. */
+    liveStream?: boolean;
     encodeFrame: (args: {
       width: number;
       height: number;
@@ -301,6 +307,7 @@ export class MiniBlackFrameScheduler<TFrame = string> {
         sourceHeight: number;
         encodeMs: number;
         sequence: number;
+        mimeType: 'image/jpeg' | 'image/webp';
       },
     ) => void;
     nowFn?: () => number;
@@ -314,7 +321,14 @@ export class MiniBlackFrameScheduler<TFrame = string> {
       return false;
     }
 
-    const { video, localPaused = false, encodeFrame, onFrame } = params;
+    const {
+      video,
+      localPaused = false,
+      presentedFrames = null,
+      liveStream = false,
+      encodeFrame,
+      onFrame,
+    } = params;
     const nowFn = params.nowFn ?? this.defaultNowFn;
     const now = params.now ?? nowFn();
 
@@ -334,16 +348,30 @@ export class MiniBlackFrameScheduler<TFrame = string> {
       return false;
     }
 
-    // Skip encoding identical video frames unless >= 500ms passed (heartbeat refresh)
+    // Deduplication:
+    // 1. If requestVideoFrameCallback reports a newer presentedFrames count, NEVER skip.
+    // 2. On live WebRTC streams when mainWindow is hidden/occluded, video.currentTime can stop
+    //    advancing even though decoded WebRTC frames keep arriving — cap duplicate hold to
+    //    currentIntervalMs (never 500ms!) so Mini Tela NEVER collapses to 1–2 FPS.
+    const hasFreshPresentedFrame =
+      typeof presentedFrames === 'number' &&
+      Number.isFinite(presentedFrames) &&
+      (this.lastPresentedFrames === null || presentedFrames !== this.lastPresentedFrames);
+
     const videoTime =
       typeof video.currentTime === 'number' && Number.isFinite(video.currentTime)
         ? video.currentTime
         : null;
+    const duplicateRefreshLimitMs = liveStream
+      ? Math.max(16, Math.min(33, this.currentIntervalMs))
+      : 500;
+
     if (
+      !hasFreshPresentedFrame &&
       videoTime !== null &&
       this.lastVideoTime !== null &&
       Math.abs(videoTime - this.lastVideoTime) < 0.0001 &&
-      now - this.lastSentAt < 500
+      now - this.lastSentAt < duplicateRefreshLimitMs
     ) {
       this.framesSkipped += 1;
       this.framesSkippedDuplicate += 1;
@@ -383,6 +411,9 @@ export class MiniBlackFrameScheduler<TFrame = string> {
       if (encoded !== null && encoded !== undefined) {
         this.framesSent += 1;
         this.lastVideoTime = videoTime;
+        if (typeof presentedFrames === 'number' && Number.isFinite(presentedFrames)) {
+          this.lastPresentedFrames = presentedFrames;
+        }
         const sentNow = nowFn();
         this.lastSentAt = sentNow;
         this.lastWidth = size.width;
@@ -408,6 +439,7 @@ export class MiniBlackFrameScheduler<TFrame = string> {
           sourceHeight: video.videoHeight,
           encodeMs: Math.round(elapsed * 10) / 10,
           sequence: this.framesSent,
+          mimeType: this.opts.mimeType,
         });
         return true;
       }
@@ -497,3 +529,131 @@ export function encodeCanvasToDataUrlAsync(
     );
   });
 }
+
+export interface UnthrottledMiniTelaTicker {
+  scheduleNext: (delayMs: number) => void;
+  stop: () => void;
+  readonly usesWorker: boolean;
+}
+
+/**
+ * Creates a background-safe high-frequency ticker backed by a dedicated Web Worker
+ * so Chromium never clamps Mini Tela frame delivery to 1 Hz (1 FPS) when the main
+ * window is minimized, hidden, or occluded behind a fullscreen game.
+ * Falls back cleanly to `setTimeout` when Web Workers are unavailable.
+ */
+export function createUnthrottledMiniTelaTicker(
+  onTick: () => void,
+): UnthrottledMiniTelaTicker {
+  let stopped = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let worker: Worker | null = null;
+  let workerUrl: string | null = null;
+
+  if (
+    typeof Worker === 'function' &&
+    typeof Blob === 'function' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    try {
+      const workerCode = `
+        let timerId = null;
+        self.onmessage = function (e) {
+          const msg = e.data;
+          if (!msg) return;
+          if (msg.type === 'schedule') {
+            if (timerId !== null) clearTimeout(timerId);
+            const delay = Math.max(4, Math.min(250, Number(msg.delayMs) || 16));
+            timerId = setTimeout(function () {
+              timerId = null;
+              self.postMessage({ type: 'tick' });
+            }, delay);
+          } else if (msg.type === 'stop') {
+            if (timerId !== null) {
+              clearTimeout(timerId);
+              timerId = null;
+            }
+          }
+        };
+      `;
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      workerUrl = URL.createObjectURL(blob);
+      worker = new Worker(workerUrl);
+      worker.onmessage = () => {
+        if (!stopped) onTick();
+      };
+      worker.onerror = () => {
+        // Silently degrade to standard timer if CSP blocks blob worker
+        if (worker) {
+          try {
+            worker.terminate();
+          } catch {
+            // ignore
+          }
+          worker = null;
+        }
+      };
+    } catch {
+      worker = null;
+      if (workerUrl) {
+        try {
+          URL.revokeObjectURL(workerUrl);
+        } catch {
+          // ignore
+        }
+        workerUrl = null;
+      }
+    }
+  }
+
+  return {
+    get usesWorker() {
+      return worker !== null;
+    },
+    scheduleNext(delayMs: number) {
+      if (stopped) return;
+      const clamped = Math.max(4, Math.min(250, Math.round(delayMs)));
+      if (worker) {
+        try {
+          worker.postMessage({ type: 'schedule', delayMs: clamped });
+          return;
+        } catch {
+          // fall through to setTimeout
+        }
+      }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+      }
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (!stopped) onTick();
+      }, clamped);
+    },
+    stop() {
+      stopped = true;
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (worker) {
+        try {
+          worker.postMessage({ type: 'stop' });
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        worker = null;
+      }
+      if (workerUrl) {
+        try {
+          URL.revokeObjectURL(workerUrl);
+        } catch {
+          // ignore
+        }
+        workerUrl = null;
+      }
+    },
+  };
+}
+

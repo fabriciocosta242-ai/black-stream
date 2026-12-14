@@ -33,6 +33,9 @@ export interface ViewerCodecDecodeDetail {
   smooth1440p60?: boolean | null;
   supported1440p120?: boolean | null;
   powerEfficient1440p120?: boolean | null;
+  supported2160p60?: boolean | null;
+  powerEfficient2160p60?: boolean | null;
+  smooth2160p60?: boolean | null;
 }
 
 export interface ViewerDecodeCapabilitiesReport {
@@ -46,6 +49,8 @@ export interface ViewerDecodeCapabilitiesReport {
   canDecode1440p60?: boolean | null;
   canSmooth1440p60?: boolean | null;
   canDecode1440p120?: boolean | null;
+  canDecode2160p60?: boolean | null;
+  canSmooth2160p60?: boolean | null;
   preferredDecodeCodecs: VideoCodec[];
 }
 
@@ -66,12 +71,14 @@ export interface ViewerInternalTelemetry {
   packetsLostDelta: number;
   packetsDiscardedDelta: number;
   lossRate: number;
+  cumulativePacketLossRate?: number | null;
   receivedBitrateBps: number | null;
   availableIncomingBitrateBps: number | null;
   jitterMs: number;
   jitterBufferMs: number | null;
   playoutDelayMs: number | null;
   freezeDelta: number;
+  freezeCountTotal?: number | null;
   pauseDelta: number;
   decoderImplementation: string | null;
   decoderMode: DecoderExecutionMode;
@@ -258,12 +265,13 @@ export async function detectViewerDecodeCapabilities(): Promise<ViewerDecodeCapa
   const codecs: ViewerCodecDecodeDetail[] = await Promise.all(
     VIEWER_DECODE_PROBES.map(async (item) => {
       const receiverSupported = receiverLabels.includes(item.label);
-      const [p720, p1080, p1080_120, p1440, p1440_120] = await Promise.all([
+      const [p720, p1080, p1080_120, p1440, p1440_120, p2160] = await Promise.all([
         queryWebRtcDecodeProfile(item.contentTypes, 1280, 720, 5_000_000, 60),
         queryWebRtcDecodeProfile(item.contentTypes, 1920, 1080, 9_000_000, 60),
         queryWebRtcDecodeProfile(item.contentTypes, 1920, 1080, 15_000_000, 120),
         queryWebRtcDecodeProfile(item.contentTypes, 2560, 1440, 14_000_000, 60),
         queryWebRtcDecodeProfile(item.contentTypes, 2560, 1440, 24_000_000, 120),
+        queryWebRtcDecodeProfile(item.contentTypes, 3840, 2160, 28_000_000, 60),
       ]);
 
       return {
@@ -283,6 +291,9 @@ export async function detectViewerDecodeCapabilities(): Promise<ViewerDecodeCapa
         smooth1440p60: p1440.smooth,
         supported1440p120: p1440_120.supported,
         powerEfficient1440p120: p1440_120.powerEfficient,
+        supported2160p60: p2160.supported,
+        powerEfficient2160p60: p2160.powerEfficient,
+        smooth2160p60: p2160.smooth,
       };
     }),
   );
@@ -348,6 +359,19 @@ export async function detectViewerDecodeCapabilities(): Promise<ViewerDecodeCapa
     ? codecs.some((c) => c.receiverSupported && c.supported1440p120 === true)
     : null;
 
+  const has2160Api = codecs.some((c) => c.supported2160p60 !== null && c.supported2160p60 !== undefined);
+  const canDecode2160p60 = has2160Api
+    ? codecs.some((c) => c.receiverSupported && c.supported2160p60 === true)
+    : null;
+  const canSmooth2160p60 = has2160Api
+    ? codecs.some(
+        (c) =>
+          c.receiverSupported &&
+          c.supported2160p60 === true &&
+          c.smooth2160p60 === true,
+      )
+    : null;
+
   return {
     detectedAt: Date.now(),
     gpu,
@@ -359,6 +383,8 @@ export async function detectViewerDecodeCapabilities(): Promise<ViewerDecodeCapa
     canDecode1440p60,
     canSmooth1440p60,
     canDecode1440p120,
+    canDecode2160p60,
+    canSmooth2160p60,
     preferredDecodeCodecs,
   };
 }
@@ -1547,6 +1573,10 @@ export function collectViewerTelemetrySample(params: {
     packetsLostDelta,
     packetsDiscardedDelta,
     lossRate,
+    cumulativePacketLossRate:
+      packetsReceived + packetsLost > 0
+        ? Number((packetsLost / (packetsReceived + packetsLost)).toFixed(4))
+        : null,
     receivedBitrateBps,
     availableIncomingBitrateBps,
     jitterMs: (v.jitter ?? 0) * 1000,
@@ -1556,6 +1586,7 @@ export function collectViewerTelemetrySample(params: {
         ? Math.round(v.playoutDelay * 1000)
         : null,
     freezeDelta,
+    freezeCountTotal: typeof v.freezeCount === 'number' ? Math.max(0, Math.round(v.freezeCount)) : null,
     pauseDelta,
     decoderImplementation,
     decoderMode,

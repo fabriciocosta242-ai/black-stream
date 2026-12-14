@@ -75,6 +75,25 @@ export function DesktopPerformancePanel({
   const [gpuNeedsRestart, setGpuNeedsRestart] = useState(false);
   const [relaunchingApp, setRelaunchingApp] = useState(false);
   const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
+  const [nativeEngineStatus, setNativeEngineStatus] = useState<{
+    enabled: boolean;
+    running: boolean;
+    audioMode: string;
+    tlsBackend: string;
+    opusEnabled: boolean;
+    libdatachannelVersion: string;
+    preferredCaptureApi: 'dxgi' | 'wgc-window';
+    probe: {
+      supported: boolean;
+      available: boolean;
+      binaryPath: string;
+      reason: string;
+      tlsBackend?: string;
+      opusEnabled?: boolean;
+    };
+  } | null>(null);
+  const [nativeEngineBusy, setNativeEngineBusy] = useState(false);
+  const [nativeEngineNotice, setNativeEngineNotice] = useState<string | null>(null);
 
   const profile = controlledProfile ?? internalProfile;
   const telemetry = externalTelemetry !== undefined ? externalTelemetry : internalTelemetry;
@@ -94,10 +113,85 @@ export function DesktopPerformancePanel({
     }
   }, [supported, bridge]);
 
+  const refreshNativeEngineStatus = useCallback(async () => {
+    if (!supported || !bridge?.getExperimentalNativeEngineStatus) return;
+    try {
+      const status = await bridge.getExperimentalNativeEngineStatus();
+      if (status?.ok) {
+        setNativeEngineStatus({
+          enabled: Boolean(status.enabled),
+          running: Boolean(status.running),
+          audioMode: status.audioMode || status.probe?.audioMode || 'native-opus-wasapi',
+          tlsBackend: status.tlsBackend || status.probe?.tlsBackend || 'openssl',
+          opusEnabled:
+            status.opusEnabled !== undefined
+              ? Boolean(status.opusEnabled)
+              : status.probe?.opusEnabled !== false,
+          libdatachannelVersion:
+            status.libdatachannelVersion || status.probe?.libdatachannelVersion || '0.24.7',
+          preferredCaptureApi: status.preferredCaptureApi === 'wgc-window' ? 'wgc-window' : 'dxgi',
+          probe: status.probe,
+        });
+      }
+    } catch {
+      // Ignore transient IPC read errors; fallback engine remains Chromium/WebRTC
+    }
+  }, [supported, bridge]);
+
   useEffect(() => {
-    if (!supported || externalTelemetry !== undefined) return;
-    void refreshTelemetry();
-  }, [supported, externalTelemetry, refreshTelemetry]);
+    if (!supported) return;
+    if (externalTelemetry === undefined) {
+      void refreshTelemetry();
+    }
+    void refreshNativeEngineStatus();
+  }, [supported, externalTelemetry, refreshTelemetry, refreshNativeEngineStatus]);
+
+  const handleToggleExperimentalNativeEngine = useCallback(
+    async (nextEnabled: boolean, preferredCaptureApi?: 'dxgi' | 'wgc-window') => {
+      if (!bridge?.setExperimentalNativeEngineEnabled || nativeEngineBusy) return;
+      setNativeEngineBusy(true);
+      setNativeEngineNotice(null);
+      try {
+        const res = await bridge.setExperimentalNativeEngineEnabled({
+          enabled: nextEnabled,
+          preferredCaptureApi: preferredCaptureApi ?? nativeEngineStatus?.preferredCaptureApi ?? 'dxgi',
+        });
+        if (res?.ok) {
+          setNativeEngineStatus((prev) => ({
+            enabled: Boolean(res.enabled),
+            running: Boolean(res.running),
+            audioMode: res.audioMode || res.probe?.audioMode || prev?.audioMode || 'native-opus-wasapi',
+            tlsBackend: res.tlsBackend || res.probe?.tlsBackend || prev?.tlsBackend || 'openssl',
+            opusEnabled:
+              res.opusEnabled !== undefined
+                ? Boolean(res.opusEnabled)
+                : res.probe?.opusEnabled !== undefined
+                  ? Boolean(res.probe.opusEnabled)
+                  : (prev?.opusEnabled ?? true),
+            libdatachannelVersion:
+              res.libdatachannelVersion ||
+              res.probe?.libdatachannelVersion ||
+              prev?.libdatachannelVersion ||
+              '0.24.7',
+            preferredCaptureApi: res.preferredCaptureApi === 'wgc-window' ? 'wgc-window' : 'dxgi',
+            probe: res.probe,
+          }));
+          setNativeEngineNotice(
+            res.enabled
+              ? res.probe.available
+                ? 'BLACK ENGINE NATIVE habilitado por opção. Na próxima transmissão Desktop o motor nativo assumirá captura D3D11 + H.264 HW + WebRTC com áudio WASAPI Opus sincronizado e fallback automático para Chromium/WebRTC.'
+                : 'Preferência salva, mas black_engine_webrtc.exe ainda não foi compilado nesta máquina. O app usará Chromium/WebRTC automaticamente.'
+              : 'Revertido imediatamente para o motor padrão Chromium/WebRTC (zero processo nativo em execução).',
+          );
+        }
+      } catch {
+        setNativeEngineNotice('Não foi possível atualizar o motor nativo; Chromium/WebRTC permanece ativo.');
+      } finally {
+        setNativeEngineBusy(false);
+      }
+    },
+    [bridge, nativeEngineBusy, nativeEngineStatus?.preferredCaptureApi],
+  );
 
   const commitProfile = useCallback(
     (next: DesktopPerformanceProfile) => {
@@ -462,6 +556,12 @@ export function DesktopPerformancePanel({
           </p>
         )}
 
+        {nativeEngineStatus?.enabled && (
+          <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
+            No <strong className="text-[#E4E4E7]">BLACK ENGINE NATIVE</strong>, a captura de tela via DXGI utiliza a GPU conectada ao monitor e a codificação H.264 exige hardware GPU. Selecionar <strong className="text-[#E4E4E7]">CPU (SW)</strong> usa automaticamente o motor convencional (Chromium/WebRTC).
+          </p>
+        )}
+
         {(gpuNeedsRestart ||
           gpuSelectionState?.requiresRestart ||
           gpuSelectionState?.gpuMismatchDetected ||
@@ -814,12 +914,43 @@ export function DesktopPerformancePanel({
       </div>
 
       {/* Codec Selection (Verified Only) & Capture Engine + HW Acceleration */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="rounded-xl border border-white/[0.08] bg-[#090608] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-white">
+              Opções do Motor Convencional (Chromium / WebRTC)
+            </span>
+            <span
+              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                nativeEngineStatus?.enabled
+                  ? 'bg-amber-500/15 border-amber-400/30 text-amber-300'
+                  : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+              }`}
+            >
+              {nativeEngineStatus?.enabled
+                ? 'Em standby (Nativo ativo)'
+                : 'Motor ativo'}
+            </span>
+          </div>
+          {nativeEngineStatus?.enabled && (
+            <span className="text-[11px] text-[#A1A1AA]">
+              Resolução, FPS e Bitrate acima valem para ambos os motores.
+            </span>
+          )}
+        </div>
+
+        {nativeEngineStatus?.enabled && (
+          <p className="text-[11px] text-amber-200/90 leading-relaxed">
+            Enquanto o <strong>BLACK ENGINE NATIVE</strong> estiver ativado, o vídeo usa H.264 por hardware (MFT) + áudio Opus 48 kHz com captura DXGI/WGC nativa. As opções abaixo (HEVC/VP9/AV1, captura Chromium e modo CPU) são aplicadas ao motor convencional ou em caso de fallback automático.
+          </p>
+        )}
+
+      <div className={`grid grid-cols-1 lg:grid-cols-2 gap-4 ${nativeEngineStatus?.enabled ? 'opacity-75' : ''}`}>
         {/* Codec */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-[#E4E4E7]">
-              Codec de Vídeo (Verificados)
+              Codec de Vídeo (Motor Convencional)
             </span>
             {isLive && (
               <span className="text-[10px] text-[#A1A1AA]">
@@ -868,7 +999,7 @@ export function DesktopPerformancePanel({
         <div className="space-y-3">
           <div className="space-y-1.5">
             <span className="text-xs font-medium text-[#E4E4E7] block">
-              Motor de Captura Windows
+              Motor de Captura Chromium (Windows)
             </span>
             <div className="grid grid-cols-2 gap-1.5">
               <button
@@ -912,7 +1043,7 @@ export function DesktopPerformancePanel({
 
           <div className="space-y-1.5">
             <span className="text-xs font-medium text-[#E4E4E7] block">
-              Aceleração por Hardware (Fallback CPU automático)
+              Aceleração por Hardware (Fallback CPU no Convencional)
             </span>
             <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
               {(
@@ -940,6 +1071,98 @@ export function DesktopPerformancePanel({
           </div>
         </div>
       </div>
+      </div>
+
+      {/* Experimental Opt-In BLACK ENGINE NATIVE (libdatachannel H.264 — OFF by default) */}
+      {bridge?.getExperimentalNativeEngineStatus && (
+        <div className="rounded-xl border border-white/[0.08] bg-[#070506] p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-white">
+                  BLACK ENGINE NATIVE (Experimental — libdatachannel H.264)
+                </span>
+                <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-amber-300">
+                  Opt-in · Desligado por padrão
+                </span>
+                {nativeEngineStatus && (
+                  <span
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                      nativeEngineStatus.probe.available
+                        ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                        : 'bg-white/[0.06] border-white/[0.12] text-[#A1A1AA]'
+                    }`}
+                  >
+                    {nativeEngineStatus.probe.available
+                      ? `Binário pronto (libdatachannel ${nativeEngineStatus.libdatachannelVersion} · ${
+                          nativeEngineStatus.tlsBackend === 'mbedtls' ? 'MbedTLS' : 'OpenSSL'
+                        })`
+                      : 'Binário não compilado'}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
+                Captura D3D11 (DXGI/WGC) + encoder H.264 por hardware + WebRTC nativo fora do Electron, integrado à transmissão real do Desktop. Zero impacto quando desligado ou ocioso; reversão imediata e fallback automático para Chromium/WebRTC.
+              </p>
+              <p className="text-[10px] text-emerald-300/90">
+                {nativeEngineStatus?.opusEnabled === false
+                  ? 'Áudio Opus desabilitado no build atual (modo somente vídeo H.264; módulos WASAPI preservados).'
+                  : 'Áudio sincronizado na mesma sessão WebRTC: captura WASAPI por aplicativo/mixer preservada + encoder Opus nativo (48 kHz estéreo).'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={disabled || isLive || nativeEngineBusy}
+                onClick={() =>
+                  void handleToggleExperimentalNativeEngine(!nativeEngineStatus?.enabled)
+                }
+                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  nativeEngineStatus?.enabled
+                    ? 'bg-[#DC2626] hover:bg-[#EF4444] text-white'
+                    : 'border border-white/[0.14] bg-[#140E10] hover:bg-white/[0.08] text-[#E4E4E7]'
+                }`}
+              >
+                {nativeEngineStatus?.enabled ? 'Ativado (Experimental)' : 'Ativar Experimental'}
+              </button>
+
+              {nativeEngineStatus?.enabled && (
+                <button
+                  type="button"
+                  disabled={nativeEngineBusy}
+                  onClick={() => void handleToggleExperimentalNativeEngine(false)}
+                  className="min-h-[32px] px-2.5 rounded-lg border border-white/[0.12] bg-[#0B080A] hover:bg-white/[0.08] text-[11px] font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reverter para Chromium/WebRTC
+                </button>
+              )}
+            </div>
+          </div>
+
+          {nativeEngineStatus?.enabled && (
+            <div className="pt-2 border-t border-white/[0.06] space-y-1 text-[11px] text-[#A1A1AA]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[#E4E4E7]">Captura nativa automática por fonte:</span>
+                <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[#D4D4D8]">
+                  Tela / Monitor → DXGI Desktop Duplication
+                </span>
+                <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[#D4D4D8]">
+                  Janela específica → WGC Janela exclusiva
+                </span>
+              </div>
+              <p className="text-[10px] text-[#71717A] leading-relaxed">
+                O motor nativo escolhe automaticamente DXGI ao compartilhar um monitor inteiro e WGC ao compartilhar uma janela específica (sem fallback silencioso de janela para tela inteira). Codec fixo: H.264 HW (GPU) + Opus 48 kHz (CBR).
+              </p>
+            </div>
+          )}
+
+          {nativeEngineNotice && (
+            <p className="text-[11px] text-[#D4D4D8] leading-relaxed">{nativeEngineNotice}</p>
+          )}
+        </div>
+      )}
     </section>
   );
 }

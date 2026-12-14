@@ -4,13 +4,14 @@ import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import { createRequire } from 'node:module';
 import { evaluateDesktopLiveComparison } from '../src/lib/desktopPerformanceEngine.ts';
 import { P2PRoomSession } from '../src/lib/p2pStreamEngine.ts';
 
 const require = createRequire(import.meta.url);
-const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const desktopSettings = require('../electron/desktopSettings.cjs');
 const performanceTelemetry = require('../electron/performanceTelemetry.cjs');
@@ -60,13 +61,13 @@ describe('1.2 — Inicialização com o Windows + Iniciar minimizado na bandeja'
       launchAtLogin: true,
       startMinimized: true,
     });
-    assert.equal(cmdMinimized, `"${exePath}" --start-minimized`);
+    assert.equal(cmdMinimized, `"${exePath}" --startup --start-minimized`);
 
     const cmdNormal = desktopSettings.buildWindowsRunCommand(exePath, {
       launchAtLogin: true,
       startMinimized: false,
     });
-    assert.equal(cmdNormal, `"${exePath}"`);
+    assert.equal(cmdNormal, `"${exePath}" --startup`);
 
     const cmdEmpty = desktopSettings.buildWindowsRunCommand('', {
       launchAtLogin: true,
@@ -132,7 +133,7 @@ describe('1.2 — Inicialização com o Windows + Iniciar minimizado na bandeja'
     assert.equal(enabledResult.synced, true);
     assert.equal(enabledResult.verified, true);
     assert.equal(enabledResult.disabledByWindows, false);
-    assert.equal(enabledResult.registryCommand, `"${exePath}" --start-minimized`);
+    assert.equal(enabledResult.registryCommand, `"${exePath}" --startup --start-minimized`);
     assert.equal(
       getKey(desktopSettings.WINDOWS_RUN_REGISTRY_KEY).has('electron.app.BLACK STREAM'),
       false,

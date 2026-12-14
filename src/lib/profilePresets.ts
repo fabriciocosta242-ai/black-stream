@@ -564,3 +564,4 @@ export function sanitizeProfilePrivacy(
         : base.showActivityStatus,
   };
 }
+

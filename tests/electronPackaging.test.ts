@@ -49,6 +49,16 @@ const runtimeConfig = require('../electron/runtimeConfig.cjs') as {
     platform?: string,
     existsSync?: (p: string) => boolean,
   ) => string | undefined;
+  resolveMainWindowIconPath: (
+    baseDir: string,
+    platform?: string,
+    existsSync?: (p: string) => boolean,
+  ) => string | undefined;
+  resolveTrayIconPath: (
+    baseDir: string,
+    platform?: string,
+    existsSync?: (p: string) => boolean,
+  ) => string | undefined;
 };
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
@@ -289,4 +299,145 @@ describe('ETAPA 1 — Empacotamento Windows Electron do BLACK STREAM', () => {
       }
     }
   });
+
+  it('mantém identidade visual oficial (Opção 1 e Opção 5) em PNG e ICO multirresolução no Desktop e na Web', () => {
+    const readIcoSizes = (icoPath: string): number[] => {
+      const buf = fs.readFileSync(icoPath);
+      assert.equal(buf.readUInt16LE(0), 0, `${icoPath}: ICO reserved = 0`);
+      assert.equal(buf.readUInt16LE(2), 1, `${icoPath}: ICO type = 1`);
+      const count = buf.readUInt16LE(4);
+      const sizes: number[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const offset = 6 + i * 16;
+        const w = buf[offset] === 0 ? 256 : buf[offset];
+        const h = buf[offset + 1] === 0 ? 256 : buf[offset + 1];
+        assert.equal(w, h, `${icoPath}: camada #${i} deve ser quadrada (${w}x${h})`);
+        sizes.push(w);
+      }
+      return sizes.sort((a, b) => a - b);
+    };
+
+    const assertPngDimensions = (pngPath: string, expectedWidth?: number, expectedHeight?: number) => {
+      assert.equal(fs.existsSync(pngPath), true, `${pngPath} deve existir`);
+      const buf = fs.readFileSync(pngPath);
+      assert.deepEqual(
+        [...buf.subarray(0, 8)],
+        [137, 80, 78, 71, 13, 10, 26, 10],
+        `${pngPath} deve ser um PNG válido`,
+      );
+      const width = buf.readUInt32BE(16);
+      const height = buf.readUInt32BE(20);
+      if (expectedWidth !== undefined) assert.equal(width, expectedWidth, `${pngPath} width`);
+      if (expectedHeight !== undefined) assert.equal(height, expectedHeight, `${pngPath} height`);
+      return buf;
+    };
+
+    const opt1Png = assertPngDimensions(path.join(REPO_ROOT, 'public', 'assets', 'black-stream-icon-01.png'));
+    const opt5Png = assertPngDimensions(path.join(REPO_ROOT, 'public', 'assets', 'black-stream-icon-05.png'));
+    assert.equal(opt1Png.equals(opt5Png), false, 'Opção 1 e Opção 5 devem ser artes distintas');
+
+    const expectedFullSizes = [16, 24, 32, 48, 64, 128, 256];
+    const appIcoPath = path.join(ELECTRON_DIR, 'assets', 'icon.ico');
+    const windowIcoPath = path.join(ELECTRON_DIR, 'assets', 'window-icon.ico');
+    const trayIcoPath = path.join(ELECTRON_DIR, 'assets', 'tray-icon.ico');
+    const webFaviconIcoPath = path.join(REPO_ROOT, 'public', 'favicon.ico');
+
+    assert.deepEqual(readIcoSizes(appIcoPath), expectedFullSizes, 'icon.ico (Opção 5) deve conter 7 resoluções');
+    assert.deepEqual(readIcoSizes(windowIcoPath), expectedFullSizes, 'window-icon.ico (Opção 1) deve conter 7 resoluções');
+    assert.deepEqual(readIcoSizes(webFaviconIcoPath), expectedFullSizes, 'public/favicon.ico (Opção 5) deve conter 7 resoluções');
+    assert.deepEqual(readIcoSizes(trayIcoPath), [16, 24, 32, 48], 'tray-icon.ico (Opção 5) deve conter camadas DPI da bandeja');
+
+    // Opção 5 (.exe/instalador/atalhos) e Opção 1 (janela/barra de tarefas) devem ser distintos
+    assert.equal(
+      fs.readFileSync(appIcoPath).equals(fs.readFileSync(windowIcoPath)),
+      false,
+      'icon.ico (Opção 5) e window-icon.ico (Opção 1) devem ser diferentes',
+    );
+    // Favicon da aba (Opção 5) acompanha o ícone oficial Opção 5
+    assert.equal(
+      fs.readFileSync(appIcoPath).equals(fs.readFileSync(webFaviconIcoPath)),
+      true,
+      'public/favicon.ico deve usar a arte oficial Opção 5',
+    );
+
+    const appPng = assertPngDimensions(path.join(ELECTRON_DIR, 'assets', 'icon.png'), 512, 512);
+    const windowPng = assertPngDimensions(path.join(ELECTRON_DIR, 'assets', 'window-icon.png'), 512, 512);
+    assert.equal(appPng.equals(windowPng), false, 'icon.png e window-icon.png devem ser distintos');
+    assertPngDimensions(path.join(ELECTRON_DIR, 'assets', 'tray-icon.png'), 32, 32);
+
+    assertPngDimensions(path.join(REPO_ROOT, 'public', 'favicon-16x16.png'), 16, 16);
+    assertPngDimensions(path.join(REPO_ROOT, 'public', 'favicon-32x32.png'), 32, 32);
+    assertPngDimensions(path.join(REPO_ROOT, 'public', 'apple-touch-icon.png'), 180, 180);
+
+    // Resolvers dedicados no Electron
+    assert.equal(
+      runtimeConfig.resolveMainWindowIconPath(ELECTRON_DIR, 'win32'),
+      windowIcoPath,
+    );
+    assert.equal(
+      runtimeConfig.resolveMainWindowIconPath(ELECTRON_DIR, 'linux'),
+      path.join(ELECTRON_DIR, 'assets', 'window-icon.png'),
+    );
+    assert.equal(
+      runtimeConfig.resolveTrayIconPath(ELECTRON_DIR, 'win32'),
+      trayIcoPath,
+    );
+    assert.equal(
+      runtimeConfig.resolveTrayIconPath(ELECTRON_DIR, 'linux'),
+      path.join(ELECTRON_DIR, 'assets', 'tray-icon.png'),
+    );
+  });
+
+  it('empacota ícones oficiais no electron-builder sem alterar appId e conecta logos estáticos na Web', () => {
+    const builderYml = fs.readFileSync(path.join(REPO_ROOT, 'electron-builder.yml'), 'utf8');
+    assert.match(builderYml, /appId:\s*com\.blackstream\.desktop/);
+    assert.match(builderYml, /icon:\s*electron\/assets\/icon\.ico/);
+    assert.match(builderYml, /installerIcon:\s*electron\/assets\/icon\.ico/);
+    assert.match(builderYml, /uninstallerIcon:\s*electron\/assets\/icon\.ico/);
+    assert.match(builderYml, /installerHeaderIcon:\s*electron\/assets\/icon\.ico/);
+    assert.match(builderYml, /assets\/window-icon\.ico/);
+    assert.match(builderYml, /assets\/window-icon\.png/);
+    assert.match(builderYml, /assets\/tray-icon\.ico/);
+    assert.match(builderYml, /assets\/tray-icon\.png/);
+
+    const mainCjs = fs.readFileSync(path.join(ELECTRON_DIR, 'main.cjs'), 'utf8');
+    assert.match(mainCjs, /resolveMainWindowIconPath/);
+    assert.match(mainCjs, /resolveTrayIconPath/);
+
+    const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'index.html'), 'utf8');
+    assert.match(indexHtml, /href="\/favicon\.ico"/);
+    assert.match(indexHtml, /href="\/favicon-32x32\.png"/);
+    assert.match(indexHtml, /href="\/favicon-16x16\.png"/);
+    assert.match(indexHtml, /href="\/apple-touch-icon\.png"/);
+    assert.match(indexHtml, /og:image"\s+content="\/assets\/black-stream-icon-01\.png"/);
+
+    for (const relPath of ['src/views/AccountView.tsx', 'src/App.tsx']) {
+      const src = fs.readFileSync(path.join(REPO_ROOT, relPath), 'utf8');
+      assert.equal(
+        src.includes('/assets/black-stream-icon-01.png'),
+        true,
+        `${relPath} deve manter a logo oficial Opção 1`,
+      );
+      assert.equal(
+        /from\s+['"]electron['"]/.test(src),
+        false,
+        `${relPath} não deve importar módulo electron no código Web`,
+      );
+    }
+
+    for (const relPath of ['src/components/Sidebar.tsx', 'src/views/HomeView.tsx']) {
+      const src = fs.readFileSync(path.join(REPO_ROOT, relPath), 'utf8');
+      assert.equal(
+        src.includes('/assets/black-stream-icon-01.png'),
+        false,
+        `${relPath} não deve renderizar o ícone Opção 1 ao lado do título BLACK STREAM`,
+      );
+      assert.equal(
+        /from\s+['"]electron['"]/.test(src),
+        false,
+        `${relPath} não deve importar módulo electron no código Web`,
+      );
+    }
+  });
 });
+

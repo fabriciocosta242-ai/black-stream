@@ -189,6 +189,22 @@ export function closePublishSession(
 }
 
 /**
+ * Handles returning from BroadcastView to the main menu / shell:
+ * - While a broadcast is live, switches visibleSurface to 'shell' WITHOUT
+ *   unmounting BroadcastView or interrupting the active stream.
+ * - When idle (setup or ended), unmounts the publish workspace cleanly.
+ */
+export function leavePublishWorkspace(
+  state: SimultaneousSessionsState,
+  isBroadcastLive = state.publish.isLive,
+): SimultaneousSessionsState {
+  if (isBroadcastLive || state.publish.isLive) {
+    return showShellSurface(state);
+  }
+  return closePublishSession(state);
+}
+
+/**
  * Starts or focuses a watch session WITHOUT touching or interrupting
  * any active publish session (Scenarios A & B).
  */

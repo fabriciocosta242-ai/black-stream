@@ -424,13 +424,155 @@ export interface BlackStreamDesktopBridge {
     launchSwitchesProjected?: string[];
     requiresRestart: boolean;
   }>;
+  getExperimentalNativeEngineStatus?: () => Promise<{
+    ok: boolean;
+    enabled: boolean;
+    defaultEnabled: boolean;
+    running: boolean;
+    fallbackEngine: string;
+    audioMode: string;
+    tlsBackend?: string;
+    tlsStack?: string;
+    opusEnabled?: boolean;
+    libdatachannelVersion: string;
+    preferredCaptureApi: 'dxgi' | 'wgc-window';
+    probe: {
+      supported: boolean;
+      available: boolean;
+      binaryPath: string;
+      reason: string;
+      tlsBackend?: string;
+      tlsStack?: string;
+      opusEnabled?: boolean;
+      audioMode?: string;
+      libdatachannelVersion?: string;
+    };
+    activeSession?: Record<string, unknown> | null;
+    diagnostics?: Record<string, unknown> | null;
+  }>;
+  setExperimentalNativeEngineEnabled?: (payload: {
+    enabled: boolean;
+    preferredCaptureApi?: 'dxgi' | 'wgc-window';
+  }) => Promise<{
+    ok: boolean;
+    enabled: boolean;
+    running: boolean;
+    fallbackEngine: string;
+    audioMode: string;
+    tlsBackend?: string;
+    tlsStack?: string;
+    opusEnabled?: boolean;
+    libdatachannelVersion?: string;
+    preferredCaptureApi: 'dxgi' | 'wgc-window';
+    probe: {
+      supported: boolean;
+      available: boolean;
+      binaryPath: string;
+      reason: string;
+      tlsBackend?: string;
+      tlsStack?: string;
+      opusEnabled?: boolean;
+      audioMode?: string;
+      libdatachannelVersion?: string;
+    };
+  }>;
+  startExperimentalNativeEngineSession?: (config: Record<string, unknown>) => Promise<{
+    ok: boolean;
+    fallbackToChromium?: boolean;
+    error?: string;
+    runtimeInfo?: Record<string, unknown> | null;
+    tlsBackend?: string;
+    tlsLibraryVersion?: string | null;
+    audioActive?: boolean;
+    audioMode?: string;
+    audioBitrateKbps?: number;
+  }>;
+  sendExperimentalNativeEngineSignal?: (envelope: Record<string, unknown>) => Promise<{
+    ok: boolean;
+    error?: string;
+  }>;
+  setExperimentalNativeEngineAudioControl?: (patch: {
+    volume?: number;
+    muted?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    volume?: number;
+    muted?: boolean;
+    error?: string;
+  }>;
+  setExperimentalNativeEngineBitrate?: (bitrateMbps: number) => Promise<{
+    ok: boolean;
+    bitrateMbps?: number;
+    error?: string;
+  }>;
+  getExperimentalNativeEngineStats?: () => Promise<{
+    ok: boolean;
+    running: boolean;
+    stats: Record<string, unknown> | null;
+    diagnostics: Record<string, unknown> | null;
+  }>;
+  stopExperimentalNativeEngineSession?: () => Promise<{
+    ok: boolean;
+    running: boolean;
+    fallbackEngine: string;
+  }>;
+  onExperimentalNativeEngineEvent?: (cb: (payload: Record<string, unknown>) => void) => () => void;
   relaunchDesktopApp?: () => Promise<{ ok: boolean; error?: string }>;
   openMainWindow?: (targetView?: string) => void;
   setDesktopLiveState?: (isLive: boolean) => void;
+  setActiveDesktopBroadcastSession?: (
+    payload: {
+      roomName: string;
+      hostSecret: string;
+      streamMode: 'friends' | 'guest-private';
+      guestSessionToken?: string | null;
+      authToken?: string | null;
+    } | null,
+  ) => void;
+  endDesktopBroadcastSession?: (payload?: {
+    roomName: string;
+    hostSecret: string;
+    streamMode: 'friends' | 'guest-private';
+    guestSessionToken?: string | null;
+    authToken?: string | null;
+  } | null) => Promise<{
+    ok: boolean;
+    alreadyEnded?: boolean;
+    status?: number;
+    error?: string | null;
+  }>;
+  setDesktopActivityState?: (payload: {
+    state?: 'idle' | 'broadcasting' | 'watching' | 'minimized-tray';
+    miniTelaPlaying?: boolean;
+    diagnosticsExpanded?: boolean;
+  }) => void;
+  getDesktopResourceState?: () => Promise<DesktopResourcePolicyPayload>;
+  onDesktopPowerState?: (
+    cb: (state: DesktopResourcePolicyPayload) => void,
+  ) => () => void;
   copyTextToClipboard?: (text: string) => Promise<{ ok: boolean }>;
   onDesktopShellCommand?: (
     cb: (cmd: { type: string; view?: string; payload?: unknown }) => void,
   ) => () => void;
+}
+
+export interface DesktopResourcePolicyPayload {
+  effectiveState: 'idle' | 'broadcasting' | 'watching' | 'minimized-tray';
+  activityState: 'idle' | 'broadcasting' | 'watching' | 'minimized-tray';
+  mainWindowPowerState: 'active' | 'unfocused' | 'hidden';
+  miniTelaVisible: boolean;
+  miniTelaPlaying: boolean;
+  overlayVisible: boolean;
+  isStreamActive: boolean;
+  mainWindowBackgroundThrottling: boolean;
+  miniTelaBackgroundThrottling: boolean;
+  overlayBackgroundThrottling: boolean;
+  powerSaveBlockerActive: boolean;
+  pauseAnimations: boolean;
+  pauseLocalPreview: boolean;
+  telemetryIntervalMs: number;
+  lazyWindowsEnabled: boolean;
+  updatedAt: number;
 }
 
 export type DesktopUpdaterStatus =
@@ -544,6 +686,17 @@ export interface DesktopGpuSelectionState {
   integratedGpuCompatible: boolean;
   integratedGpuName: string | null;
   gpuMismatchDetected: boolean;
+  crossAdapterCopyLikely?: boolean;
+  vramContentionRisk?: 'high' | 'moderate' | 'low' | 'unknown';
+  gpuEngineMetrics?: {
+    threeDPercent: number | null;
+    videoEncodePercent: number | null;
+    copyPercent: number | null;
+    status: 'unavailable' | 'measured';
+    reason: string;
+  } | null;
+  hybridGuidance?: string | null;
+  chromiumGpuControlDisclosure?: string | null;
   requiresRestart: boolean;
   launchSwitchesApplied: string[];
   fallbackReason: string | null;
@@ -627,6 +780,7 @@ export interface DesktopSystemTelemetryPayload {
     totalMemoryGb: number;
     freeMemoryGb: number;
   };
+  resourcePolicy?: DesktopResourcePolicyPayload | null;
 }
 
 export type DesktopWindowsAudioMode = 'app-exclusive' | 'screen-mixer' | 'muted';

@@ -28,6 +28,7 @@ import {
   buildDesktopLowLatencySenderEncoding,
   tuneVideoSdpForDesktopLowLatency,
 } from './desktopVideoPipeline';
+import { normalizeNativeIceCandidateForBrowser } from './nativeEngineWebCompat';
 
 export type P2PIceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
 
@@ -106,6 +107,11 @@ export interface P2PPeerTelemetry {
   framesEncodedDelta?: number | null;
   packetSendDelayMs?: number | null;
   keyFramesEncoded?: number | null;
+  totalEncodeTimeSec?: number | null;
+  hugeFramesSent?: number | null;
+  nackCount?: number | null;
+  pliCount?: number | null;
+  appliedDegradationPreference?: RTCDegradationPreference | null;
   decodeTimeMs?: number | null;
   jitterBufferMs?: number | null;
   decoderImplementation?: string | null;
@@ -150,6 +156,11 @@ export interface P2PSessionTelemetry {
   framesEncodedDelta?: number | null;
   packetSendDelayMs?: number | null;
   keyFramesEncoded?: number | null;
+  totalEncodeTimeSec?: number | null;
+  hugeFramesSent?: number | null;
+  nackCount?: number | null;
+  pliCount?: number | null;
+  appliedDegradationPreference?: RTCDegradationPreference | null;
   decodeTimeMs?: number | null;
   jitterBufferMs?: number | null;
   inboundBitrateBps: number | null;
@@ -163,6 +174,17 @@ export interface P2PSessionTelemetry {
   packetLossRate: number | null;
   jitterMs: number | null;
   codec: string | null;
+  signalingConnected?: boolean;
+  signalingReconnectCount?: number;
+  connectionPathLabel?: 'P2P Direto' | 'TURN Relay' | 'Desconhecido';
+  cumulativePacketsLost?: number | null;
+  cumulativePacketsReceived?: number | null;
+  cumulativePacketLossRate?: number | null;
+  freezeCount?: number | null;
+  totalFreezesDurationSec?: number | null;
+  recoveryAttempts?: number;
+  lastRecoveryDurationMs?: number | null;
+  lastDisconnectReason?: string | null;
   peers: P2PPeerTelemetry[];
 }
 
@@ -176,6 +198,8 @@ export interface P2PEncodingConfig {
   quality: StreamQuality;
   fps: StreamFps;
   manualBitrateMbps?: number | null;
+  maxManualBitrateMbps?: number;
+  manualResolutionLock?: boolean;
   nativeWidth?: number | null;
   nativeHeight?: number | null;
   preferredCodec?: SupportedVideoCodec | null;
@@ -267,6 +291,7 @@ interface PeerLink {
   hasConnectedOnce: boolean;
   hadRelayCandidate: boolean;
   lastCandidateType: P2PIceCandidateType;
+  lastAppliedDegradationPreference?: RTCDegradationPreference | null;
   statsPrev: PeerStatsPrev | null;
 }
 
@@ -280,6 +305,146 @@ const HELLO_RENEGOTIATE_COOLDOWN_MS = 6_500;
 
 function createEmptyCandidateCounters(): P2PCandidateCounters {
   return { host: 0, srflx: 0, prflx: 0, relay: 0 };
+}
+
+export function extractSdpOriginSessionId(sdp?: string | null): string | null {
+  if (!sdp || typeof sdp !== 'string') return null;
+  const match = /^o=\S+\s+(\S+)\s+\S+/m.exec(sdp);
+  return match ? match[1] : null;
+}
+
+export function extractSdpPrimaryFingerprint(sdp?: string | null): string | null {
+  if (!sdp || typeof sdp !== 'string') return null;
+  const match = /^a=fingerprint:(\S+\s+[0-9a-f:]+)/im.exec(sdp);
+  return match ? match[1].trim().toLowerCase() : null;
+}
+
+/**
+ * Returns true when an incoming remote SDP offer comes from a freshly created
+ * PeerConnection (e.g. Desktop 1.0.6 libdatachannel recreating rtc::PeerConnection
+ * on forceRestart/reconnection with a new o= session-id or DTLS fingerprint),
+ * which violates JSEP in-place renegotiation if applied to an existing RTCPeerConnection.
+ */
+export function doesRemoteOfferRequirePeerReset(
+  previousRemoteSdp?: string | null,
+  nextOfferSdp?: string | null,
+): boolean {
+  if (!previousRemoteSdp || !nextOfferSdp) return false;
+  const prevOrigin = extractSdpOriginSessionId(previousRemoteSdp);
+  const nextOrigin = extractSdpOriginSessionId(nextOfferSdp);
+  if (prevOrigin && nextOrigin && prevOrigin !== nextOrigin) {
+    return true;
+  }
+  const prevFp = extractSdpPrimaryFingerprint(previousRemoteSdp);
+  const nextFp = extractSdpPrimaryFingerprint(nextOfferSdp);
+  if (prevFp && nextFp && prevFp !== nextFp) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Ensures Web/Mobile browser SDP answers preserve stereo 48 kHz Opus reception
+ * whenever the remote offer (e.g. Desktop 1.0.6 libdatachannel Opus 1.5.2) advertises
+ * stereo=1 or sprop-stereo=1, preventing Chromium/WebKit from defaulting to mono decode.
+ */
+export function ensureStereoOpusInAnswerSdp(
+  answerSdp: string,
+  remoteOfferSdp?: string | null,
+): string {
+  if (!answerSdp || typeof answerSdp !== 'string') return answerSdp;
+
+  // Only enforce stereo on Web answers when the remote offer signals stereo Opus
+  if (remoteOfferSdp && typeof remoteOfferSdp === 'string') {
+    const offerHasStereoOpus =
+      /a=rtpmap:\d+\s+opus\/48000\/2/i.test(remoteOfferSdp) &&
+      /\b(?:sprop-)?stereo=1\b/i.test(remoteOfferSdp);
+    if (!offerHasStereoOpus) {
+      return answerSdp;
+    }
+  }
+
+  const eol = answerSdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = answerSdp.split(/\r?\n/);
+
+  const opusPayloadTypes: string[] = [];
+  for (const line of lines) {
+    const match = /^a=rtpmap:(\d+)\s+opus\/48000\/2\b/i.exec(line.trim());
+    if (match && !opusPayloadTypes.includes(match[1])) {
+      opusPayloadTypes.push(match[1]);
+    }
+  }
+  if (opusPayloadTypes.length === 0) return answerSdp;
+
+  const ensureFmtpParams = (existingParams: string): string => {
+    const parts = existingParams
+      .split(';')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const kv = new Map<string, string>();
+    const order: string[] = [];
+    for (const part of parts) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        const key = part.slice(0, eq).trim().toLowerCase();
+        const val = part.slice(eq + 1).trim();
+        if (!kv.has(key)) order.push(key);
+        kv.set(key, val);
+      } else {
+        const key = part.toLowerCase();
+        if (!kv.has(key)) order.push(key);
+        kv.set(key, '');
+      }
+    }
+    const desired: Array<[string, string]> = [
+      ['stereo', '1'],
+      ['sprop-stereo', '1'],
+      ['useinbandfec', '1'],
+      ['maxplaybackrate', '48000'],
+    ];
+    for (const [k, v] of desired) {
+      if (!kv.has(k)) {
+        order.push(k);
+        kv.set(k, v);
+      } else if (k === 'stereo' || k === 'sprop-stereo' || k === 'useinbandfec') {
+        kv.set(k, v);
+      }
+    }
+    return order
+      .map((k) => {
+        const val = kv.get(k);
+        return val ? `${k}=${val}` : k;
+      })
+      .join(';');
+  };
+
+  for (const pt of opusPayloadTypes) {
+    const fmtpPrefix = `a=fmtp:${pt} `;
+    const fmtpIdx = lines.findIndex((l) => l.startsWith(fmtpPrefix));
+    if (fmtpIdx >= 0) {
+      const rest = lines[fmtpIdx].slice(fmtpPrefix.length).trim();
+      lines[fmtpIdx] = `${fmtpPrefix}${ensureFmtpParams(rest)}`;
+    } else {
+      const rtpmapIdx = lines.findIndex((l) =>
+        new RegExp(`^a=rtpmap:${pt}\\s+opus\\/48000\\/2\\b`, 'i').test(l.trim()),
+      );
+      if (rtpmapIdx >= 0) {
+        lines.splice(rtpmapIdx + 1, 0, `${fmtpPrefix}${ensureFmtpParams('')}`);
+      }
+    }
+  }
+
+  return lines.join(eol);
+}
+
+export function resolveInitialReceiverPlayoutSeconds(): number {
+  if (isDesktopWindowsAudioEnhancedRuntime()) {
+    return 0.024;
+  }
+  const isMobile =
+    typeof navigator !== 'undefined' &&
+    /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '');
+  return isMobile ? 0.06 : 0.045;
 }
 
 export function parseIceCandidateType(
@@ -479,6 +644,7 @@ export function computePerPeerBitrateBps(
     encoding.quality,
     encoding.fps,
     encoding.manualBitrateMbps ?? null,
+    encoding.maxManualBitrateMbps,
   );
   const viewers = Math.max(1, activeViewerCount);
   if (viewers === 1) return baseBps;
@@ -658,6 +824,12 @@ export class P2PRoomSession {
   private helloRetryTimer: ReturnType<typeof setInterval> | null = null;
   private signalingTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private lastTelemetry: P2PSessionTelemetry | null = null;
+  private onlineHandler: (() => void) | null = null;
+  private signalingConnected = false;
+  private recoveryAttempts = 0;
+  private activeRecoveryStartedAt: number | null = null;
+  private lastRecoveryDurationMs: number | null = null;
+  private lastDisconnectReason: string | null = null;
 
   constructor(options: P2PRoomSessionOptions) {
     this.roomName = options.roomName;
@@ -777,8 +949,15 @@ export class P2PRoomSession {
     if (this.transport.onStatusChange) {
       this.unsubStatus = this.transport.onStatusChange((connected) => {
         if (this.destroyed) return;
+        this.signalingConnected = connected;
         if (!connected) {
           this.wasSignalingDisconnected = true;
+          const diag = this.transport?.getDiagnostics?.();
+          if (diag?.lastDisconnectReason) {
+            this.lastDisconnectReason = diag.lastDisconnectReason;
+          } else if (!this.lastDisconnectReason) {
+            this.lastDisconnectReason = 'signaling-disconnected';
+          }
           if (this.localRole === 'viewer' && this.getConnectedPeerCount() === 0) {
             this.setSessionState('reconnecting');
           }
@@ -805,6 +984,30 @@ export class P2PRoomSession {
           }
         }
       });
+    }
+    this.signalingConnected = true;
+
+    if (!this.onlineHandler && typeof window !== 'undefined') {
+      this.onlineHandler = () => {
+        if (this.destroyed) return;
+        for (const link of this.peers.values()) {
+          const iceSt = link.pc.iceConnectionState;
+          const connSt = link.pc.connectionState;
+          if (
+            iceSt === 'disconnected' ||
+            iceSt === 'failed' ||
+            connSt === 'disconnected' ||
+            connSt === 'failed'
+          ) {
+            if (!this.isPolitePeer(link.remotePeerId, link.remoteRole)) {
+              void this.tryIceRestart(link);
+            } else {
+              void this.announceHello(link.remotePeerId, true);
+            }
+          }
+        }
+      };
+      window.addEventListener('online', this.onlineHandler);
     }
 
     // If this peer is the broadcaster, signaling readiness already means the room is live & waiting for viewers
@@ -995,6 +1198,52 @@ export class P2PRoomSession {
     await this.applyEncodingParametersToAllPeers();
   }
 
+  /**
+   * Refreshes STUN/TURN ICE credentials and signaling ticket in-place during long
+   * 2h-4h broadcasts without tearing down active RTCPeerConnections or video tracks.
+   * For peers actively routed via a TURN relay allocation, performs a gentle in-place
+   * ICE restart so new relay credentials take effect before the previous allocation expires,
+   * while leaving direct P2P peers completely untouched.
+   */
+  refreshIceServers(
+    nextIceServers: RTCIceServer[],
+    nextSignalingToken?: string,
+  ): void {
+    if (this.destroyed) return;
+    if (typeof nextSignalingToken === 'string' && nextSignalingToken.trim()) {
+      this.bootstrap.signalingToken = nextSignalingToken.trim();
+      this.transport?.updateSignalingToken?.(nextSignalingToken.trim());
+    }
+    if (Array.isArray(nextIceServers) && nextIceServers.length > 0) {
+      this.bootstrap.iceServers = nextIceServers as P2PSignalingBootstrap['iceServers'];
+      for (const link of this.peers.values()) {
+        try {
+          if (typeof link.pc.setConfiguration === 'function') {
+            link.pc.setConfiguration({
+              iceServers: nextIceServers,
+              iceTransportPolicy: link.iceTransportPolicy,
+              iceCandidatePoolSize: 4,
+              bundlePolicy: 'max-bundle',
+              rtcpMuxPolicy: 'require',
+            });
+          }
+        } catch {
+          // Ignore browsers that reject mid-session setConfiguration
+        }
+        // Only migrate peers actively using a TURN relay allocation; direct P2P peers
+        // (host/srflx/prflx) need zero disruption.
+        if (link.lastCandidateType === 'relay' && !link.makingOffer) {
+          const polite = this.isPolitePeer(link.remotePeerId, link.remoteRole);
+          if (!polite) {
+            void this.tryIceRestart(link);
+          } else {
+            void this.announceHello(link.remotePeerId, true);
+          }
+        }
+      }
+    }
+  }
+
   private isPolitePeer(remotePeerId: string, remoteRole: 'host' | 'viewer'): boolean {
     // Strictly antisymmetric politeness: polite(A, B) === !polite(B, A) for all peer pairs,
     // including multi-broadcaster rooms where a viewer also publishes local tracks.
@@ -1073,7 +1322,9 @@ export class P2PRoomSession {
 
     pc.onicecandidate = (event) => {
       if (this.destroyed || !event.candidate || !this.transport) return;
-      const candStr = event.candidate.candidate || '';
+      const candStr = (event.candidate.candidate || '').trim();
+      // Skip empty end-of-candidates notifications (libdatachannel rejects empty rtc::Candidate)
+      if (!candStr) return;
       const candKind = parseIceCandidateType(candStr);
       if (candKind) {
         link.localCandidates[candKind] += 1;
@@ -1085,7 +1336,7 @@ export class P2PRoomSession {
         typeof event.candidate.toJSON === 'function'
           ? event.candidate.toJSON()
           : {
-              candidate: event.candidate.candidate,
+              candidate: candStr,
               sdpMid: event.candidate.sdpMid,
               sdpMLineIndex: event.candidate.sdpMLineIndex,
             };
@@ -1113,10 +1364,13 @@ export class P2PRoomSession {
       if (this.destroyed) return;
       const track = event.track;
       if (!track) return;
-      // Desktop Windows low-latency initial playout target (~24 ms) for both video & audio
-      // so P2P viewers start in Parsec-like tight buffering instead of Chromium's 150-300 ms default.
-      if (isDesktopWindowsAudioEnhancedRuntime() && event.receiver) {
-        applyReceiverLowLatencyBuffer(event.receiver, 0.024);
+      // Balanced initial playout target (~24 ms Desktop Windows, ~45 ms Web Desktop, ~60 ms Mobile)
+      // for both video & audio; WatchView then adapts dynamically under jitter/loss.
+      if (event.receiver) {
+        applyReceiverLowLatencyBuffer(
+          event.receiver,
+          resolveInitialReceiverPlayoutSeconds(),
+        );
       }
       if (track.kind === 'video') {
         link.remoteVideoTrack = track;
@@ -1220,6 +1474,38 @@ export class P2PRoomSession {
   }
 
   /**
+   * Silently replaces a viewer's RTCPeerConnection when the remote publisher
+   * (such as Desktop 1.0.6 libdatachannel on forceRestart / host reconnect)
+   * sends a brand-new SDP offer with a new o= session-id or DTLS fingerprint.
+   * Avoids firing a false onRemotePeerLeft while cleanly allowing JSEP negotiation.
+   */
+  private recreateViewerPeerLinkForFreshOffer(link: PeerLink): PeerLink {
+    const {
+      remotePeerId,
+      remoteRole,
+      iceTransportPolicy,
+      relayFallbackAttempted,
+      hasConnectedOnce,
+      iceRestartAttempts,
+      pendingIceCandidates,
+    } = link;
+    this.disposePeerConnection(link);
+    this.peers.delete(remotePeerId);
+    const fresh = this.createPeerLink(
+      remotePeerId,
+      remoteRole,
+      iceTransportPolicy,
+      relayFallbackAttempted,
+    );
+    fresh.hasConnectedOnce = hasConnectedOnce;
+    fresh.iceRestartAttempts = iceRestartAttempts;
+    if (pendingIceCandidates.length > 0) {
+      fresh.pendingIceCandidates.push(...pendingIceCandidates);
+    }
+    return fresh;
+  }
+
+  /**
    * Escalates a peer link cleanly from STUN-first (`iceTransportPolicy: 'all'`)
    * to forced TURN relay (`iceTransportPolicy: 'relay'`) without triggering
    * a false "host left" UI state. Only used when real TURN credentials exist.
@@ -1300,6 +1586,10 @@ export class P2PRoomSession {
     ) {
       link.hasConnectedOnce = true;
       link.iceRestartAttempts = 0;
+      if (this.activeRecoveryStartedAt !== null) {
+        this.lastRecoveryDurationMs = Math.max(0, Date.now() - this.activeRecoveryStartedAt);
+        this.activeRecoveryStartedAt = null;
+      }
       this.clearLinkTimers(link);
       this.setSessionState('connected');
       this.notifyPeerCount();
@@ -1308,6 +1598,10 @@ export class P2PRoomSession {
     }
 
     if (iceState === 'disconnected' || connState === 'disconnected') {
+      if (this.activeRecoveryStartedAt === null && link.hasConnectedOnce) {
+        this.activeRecoveryStartedAt = Date.now();
+      }
+      this.lastDisconnectReason = `ice-${iceState}`;
       // Hysteresis: avoid flashing 'reconnecting' on sub-second ICE flickers for active peers
       if (this.localRole === 'viewer' && this.getConnectedPeerCount() === 0) {
         if (!link.hasConnectedOnce) {
@@ -1354,6 +1648,10 @@ export class P2PRoomSession {
     }
 
     if (iceState === 'failed' || connState === 'failed') {
+      if (this.activeRecoveryStartedAt === null && link.hasConnectedOnce) {
+        this.activeRecoveryStartedAt = Date.now();
+      }
+      this.lastDisconnectReason = `ice-${iceState}`;
       // Initial connection never succeeded -> escalate STUN-first directly to TURN relay
       if (
         !link.hasConnectedOnce &&
@@ -1411,6 +1709,10 @@ export class P2PRoomSession {
       return;
     }
     link.iceRestartAttempts += 1;
+    this.recoveryAttempts += 1;
+    if (this.activeRecoveryStartedAt === null) {
+      this.activeRecoveryStartedAt = Date.now();
+    }
     const activeTransport: 'p2p' | 'turn' =
       link.iceTransportPolicy === 'relay' || link.lastCandidateType === 'relay'
         ? 'turn'
@@ -1600,40 +1902,39 @@ export class P2PRoomSession {
         this.encoding.fps,
         {
           preserveResolutionAt60Fps: nvencPolicy.preserveResolutionAt60Fps,
+          manualResolutionLock: Boolean(this.encoding.manualResolutionLock),
           networkConstrained: p2pNetworkConstrained,
           singleLayerConfirmedHardware: p2pHwConfirmed && !p2pNetworkConstrained,
         },
       );
       params.degradationPreference = resolvedDegradation;
-      if (isDesktopWindowsAudioEnhancedRuntime()) {
-        const desktopHints = buildDesktopLowLatencySenderEncoding({
-          maxBitrate,
-          maxFramerate,
-          scaleResolutionDownBy: scaleDownBy,
-          degradationPreference: resolvedDegradation,
-          enableSingleLayerScalability: true,
-        });
-        const enc0 = params.encodings[0] as RTCRtpEncodingParameters & {
-          networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
-          scalabilityMode?: string;
-        };
-        enc0.priority = desktopHints.priority;
-        enc0.networkPriority = desktopHints.networkPriority;
-        if (desktopHints.scalabilityMode) {
-          enc0.scalabilityMode = desktopHints.scalabilityMode;
-        }
-        try {
-          await sender.setParameters(params);
-          return;
-        } catch {
-          // Safe fallback if browser/codec rejects scalabilityMode or priority hints
-          delete enc0.scalabilityMode;
-          delete enc0.networkPriority;
-          await sender.setParameters(params);
-          return;
-        }
+      link.lastAppliedDegradationPreference = resolvedDegradation;
+      const lowLatencyHints = buildDesktopLowLatencySenderEncoding({
+        maxBitrate,
+        maxFramerate,
+        scaleResolutionDownBy: scaleDownBy,
+        degradationPreference: resolvedDegradation,
+        enableSingleLayerScalability: true,
+      });
+      const enc0 = params.encodings[0] as RTCRtpEncodingParameters & {
+        networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+        scalabilityMode?: string;
+      };
+      enc0.priority = lowLatencyHints.priority;
+      enc0.networkPriority = lowLatencyHints.networkPriority;
+      if (lowLatencyHints.scalabilityMode) {
+        enc0.scalabilityMode = lowLatencyHints.scalabilityMode;
       }
-      await sender.setParameters(params);
+      try {
+        await sender.setParameters(params);
+        return;
+      } catch {
+        // Safe fallback if browser/codec rejects scalabilityMode or priority hints
+        delete enc0.scalabilityMode;
+        delete enc0.networkPriority;
+        await sender.setParameters(params);
+        return;
+      }
     } catch {
       // Ignore browser-specific setParameters rejections
     }
@@ -1662,25 +1963,28 @@ export class P2PRoomSession {
         return;
       }
       let tunedOffer: RTCSessionDescriptionInit = offer;
-      if (isDesktopWindowsAudioEnhancedRuntime() && offer.sdp) {
-        const audioTunedSdp = tuneOpusSdpForDesktopAudio(offer.sdp, {
-          targetBitrateKbps: this.desktopAudioBitrateKbps,
-          stereo: true,
-        });
+      if (offer.sdp) {
+        const baseSdp = isDesktopWindowsAudioEnhancedRuntime()
+          ? tuneOpusSdpForDesktopAudio(offer.sdp, {
+              targetBitrateKbps: this.desktopAudioBitrateKbps,
+              stereo: true,
+            })
+          : offer.sdp;
         const targetVideoBps = computePerPeerBitrateBps(
           this.encoding,
           Math.max(1, this.peers.size),
         );
-        const videoAndAudioSdp = tuneVideoSdpForDesktopLowLatency(audioTunedSdp, {
+        const videoTunedSdp = tuneVideoSdpForDesktopLowLatency(baseSdp, {
           targetBitrateBps: targetVideoBps,
           fps: this.encoding.fps,
           quality: this.encoding.quality,
           manualBitrateMbps: this.encoding.manualBitrateMbps,
+          maxManualBitrateMbps: this.encoding.maxManualBitrateMbps,
           enabled: true,
         });
         tunedOffer = {
           type: offer.type,
-          sdp: videoAndAudioSdp,
+          sdp: videoTunedSdp,
         };
       }
       await link.pc.setLocalDescription(tunedOffer);
@@ -1711,11 +2015,19 @@ export class P2PRoomSession {
     }
   }
 
+  private normalizeRemoteIceCandidate(cand: RTCIceCandidateInit): RTCIceCandidateInit | null {
+    if (!cand || typeof cand !== 'object') return null;
+    if (typeof cand.candidate !== 'string') return cand;
+    return normalizeNativeIceCandidateForBrowser(cand);
+  }
+
   private async flushPendingIceCandidates(link: PeerLink): Promise<void> {
     const queued = link.pendingIceCandidates.splice(0);
     for (const cand of queued) {
+      const normalized = this.normalizeRemoteIceCandidate(cand);
+      if (!normalized) continue;
       try {
-        await link.pc.addIceCandidate(cand);
+        await link.pc.addIceCandidate(normalized);
       } catch {
         // Ignore stale candidate
       }
@@ -1805,15 +2117,28 @@ export class P2PRoomSession {
         } finally {
           link.suppressNegotiationNeeded = false;
         }
-      } else if (!existed) {
-        // Viewer responds once to publisher's hello so publisher sends an offer
-        await this.announceHello(env.fromPeerId);
+      } else {
+        const iceState = link.pc.iceConnectionState;
+        const connState = link.pc.connectionState;
+        const needsReoffer =
+          !existed ||
+          Boolean(env.forceRestart) ||
+          iceState === 'failed' ||
+          iceState === 'disconnected' ||
+          iceState === 'closed' ||
+          connState === 'failed' ||
+          connState === 'disconnected' ||
+          connState === 'closed';
+        if (needsReoffer) {
+          // Viewer responds to publisher's hello (initial or after host reconnect/failure)
+          await this.announceHello(env.fromPeerId, Boolean(env.forceRestart));
+        }
       }
       return;
     }
 
     if (env.kind === 'offer' && env.sdp) {
-      const link = this.getOrCreatePeerLink(env.fromPeerId, env.fromRole);
+      let link = this.getOrCreatePeerLink(env.fromPeerId, env.fromRole);
       const polite = this.isPolitePeer(env.fromPeerId, env.fromRole);
 
       const readyForOffer =
@@ -1825,13 +2150,37 @@ export class P2PRoomSession {
         return;
       }
 
+      // If a native host (e.g. Desktop 1.0.6 libdatachannel) recreated its PeerConnection
+      // during forceRestart / ICE recovery, its new offer has a different o= session-id
+      // or DTLS fingerprint. Recreate the viewer's RTCPeerConnection cleanly before applying it.
+      if (
+        !this.isPublishing &&
+        link.pc.remoteDescription?.sdp &&
+        doesRemoteOfferRequirePeerReset(link.pc.remoteDescription.sdp, env.sdp.sdp)
+      ) {
+        link = this.recreateViewerPeerLinkForFreshOffer(link);
+      }
+
       link.offerReceived = true;
       link.suppressNegotiationNeeded = true;
       try {
         if (offerCollision && link.pc.signalingState === 'have-local-offer') {
           await link.pc.setLocalDescription({ type: 'rollback' });
         }
-        await link.pc.setRemoteDescription(env.sdp);
+        try {
+          await link.pc.setRemoteDescription(env.sdp);
+        } catch (remoteErr) {
+          if (!this.isPublishing && link.pc.remoteDescription?.type) {
+            // Fallback for browsers rejecting a fresh host offer on an existing viewer PC
+            link.suppressNegotiationNeeded = false;
+            link = this.recreateViewerPeerLinkForFreshOffer(link);
+            link.offerReceived = true;
+            link.suppressNegotiationNeeded = true;
+            await link.pc.setRemoteDescription(env.sdp);
+          } else {
+            throw remoteErr;
+          }
+        }
         await this.flushPendingIceCandidates(link);
 
         // If this peer is ALSO publishing (multi-broadcaster room), attach local tracks before answering
@@ -1840,9 +2189,9 @@ export class P2PRoomSession {
           await this.applyEncodingParametersToPeer(link);
         }
 
-        // On Desktop Windows viewer answers, safely prefer hardware-decodable codecs without
+        // On viewer answers (Web + Desktop), safely prefer hardware-decodable codecs without
         // forcing incompatible codecs (applyTransceiverCodecPreferences keeps all remaining codecs).
-        if (isDesktopWindowsAudioEnhancedRuntime() && !this.isPublishing) {
+        if (!this.isPublishing) {
           applyTransceiverCodecPreferences({
             pc: link.pc,
             targetCodec: this.encoding.preferredCodec ?? 'h264',
@@ -1853,28 +2202,48 @@ export class P2PRoomSession {
 
         const answer = await link.pc.createAnswer();
         let tunedAnswer: RTCSessionDescriptionInit = answer;
-        if (isDesktopWindowsAudioEnhancedRuntime() && answer.sdp) {
-          const audioTunedSdp = tuneOpusSdpForDesktopAudio(answer.sdp, {
-            targetBitrateKbps: this.desktopAudioBitrateKbps,
-            stereo: true,
-          });
-          const targetVideoBps = computePerPeerBitrateBps(
-            this.encoding,
-            Math.max(1, this.peers.size),
-          );
-          const videoAndAudioSdp = tuneVideoSdpForDesktopLowLatency(audioTunedSdp, {
-            targetBitrateBps: targetVideoBps,
-            fps: this.encoding.fps,
-            quality: this.encoding.quality,
-            manualBitrateMbps: this.encoding.manualBitrateMbps,
-            enabled: true,
-          });
-          tunedAnswer = {
-            type: answer.type,
-            sdp: videoAndAudioSdp,
-          };
+        if (answer.sdp) {
+          const audioTunedSdp = isDesktopWindowsAudioEnhancedRuntime()
+            ? tuneOpusSdpForDesktopAudio(answer.sdp, {
+                targetBitrateKbps: this.desktopAudioBitrateKbps,
+                stereo: true,
+              })
+            : ensureStereoOpusInAnswerSdp(answer.sdp, env.sdp.sdp);
+
+          // Only apply outbound x-google-*-bitrate tuning when this peer actually publishes video;
+          // never inject a default 720p bitrate cap into a recvonly viewer's H.264 answer SDP.
+          let finalAnswerSdp = audioTunedSdp;
+          if (this.isPublishing) {
+            const targetVideoBps = computePerPeerBitrateBps(
+              this.encoding,
+              Math.max(1, this.peers.size),
+            );
+            finalAnswerSdp = tuneVideoSdpForDesktopLowLatency(audioTunedSdp, {
+              targetBitrateBps: targetVideoBps,
+              fps: this.encoding.fps,
+              quality: this.encoding.quality,
+              manualBitrateMbps: this.encoding.manualBitrateMbps,
+              maxManualBitrateMbps: this.encoding.maxManualBitrateMbps,
+              enabled: true,
+            });
+          }
+          if (finalAnswerSdp !== answer.sdp) {
+            tunedAnswer = {
+              type: answer.type,
+              sdp: finalAnswerSdp,
+            };
+          }
         }
-        await link.pc.setLocalDescription(tunedAnswer);
+        try {
+          await link.pc.setLocalDescription(tunedAnswer);
+        } catch (localErr) {
+          if (tunedAnswer !== answer) {
+            // Strict browsers (e.g. Safari/WebKit) fall back cleanly to raw native answer SDP
+            await link.pc.setLocalDescription(answer);
+          } else {
+            throw localErr;
+          }
+        }
         if (link.pc.localDescription && this.transport) {
           link.answerSent = true;
           await this.transport.send({
@@ -1921,7 +2290,9 @@ export class P2PRoomSession {
     if (env.kind === 'ice-candidate' && env.candidate) {
       const link = this.getOrCreatePeerLink(env.fromPeerId, env.fromRole);
       if (link.ignoreOffer) return;
-      const candKind = parseIceCandidateType(env.candidate.candidate);
+      const normalizedCand = this.normalizeRemoteIceCandidate(env.candidate);
+      if (!normalizedCand) return;
+      const candKind = parseIceCandidateType(normalizedCand.candidate);
       if (candKind) {
         link.remoteCandidates[candKind] += 1;
         if (candKind === 'relay') {
@@ -1930,13 +2301,13 @@ export class P2PRoomSession {
       }
       if (link.pc.remoteDescription && link.pc.remoteDescription.type) {
         try {
-          await link.pc.addIceCandidate(env.candidate);
+          await link.pc.addIceCandidate(normalizedCand);
         } catch {
           // Ignore invalid candidate
         }
       } else {
         // Buffer early ICE candidates until setRemoteDescription completes
-        link.pendingIceCandidates.push(env.candidate);
+        link.pendingIceCandidates.push(normalizedCand);
         if (link.pendingIceCandidates.length > 120) {
           link.pendingIceCandidates.shift();
         }
@@ -1992,11 +2363,21 @@ export class P2PRoomSession {
     let firstFramesEncodedDelta: number | null = null;
     let worstPacketSendDelayMs: number | null = null;
     let firstKeyFramesEncoded: number | null = null;
+    let firstTotalEncodeTimeSec: number | null = null;
+    let firstHugeFramesSent: number | null = null;
+    let firstNackCount: number | null = null;
+    let firstPliCount: number | null = null;
+    let firstAppliedDegradationPreference: RTCDegradationPreference | null = null;
     let worstDecodeTimeMs: number | null = null;
     let worstJitterBufferMs: number | null = null;
     let worstRttMs: number | null = null;
     let worstLoss: number | null = null;
     let worstJitterMs: number | null = null;
+    let totalCumulativePacketsLost = 0;
+    let totalCumulativePacketsReceived = 0;
+    let hasCumulativePacketStats = false;
+    let totalFreezeCount: number | null = null;
+    let totalFreezesDurationSec: number | null = null;
     let firstCodec: string | null = null;
     let dominantCandidateType: P2PIceCandidateType = 'unknown';
     let usingRelayFallback = false;
@@ -2033,6 +2414,12 @@ export class P2PRoomSession {
       let framesEncodedDelta: number | null = null;
       let packetSendDelayMs: number | null = null;
       let keyFramesEncoded: number | null = null;
+      let totalEncodeTimeSec: number | null = null;
+      let hugeFramesSent: number | null = null;
+      let nackCount: number | null = null;
+      let pliCount: number | null = null;
+      const appliedDegradationPreference: RTCDegradationPreference | null =
+        link.lastAppliedDegradationPreference ?? null;
       let decodeTimeMs: number | null = null;
       let jitterBufferMs: number | null = null;
       let inboundVideoBitrateBps: number | null = null;
@@ -2168,6 +2555,7 @@ export class P2PRoomSession {
             }
             if (typeof r.totalEncodeTime === 'number' && r.totalEncodeTime >= 0) {
               totalEncodeTime = r.totalEncodeTime;
+              totalEncodeTimeSec = r.totalEncodeTime;
             }
             if (typeof r.totalPacketSendDelay === 'number' && r.totalPacketSendDelay >= 0) {
               totalPacketSendDelay = r.totalPacketSendDelay;
@@ -2177,6 +2565,15 @@ export class P2PRoomSession {
             }
             if (typeof r.keyFramesEncoded === 'number' && Number.isFinite(r.keyFramesEncoded)) {
               keyFramesEncoded = r.keyFramesEncoded;
+            }
+            if (typeof r.hugeFramesSent === 'number' && Number.isFinite(r.hugeFramesSent)) {
+              hugeFramesSent = r.hugeFramesSent;
+            }
+            if (typeof r.nackCount === 'number' && Number.isFinite(r.nackCount)) {
+              nackCount = r.nackCount;
+            }
+            if (typeof r.pliCount === 'number' && Number.isFinite(r.pliCount)) {
+              pliCount = r.pliCount;
             }
             if (typeof r.qpSum === 'number' && r.qpSum >= 0) {
               qpSum = r.qpSum;
@@ -2241,8 +2638,29 @@ export class P2PRoomSession {
             if (typeof r.powerEfficientDecoder === 'boolean') {
               powerEfficientDecoder = r.powerEfficientDecoder;
             }
-            if (typeof r.packetsLost === 'number') packetsLost += Math.max(0, r.packetsLost);
-            if (typeof r.packetsReceived === 'number') packetsTotal += r.packetsReceived;
+            if (typeof r.packetsLost === 'number') {
+              const lost = Math.max(0, r.packetsLost);
+              packetsLost += lost;
+              totalCumulativePacketsLost += lost;
+              hasCumulativePacketStats = true;
+            }
+            if (typeof r.packetsReceived === 'number') {
+              const recv = Math.max(0, r.packetsReceived);
+              packetsTotal += recv;
+              totalCumulativePacketsReceived += recv;
+              hasCumulativePacketStats = true;
+            }
+            if (typeof r.freezeCount === 'number' && Number.isFinite(r.freezeCount)) {
+              totalFreezeCount = (totalFreezeCount ?? 0) + Math.max(0, Math.round(r.freezeCount));
+            }
+            if (
+              typeof r.totalFreezesDuration === 'number' &&
+              Number.isFinite(r.totalFreezesDuration)
+            ) {
+              totalFreezesDurationSec = Number(
+                ((totalFreezesDurationSec ?? 0) + Math.max(0, r.totalFreezesDuration)).toFixed(2),
+              );
+            }
             if (typeof r.jitter === 'number' && Number.isFinite(r.jitter)) {
               jitterMs = Number((r.jitter * 1000).toFixed(1));
             }
@@ -2510,6 +2928,24 @@ export class P2PRoomSession {
       if (firstKeyFramesEncoded === null && keyFramesEncoded !== null) {
         firstKeyFramesEncoded = keyFramesEncoded;
       }
+      if (firstTotalEncodeTimeSec === null && totalEncodeTimeSec !== null) {
+        firstTotalEncodeTimeSec = totalEncodeTimeSec;
+      }
+      if (firstHugeFramesSent === null && hugeFramesSent !== null) {
+        firstHugeFramesSent = hugeFramesSent;
+      }
+      if (firstNackCount === null && nackCount !== null) {
+        firstNackCount = nackCount;
+      }
+      if (firstPliCount === null && pliCount !== null) {
+        firstPliCount = pliCount;
+      }
+      if (
+        firstAppliedDegradationPreference === null &&
+        appliedDegradationPreference !== null
+      ) {
+        firstAppliedDegradationPreference = appliedDegradationPreference;
+      }
       if (decodeTimeMs !== null) {
         worstDecodeTimeMs =
           worstDecodeTimeMs === null ? decodeTimeMs : Math.max(worstDecodeTimeMs, decodeTimeMs);
@@ -2616,6 +3052,11 @@ export class P2PRoomSession {
         framesEncodedDelta,
         packetSendDelayMs,
         keyFramesEncoded,
+        totalEncodeTimeSec,
+        hugeFramesSent,
+        nackCount,
+        pliCount,
+        appliedDegradationPreference,
         decodeTimeMs,
         jitterBufferMs,
         inboundVideoBitrateBps,
@@ -2632,6 +3073,21 @@ export class P2PRoomSession {
         codec,
       });
     }
+
+    const sigDiag = this.transport?.getDiagnostics?.();
+    const connectionPathLabel: 'P2P Direto' | 'TURN Relay' | 'Desconhecido' =
+      dominantCandidateType === 'relay' || usingRelayFallback
+        ? 'TURN Relay'
+        : dominantCandidateType === 'host' ||
+            dominantCandidateType === 'srflx' ||
+            dominantCandidateType === 'prflx'
+          ? 'P2P Direto'
+          : 'Desconhecido';
+    const cumulativeTotalPkts = totalCumulativePacketsLost + totalCumulativePacketsReceived;
+    const cumulativePacketLossRate =
+      hasCumulativePacketStats && cumulativeTotalPkts > 0
+        ? Number((totalCumulativePacketsLost / cumulativeTotalPkts).toFixed(4))
+        : null;
 
     const snapshot: P2PSessionTelemetry = {
       transport: 'p2p',
@@ -2672,6 +3128,11 @@ export class P2PRoomSession {
       framesEncodedDelta: firstFramesEncodedDelta,
       packetSendDelayMs: worstPacketSendDelayMs,
       keyFramesEncoded: firstKeyFramesEncoded,
+      totalEncodeTimeSec: firstTotalEncodeTimeSec,
+      hugeFramesSent: firstHugeFramesSent,
+      nackCount: firstNackCount,
+      pliCount: firstPliCount,
+      appliedDegradationPreference: firstAppliedDegradationPreference,
       decodeTimeMs: worstDecodeTimeMs,
       jitterBufferMs: worstJitterBufferMs,
       inboundBitrateBps: firstInboundBps,
@@ -2685,6 +3146,17 @@ export class P2PRoomSession {
       packetLossRate: worstLoss,
       jitterMs: worstJitterMs,
       codec: firstCodec,
+      signalingConnected: sigDiag ? sigDiag.connected : this.signalingConnected,
+      signalingReconnectCount: sigDiag?.reconnectCount ?? 0,
+      connectionPathLabel,
+      cumulativePacketsLost: hasCumulativePacketStats ? totalCumulativePacketsLost : null,
+      cumulativePacketsReceived: hasCumulativePacketStats ? totalCumulativePacketsReceived : null,
+      cumulativePacketLossRate,
+      freezeCount: totalFreezeCount,
+      totalFreezesDurationSec,
+      recoveryAttempts: this.recoveryAttempts,
+      lastRecoveryDurationMs: this.lastRecoveryDurationMs,
+      lastDisconnectReason: this.lastDisconnectReason ?? sigDiag?.lastDisconnectReason ?? null,
       peers: peerSnapshots,
     };
     this.lastTelemetry = snapshot;
@@ -2694,6 +3166,11 @@ export class P2PRoomSession {
   async disconnect(notifyRoomEnded = false): Promise<void> {
     if (this.destroyed) return;
     this.destroyed = true;
+
+    if (this.onlineHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
 
     this.clearViewerDiscoveryTimers();
 

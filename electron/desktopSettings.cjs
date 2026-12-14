@@ -15,6 +15,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const WINDOWS_STARTUP_ARG = '--startup';
 const START_MINIMIZED_ARG = '--start-minimized';
 const WINDOWS_RUN_REGISTRY_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const WINDOWS_STARTUP_APPROVED_KEY =
@@ -93,6 +94,11 @@ function saveDesktopSettings(filePath, settings) {
  * Formats the exact Windows HKCU\...\Run REG_SZ command line, always wrapping
  * the executable path in double quotes so installation paths with spaces
  * (e.g. `C:\Users\...\BLACK STREAM\BLACK STREAM.exe`) launch reliably at boot.
+ *
+ * Desktop v1.0.6: Appends `--startup` exclusively to the Windows Run entry
+ * (plus `--start-minimized` when configured) so automatic Windows boot opens
+ * silently in the system tray while manual clicks on Desktop/Start/Taskbar
+ * shortcuts ALWAYS open the main window normally.
  */
 function buildWindowsRunCommand(execPath, settings = DEFAULT_DESKTOP_SETTINGS) {
   const cleanExec = String(execPath || '')
@@ -102,12 +108,16 @@ function buildWindowsRunCommand(execPath, settings = DEFAULT_DESKTOP_SETTINGS) {
   if (!cleanExec) return '';
   const sanitized = sanitizeDesktopSettings(settings, DEFAULT_DESKTOP_SETTINGS);
   const quoted = `"${cleanExec}"`;
-  return sanitized.startMinimized ? `${quoted} ${START_MINIMIZED_ARG}` : quoted;
+  return sanitized.startMinimized
+    ? `${quoted} ${WINDOWS_STARTUP_ARG} ${START_MINIMIZED_ARG}`
+    : `${quoted} ${WINDOWS_STARTUP_ARG}`;
 }
 
 function buildWindowsLoginItemSettings(settings, runtime = {}) {
   const sanitized = sanitizeDesktopSettings(settings, DEFAULT_DESKTOP_SETTINGS);
-  const args = sanitized.startMinimized ? [START_MINIMIZED_ARG] : [];
+  const args = sanitized.startMinimized
+    ? [WINDOWS_STARTUP_ARG, START_MINIMIZED_ARG]
+    : [WINDOWS_STARTUP_ARG];
   const payload = {
     openAtLogin: sanitized.launchAtLogin,
     name: WINDOWS_RUN_VALUE_NAME,
@@ -433,16 +443,25 @@ function applyDesktopLoginItemSettings(appRef, settings, runtime = {}) {
   };
 }
 
-function shouldLaunchHiddenToTray(argv = [], settings = DEFAULT_DESKTOP_SETTINGS) {
+/**
+ * Desktop v1.0.6: Distinguish Windows automatic startup from manual launch.
+ *
+ * - Manual launches (Desktop icon, Start Menu, Taskbar, direct .exe) have NO
+ *   `--startup` or `--start-minimized` argument -> ALWAYS return `false` so
+ *   the main window opens visibly in the foreground.
+ * - Windows auto-start (HKCU Run entry) passes `--startup` (and optionally
+ *   `--start-minimized`) -> return `true` so it starts silently in the tray.
+ */
+function shouldLaunchHiddenToTray(argv = [], _settings = DEFAULT_DESKTOP_SETTINGS) {
   const list = Array.isArray(argv) ? argv : [];
-  if (list.includes(START_MINIMIZED_ARG)) {
-    return true;
-  }
-  return Boolean(settings && settings.startMinimized);
+  return list.includes(WINDOWS_STARTUP_ARG) || list.includes(START_MINIMIZED_ARG);
 }
 
 function isMinimizedSecondInstanceArgv(argv = []) {
-  return Array.isArray(argv) && argv.includes(START_MINIMIZED_ARG);
+  return (
+    Array.isArray(argv) &&
+    (argv.includes(WINDOWS_STARTUP_ARG) || argv.includes(START_MINIMIZED_ARG))
+  );
 }
 
 function shouldHideToTrayOnClose({ isQuitting, isBroadcastLive, settings }) {
@@ -458,6 +477,7 @@ module.exports = {
   WINDOWS_RUN_REGISTRY_KEY,
   WINDOWS_RUN_VALUE_NAME,
   WINDOWS_STARTUP_APPROVED_KEY,
+  WINDOWS_STARTUP_ARG,
   applyDesktopLoginItemSettings,
   buildWindowsLoginItemSettings,
   buildWindowsRunCommand,

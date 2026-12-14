@@ -84,6 +84,10 @@ import {
 import { identifyPipelineBottleneck } from '../lib/desktopSmartQualityEngine';
 import { evaluateDesktopAdaptiveNetworkPlan } from '../lib/desktopVideoPipeline';
 import {
+  NativeP2PBroadcastSession,
+  resolveNativeCaptureTargetFromDesktopSource,
+} from '../lib/nativeP2pBroadcastSession';
+import {
   BlackNetworkEngine,
   buildBlackHardwareProfileFromReport,
   buildBroadcasterUniversalSnapshot,
@@ -104,6 +108,7 @@ import {
   buildAdaptiveCodecQueue,
   buildScreenShareLayerPlan,
   enforceSenderEncodingPreset,
+  evaluateResolutionPreservationStatus,
   optimizePublishCodecPlan,
   resolveBroadcastDegradationPreference,
   resolveLayerQualityForEncoding,
@@ -172,6 +177,7 @@ import {
   JoinStreamError,
   joinGuestStreamByInvite,
   joinStreamByCode,
+  refreshStreamIceCredentials,
   regenerateGuestStreamInvite,
   rejoinStreamSession,
   revokeGuestStreamInvite,
@@ -186,10 +192,19 @@ import {
   P2PRoomSession,
   type P2PSessionTelemetry,
 } from '../lib/p2pStreamEngine';
+import {
+  classifyGameCaptureDiagnosis,
+  createBackgroundSafeInterval,
+  getPlatformRuntimeTerm,
+  StreamStabilityTracker,
+  type GameCaptureDiagnosis,
+  type StreamStabilitySummary,
+} from '../lib/streamStabilityTracker';
 import { DEFAULT_BLACK_BOOST_CONFIG } from '../lib/preferences';
 import { DesktopLiveDiagnosticsCard } from '../components/DesktopLiveDiagnosticsCard';
 import { DesktopPerformancePanel } from '../components/DesktopPerformancePanel';
 import {
+  buildCodecAccelerationTransparency,
   DEFAULT_DESKTOP_PERFORMANCE_PROFILE,
   loadDesktopPerformanceProfile,
   resolveDesktopCodecForActiveGpu,
@@ -197,6 +212,12 @@ import {
   resolveEffectiveDesktopHardwareMode,
   saveDesktopPerformanceProfile,
 } from '../lib/desktopPerformanceEngine';
+import {
+  ChromiumPipelineBenchmarkRecorder,
+  chromiumBenchmarkReportToCsv,
+  type ChromiumBenchmarkReport,
+} from '../lib/chromiumPipelineBenchmark';
+import { getStoredGuestStreamSessionToken } from '../lib/streamDirectory';
 import {
   formatStreamQualityLabel,
   getBitrateForPreset,
@@ -339,19 +360,27 @@ function buildOriginDiagnostics(
   audioDiag: LiveAudioDiagnostics | null = null,
   adaptiveEncoder: AdaptiveEncoderObservability | null = null,
   blackBoost: BlackBoostTelemetry | null = null,
+  nativeMeta: {
+    width: number;
+    height: number;
+    fps: number;
+    hasAudio: boolean;
+    displaySurface: string;
+  } | null = null,
 ): OriginEncoderTelemetry {
+  const effectiveHasAudio = cap ? cap.hasTabAudio : Boolean(nativeMeta?.hasAudio);
   return {
-    sourceWidth: diag.sourceWidth ?? cap?.actualWidth ?? null,
-    sourceHeight: diag.sourceHeight ?? cap?.actualHeight ?? null,
-    captureFps: diag.captureFps ?? cap?.actualFps ?? null,
-    trackSettingsFps: diag.trackSettingsFps ?? cap?.actualFps ?? null,
+    sourceWidth: diag.sourceWidth ?? cap?.actualWidth ?? nativeMeta?.width ?? null,
+    sourceHeight: diag.sourceHeight ?? cap?.actualHeight ?? nativeMeta?.height ?? null,
+    captureFps: diag.captureFps ?? cap?.actualFps ?? nativeMeta?.fps ?? null,
+    trackSettingsFps: diag.trackSettingsFps ?? cap?.actualFps ?? nativeMeta?.fps ?? null,
     trackCapabilitiesMaxFps:
-      diag.trackCapabilitiesMaxFps ?? cap?.capabilityMaxFps ?? null,
+      diag.trackCapabilitiesMaxFps ?? cap?.capabilityMaxFps ?? nativeMeta?.fps ?? null,
     trackConstraintsMaxFps:
-      diag.trackConstraintsMaxFps ?? cap?.constraintsMaxFps ?? null,
+      diag.trackConstraintsMaxFps ?? cap?.constraintsMaxFps ?? nativeMeta?.fps ?? null,
     mediaSourceFps: diag.mediaSourceFps,
-    encodedWidth: diag.txWidth,
-    encodedHeight: diag.txHeight,
+    encodedWidth: diag.txWidth ?? nativeMeta?.width ?? null,
+    encodedHeight: diag.txHeight ?? nativeMeta?.height ?? null,
     encodeFps: diag.encodeFps,
     sentFps: diag.sentFps,
     bitrateBps: diag.bitrateBps,
@@ -364,7 +393,7 @@ function buildOriginDiagnostics(
     qualityLimitationDurations: diag.qualityLimitationDurations,
     bottleneck: diag.bottleneck,
     audio:
-      audioDiag && cap?.hasTabAudio ? toOriginAudioTelemetry(audioDiag) : null,
+      audioDiag && effectiveHasAudio ? toOriginAudioTelemetry(audioDiag) : null,
     adaptiveEncoder,
     blackBoost,
   };
@@ -447,7 +476,11 @@ function formatOriginBottleneckLabel(
   bottleneck: LiveEncoderDiagnostics['bottleneck'],
 ): string {
   if (bottleneck === 'none') return 'Sem gargalo';
-  if (bottleneck === 'capture') return 'Captura (navegador / tela)';
+  if (bottleneck === 'capture') {
+    return isElectronDesktopEnvironment()
+      ? 'Captura (aplicativo Desktop / tela)'
+      : 'Captura (navegador / tela)';
+  }
   if (bottleneck === 'cpu-encode') return 'Codificação CPU';
   if (bottleneck === 'gpu-encode') return 'Codificação GPU';
   if (bottleneck === 'network') return 'Rede / Banda';
@@ -545,6 +578,13 @@ export function BroadcastView({
   );
   desktopManualLockRef.current =
     desktopPerfSupported && desktopPerfProfile.mode === 'manual';
+  const endedRoomNamesRef = useRef<Set<string>>(new Set());
+  const requestedCodecRef = useRef<string>('auto');
+  const requestedHwModeRef = useRef<HardwareAccelerationMode>('auto');
+  const chromiumBenchRecorderRef = useRef<ChromiumPipelineBenchmarkRecorder>(
+    new ChromiumPipelineBenchmarkRecorder(),
+  );
+  const lastChromiumBenchReportRef = useRef<ChromiumBenchmarkReport | null>(null);
 
   const [title, setTitle] = useState('');
   const [quality, setQuality] = useState<StreamQuality>(() =>
@@ -771,10 +811,50 @@ export function BroadcastView({
   const isFloatingPanelExternalRef = useRef(false);
   isFloatingPanelExternalRef.current = isFloatingPanelExternal;
   const p2pSessionRef = useRef<P2PRoomSession | null>(null);
+  const nativeP2pSessionRef = useRef<NativeP2PBroadcastSession | null>(null);
+  const nativeWasapiAudioActiveRef = useRef<boolean>(false);
+  const nativeWasapiStateUnsubRef = useRef<(() => void) | null>(null);
+  const [nativeBroadcastMeta, setNativeBroadcastMeta] = useState<{
+    width: number;
+    height: number;
+    fps: number;
+    hasAudio: boolean;
+    displaySurface: 'browser' | 'monitor' | 'window' | 'unknown';
+    captureApi?: 'dxgi' | 'wgc-window';
+    sourceName?: string | null;
+  } | null>(null);
+  const nativeBroadcastMetaRef = useRef<{
+    width: number;
+    height: number;
+    fps: number;
+    hasAudio: boolean;
+    displaySurface: 'browser' | 'monitor' | 'window' | 'unknown';
+    captureApi?: 'dxgi' | 'wgc-window';
+    sourceName?: string | null;
+  } | null>(null);
+  const nativePrevStatsRef = useRef<{
+    tsMs: number;
+    encodedFrames: number;
+    encodedBytesTotal: number;
+    framesSent: number;
+    wgcFramesCaptured: number;
+  } | null>(null);
   const p2pAudioTrackRef = useRef<MediaStreamTrack | null>(null);
   const p2pTelemetryRef = useRef<P2PSessionTelemetry | null>(null);
+  const [p2pLiveTelemetry, setP2pLiveTelemetry] =
+    useState<P2PSessionTelemetry | null>(null);
+  const stabilityTrackerRef = useRef<StreamStabilityTracker>(
+    new StreamStabilityTracker(),
+  );
+  const [stabilitySummary, setStabilitySummary] =
+    useState<StreamStabilitySummary | null>(null);
+  const [gameCaptureDiagnosis, setGameCaptureDiagnosis] =
+    useState<GameCaptureDiagnosis | null>(null);
+  const heartbeat404RecoveryCountRef = useRef<number>(0);
   const selectedBroadcastModeRef = useRef<StreamMode>(selectedBroadcastMode);
   const activeStreamModeRef = useRef<StreamMode>(activeStreamMode);
+  const titleRef = useRef<string>(title);
+  const privateAccessCodeRef = useRef<string | null>(privateAccessCode);
   const isAuthenticatedRef = useRef<boolean>(isAuthenticated);
   const authLoadingRef = useRef<boolean>(authLoading);
 
@@ -789,15 +869,26 @@ export function BroadcastView({
   blackBoostConfigRef.current = blackBoostConfig;
   selectedBroadcastModeRef.current = selectedBroadcastMode;
   activeStreamModeRef.current = activeStreamMode;
+  titleRef.current = title;
+  privateAccessCodeRef.current = privateAccessCode;
   isAuthenticatedRef.current = isAuthenticated;
   authLoadingRef.current = authLoading;
 
-  // Poll real Electron OS/GPU/CPU/Display telemetry strictly on Windows Desktop
+  // Poll real Electron OS/GPU/CPU/Display telemetry strictly on Windows Desktop,
+  // adapting cadence to the Desktop resource policy (zero background polling when idle/hidden).
   useEffect(() => {
     if (!desktopPerfSupported) return;
     const bridge = getDesktopBridge();
     if (!bridge?.getDesktopPerformanceTelemetry) return;
     let active = true;
+    let timerId: number | null = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
 
     const poll = async () => {
       try {
@@ -810,16 +901,35 @@ export function BroadcastView({
       }
     };
 
+    const scheduleWithInterval = (intervalMs: number) => {
+      clearTimer();
+      if (!active || intervalMs <= 0) return;
+      timerId = window.setInterval(() => {
+        void poll();
+      }, intervalMs);
+    };
+
+    const defaultInterval = phase === 'live' ? (diagnosticsExpanded ? 2500 : 6000) : 15000;
     void poll();
-    const intervalMs = phase === 'live' ? 2500 : 12000;
-    const timer = window.setInterval(() => {
-      void poll();
-    }, intervalMs);
+    scheduleWithInterval(defaultInterval);
+
+    bridge.setDesktopActivityState?.({
+      diagnosticsExpanded: Boolean(diagnosticsExpanded),
+    });
+
+    const disposePower = bridge.onDesktopPowerState?.((policy) => {
+      if (!active || !policy) return;
+      if (typeof policy.telemetryIntervalMs === 'number') {
+        scheduleWithInterval(policy.telemetryIntervalMs);
+      }
+    });
+
     return () => {
       active = false;
-      window.clearInterval(timer);
+      clearTimer();
+      disposePower?.();
     };
-  }, [desktopPerfSupported, phase]);
+  }, [desktopPerfSupported, phase, diagnosticsExpanded]);
 
   function getTargetedNvencPolicy(
     targetQuality: StreamQuality,
@@ -1334,10 +1444,16 @@ export function BroadcastView({
 
   // Keep Electron Mini Black (F10) & Mini Tela (F9) HUD state in sync whenever live telemetry or settings change
   useEffect(() => {
-    if (phase !== 'live' || !captureResult) return;
+    if (phase !== 'live' || (!captureResult && !nativeBroadcastMeta)) return;
     const bridge = window.blackStreamDesktop;
 
-    const capturedH = captureResult.actualHeight ?? null;
+    const capturedH =
+      captureResult?.actualHeight ?? nativeBroadcastMeta?.height ?? null;
+    const effectiveHasAudio = captureResult
+      ? captureResult.hasTabAudio
+      : Boolean(nativeBroadcastMeta?.hasAudio);
+    const fallbackFps =
+      captureResult?.actualFps ?? nativeBroadcastMeta?.fps ?? null;
     const baseQualities: StreamQuality[] = desktopPerfSupported
       ? ['480p', '720p', '1080p', '1440p', '2160p']
       : QUALITIES;
@@ -1361,7 +1477,7 @@ export function BroadcastView({
     const compactFpsVal =
       liveDiag.encodeFps && liveDiag.encodeFps > 0
         ? liveDiag.encodeFps
-        : liveDiag.captureFps ?? captureResult.actualFps;
+        : liveDiag.captureFps ?? fallbackFps;
     const overlayHotkeyLabel =
       shortcutMap?.floatingPanelToggle?.enabled
         ? shortcutMap.floatingPanelToggle.label
@@ -1388,7 +1504,7 @@ export function BroadcastView({
       isUpdatingSettings,
       currentFps: compactFpsVal,
       currentResolution: compactRes,
-      hasAudioTrack: captureResult.hasTabAudio,
+      hasAudioTrack: effectiveHasAudio,
       outgoingAudioMuted,
       outgoingAudioVolume,
       hotkeyLabel: overlayHotkeyLabel,
@@ -1399,7 +1515,7 @@ export function BroadcastView({
       activeMode: activeStreamMode,
       inviteCode: privateAccessCode,
       viewerCount: activeStream?.viewerCount ?? connectedViewers.length,
-      audioNotice: captureResult.audioNotice,
+      audioNotice: captureResult?.audioNotice ?? null,
       statusMessage: null,
     };
 
@@ -1408,6 +1524,7 @@ export function BroadcastView({
   }, [
     phase,
     captureResult,
+    nativeBroadcastMeta,
     desktopPerfSupported,
     effectiveMaxManualBitrateMbps,
     quality,
@@ -1551,7 +1668,11 @@ export function BroadcastView({
       }
     },
     toggleAudio: () => {
-      if (phase === 'live' && !captureRef.current?.hasTabAudio) {
+      if (
+        phase === 'live' &&
+        !captureRef.current?.hasTabAudio &&
+        !nativeBroadcastMetaRef.current?.hasAudio
+      ) {
         setShortcutConflictNotice(
           'Nenhuma faixa de áudio foi capturada nesta transmissão.',
         );
@@ -1684,6 +1805,28 @@ export function BroadcastView({
     const currentCapture = captureRef.current;
     const currentRoom = roomRef.current;
     const currentP2p = p2pSessionRef.current;
+    const currentNativeP2p = nativeP2pSessionRef.current;
+    const currentMode = activeStreamModeRef.current;
+
+    // Immediately tombstone and clear sessionRef BEFORE async media teardown so
+    // no late heartbeat or 404 auto-rejoin can fire for an intentionally ended live.
+    if (notifyServer && currentSession) {
+      endedRoomNamesRef.current.add(currentSession.roomName);
+    }
+    sessionRef.current = null;
+
+    // Prioritize authenticated server notification in parallel with WebRTC teardown
+    const serverEndPromise =
+      notifyServer && currentSession
+        ? endStreamSession(
+            currentSession.roomName,
+            currentSession.hostSecret,
+            currentMode,
+          )
+        : null;
+    if (!notifyServer) {
+      window.blackStreamDesktop?.setActiveDesktopBroadcastSession?.(null);
+    }
 
     outgoingAudioControllerRef.current.dispose();
     if (smartAudioBridgeRef.current) {
@@ -1691,6 +1834,21 @@ export function BroadcastView({
       smartAudioBridgeRef.current = null;
       void bridgeToDispose.dispose();
     }
+    if (nativeWasapiStateUnsubRef.current) {
+      try {
+        nativeWasapiStateUnsubRef.current();
+      } catch {
+        // ignore
+      }
+      nativeWasapiStateUnsubRef.current = null;
+    }
+    if (nativeWasapiAudioActiveRef.current) {
+      nativeWasapiAudioActiveRef.current = false;
+      void window.blackStreamDesktop?.stopWindowsAudioSession?.().catch(() => {});
+    }
+    nativeBroadcastMetaRef.current = null;
+    nativePrevStatsRef.current = null;
+    setNativeBroadcastMeta(null);
     setDesktopSmartAudioState(null);
 
     if (currentCapture) {
@@ -1759,6 +1917,21 @@ export function BroadcastView({
     setShareInviteStatus('idle');
     updateBroadcasterDiagnostics(null);
 
+    if (currentNativeP2p) {
+      try {
+        await currentNativeP2p.disconnect(notifyServer);
+      } catch {
+        // ignore
+      }
+      nativeP2pSessionRef.current = null;
+    } else if (window.blackStreamDesktop?.stopExperimentalNativeEngineSession) {
+      try {
+        await window.blackStreamDesktop.stopExperimentalNativeEngineSession();
+      } catch {
+        // ignore
+      }
+    }
+
     if (currentP2p) {
       try {
         await currentP2p.disconnect(notifyServer);
@@ -1777,12 +1950,22 @@ export function BroadcastView({
       roomRef.current = null;
     }
 
-    if (notifyServer && currentSession) {
-      await endStreamSession(
-        currentSession.roomName,
-        currentSession.hostSecret,
-        activeStreamModeRef.current,
-      );
+    if (serverEndPromise) {
+      const endRes = await serverEndPromise;
+      window.blackStreamDesktop?.setActiveDesktopBroadcastSession?.(null);
+      if (!endRes.ok) {
+        recordStreamLifecycleEvent({
+          role: 'broadcaster',
+          roomName: currentSession?.roomName ?? null,
+          transport: currentP2p && !currentRoom ? 'p2p' : 'livekit',
+          category: 'interruption',
+          event: 'manual-end-confirmation-failed',
+          reason: endRes.error ?? `HTTP ${endRes.status}`,
+        });
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('blackstream:streams-refresh-requested'));
+      }
     }
     sessionRef.current = null;
   }
@@ -1841,45 +2024,76 @@ export function BroadcastView({
   }, []);
 
   // Automatically pause local <video> preview rendering when browser tab is backgrounded
-  // (e.g. while playing a fullscreen game) without interrupting WebRTC capture or publishing.
+  // OR (on Desktop Windows v1.0.6) when the main Electron window is unfocused/occluded
+  // behind a fullscreen/borderless game — freeing GPU decode/compositor cycles without
+  // interrupting WebRTC capture or publishing.
   useEffect(() => {
     if (phase !== 'live') {
       setIsTabHidden(false);
       return undefined;
     }
 
-    const handleVisibilityChange = () => {
-      const hidden = document.visibilityState === 'hidden';
+    let desktopPauseRequested = false;
+    const recomputeHidden = () => {
+      const hidden = document.visibilityState === 'hidden' || desktopPauseRequested;
       setIsTabHidden(hidden);
       if (!hidden) {
         setPreviewRecoveryTrigger((v) => v + 1);
       }
     };
 
-    handleVisibilityChange();
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    recomputeHidden();
+    document.addEventListener('visibilitychange', recomputeHidden);
+
+    const bridge = desktopPerfSupported ? getDesktopBridge() : null;
+    const disposePower = bridge?.onDesktopPowerState?.((policy) => {
+      desktopPauseRequested = Boolean(policy?.pauseLocalPreview);
+      recomputeHidden();
+    });
+    void bridge?.getDesktopResourceState?.().then((policy) => {
+      if (policy) {
+        desktopPauseRequested = Boolean(policy.pauseLocalPreview);
+        recomputeHidden();
+      }
+    });
+
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('visibilitychange', recomputeHidden);
+      disposePower?.();
     };
-  }, [phase]);
+  }, [phase, desktopPerfSupported]);
 
-  // Periodic heartbeat while live with real measured WebRTC resolution & capture cadence
+  // Periodic heartbeat while live with real measured WebRTC resolution & capture cadence.
+  // Uses a background-safe Web Worker interval + visibility/online triggers so Chromium
+  // tab throttling behind fullscreen games never starves the server TTL.
   useEffect(() => {
-    if (phase !== 'live') return undefined;
+    if (phase !== 'live') {
+      heartbeat404RecoveryCountRef.current = 0;
+      return undefined;
+    }
 
-    const timer = window.setInterval(() => {
+    let cancelled = false;
+    let recovering404 = false;
+
+    const runHeartbeat = () => {
+      if (cancelled || endingRef.current || isUserEndingRef.current) return;
       const session = sessionRef.current;
       const room = roomRef.current;
       const p2p = p2pSessionRef.current;
+      const nativeP2p = nativeP2pSessionRef.current;
       const cap = captureRef.current;
+      const nativeMeta = nativeBroadcastMetaRef.current;
       const diag = liveDiagRef.current;
-      if (!session || (!room && !p2p)) return;
+      if (!session || (!room && !p2p && !nativeP2p)) return;
+      if (endedRoomNamesRef.current.has(session.roomName)) return;
 
       const count = room
         ? room.remoteParticipants.size
-        : p2p
-          ? p2p.getConnectedPeerCount()
-          : 0;
+        : nativeP2p
+          ? nativeP2p.getConnectedPeerCount()
+          : p2p
+            ? p2p.getConnectedPeerCount()
+            : 0;
       setViewerCount(count);
 
       const curQuality = qualityRef.current;
@@ -1887,14 +2101,14 @@ export function BroadcastView({
       const preset = QUALITY_PRESETS[curQuality];
       const maxSourceWidth = cap?.actualWidth
         ? Math.min(cap.actualWidth, preset.width)
-        : preset.width;
+        : (nativeMeta?.width ?? preset.width);
       const maxSourceHeight = cap?.actualHeight
         ? Math.min(cap.actualHeight, preset.height)
-        : preset.height;
+        : (nativeMeta?.height ?? preset.height);
       const maxSourceFps =
         cap?.actualFps && cap.actualFps > 0
           ? Math.min(cap.actualFps, curFps)
-          : curFps;
+          : (nativeMeta?.fps ?? curFps);
 
       // Always report the real maximum capability of the captured/configured source
       // so transient encoder/BWE dips or static frames never disable 1080p/60fps for viewers,
@@ -1909,25 +2123,165 @@ export function BroadcastView({
           actualWidth: maxSourceWidth,
           actualHeight: maxSourceHeight,
           actualFps: maxSourceFps,
-          hasTabAudio: cap?.hasTabAudio ?? false,
+          hasTabAudio: nativeMeta ? nativeMeta.hasAudio : (cap?.hasTabAudio ?? false),
           p2pConnectionPath:
-            p2p && !room ? resolveCurrentP2pConnectionPath() : undefined,
+            (p2p || nativeP2p) && !room ? resolveCurrentP2pConnectionPath() : undefined,
           originDiagnostics: buildOriginDiagnostics(
             diag,
             cap,
             liveAudioDiagRef.current,
             encoderSessionRef.current?.getObservabilitySnapshot() ?? null,
             blackBoostTelemetryRef.current,
+            nativeMeta,
           ),
         },
         activeStreamModeRef.current,
         (viewers) => {
+          heartbeat404RecoveryCountRef.current = 0;
           setConnectedViewers(viewers);
         },
+        {
+          onEnded: () => {
+            endedRoomNamesRef.current.add(session.roomName);
+            window.blackStreamDesktop?.setActiveDesktopBroadcastSession?.(null);
+          },
+          onNotFound: () => {
+            if (
+              cancelled ||
+              recovering404 ||
+              endingRef.current ||
+              isUserEndingRef.current ||
+              endedRoomNamesRef.current.has(session.roomName)
+            ) {
+              return;
+            }
+            if (heartbeat404RecoveryCountRef.current >= 2) {
+              setHardwareNotice(
+                'O servidor não encontrou mais o registro desta sala ativa (possível reinício do servidor). Se os espectadores não estiverem vendo a live, reinicie a transmissão.',
+              );
+              return;
+            }
+            recovering404 = true;
+            heartbeat404RecoveryCountRef.current += 1;
+            const currentSession = sessionRef.current;
+            if (!currentSession || endedRoomNamesRef.current.has(currentSession.roomName)) {
+              recovering404 = false;
+              return;
+            }
+            void rejoinStreamSession(
+              currentSession.roomName,
+              currentSession.hostSecret,
+              activeStreamModeRef.current,
+              {
+                restoreIfMissing: true,
+                title: titleRef.current || undefined,
+                quality: curQuality,
+                fps: curFps,
+                actualWidth: maxSourceWidth,
+                actualHeight: maxSourceHeight,
+                actualFps: maxSourceFps,
+                hasTabAudio: cap?.hasTabAudio ?? false,
+                displaySurface: cap?.displaySurface ?? 'unknown',
+                isPrivate: activeStreamModeRef.current === 'guest-private',
+                inviteCode: privateAccessCodeRef.current,
+              },
+            )
+              .then((rejoined) => {
+                if (cancelled || endingRef.current || isUserEndingRef.current) return;
+                heartbeat404RecoveryCountRef.current = 0;
+                if (rejoined.stream?.roomName) {
+                  const nextSession = {
+                    roomName: rejoined.stream.roomName,
+                    hostSecret: rejoined.hostSecret || currentSession.hostSecret,
+                  };
+                  sessionRef.current = nextSession;
+                  window.blackStreamDesktop?.setActiveDesktopBroadcastSession?.({
+                    ...nextSession,
+                    streamMode: activeStreamModeRef.current,
+                    guestSessionToken:
+                      activeStreamModeRef.current === 'guest-private'
+                        ? getStoredGuestStreamSessionToken()
+                        : null,
+                  });
+                  setActiveStream(rejoined.stream);
+                }
+                if (rejoined.inviteCode) {
+                  setPrivateAccessCode(rejoined.inviteCode);
+                }
+                if (rejoined.p2p && p2pSessionRef.current) {
+                  p2pSessionRef.current.refreshIceServers(
+                    rejoined.p2p.iceServers as RTCIceServer[],
+                    rejoined.p2p.signalingToken,
+                  );
+                }
+              })
+              .catch(() => {
+                if (!cancelled) {
+                  setHardwareNotice(
+                    'A conexão de registro com o servidor foi perdida temporariamente; monitorando reconexão.',
+                  );
+                }
+              })
+              .finally(() => {
+                recovering404 = false;
+              });
+          },
+        },
       );
-    }, 6000);
+    };
 
-    return () => window.clearInterval(timer);
+    const stopHeartbeatInterval = createBackgroundSafeInterval(runHeartbeat, 6000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        runHeartbeat();
+      }
+    };
+    const onOnline = () => {
+      runHeartbeat();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      cancelled = true;
+      stopHeartbeatInterval();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [phase]);
+
+  // Proactive 2.5-hour TURN & P2P signaling credential refresh so 2h–4h+ broadcasts never drop
+  useEffect(() => {
+    if (phase !== 'live') return undefined;
+    const TWO_AND_HALF_HOURS_MS = 2.5 * 60 * 60 * 1000;
+    let cancelled = false;
+
+    const stopRefresh = createBackgroundSafeInterval(() => {
+      if (cancelled) return;
+      const session = sessionRef.current;
+      const p2p = p2pSessionRef.current;
+      if (!session || !p2p || roomRef.current) return;
+      void refreshStreamIceCredentials({
+        roomName: session.roomName,
+        streamMode: activeStreamModeRef.current,
+        hostSecret: session.hostSecret,
+      })
+        .then((res) => {
+          if (cancelled || !res || !p2pSessionRef.current) return;
+          p2pSessionRef.current.refreshIceServers(
+            res.iceServers as RTCIceServer[],
+            res.signalingToken,
+          );
+        })
+        .catch(() => {
+          // Non-fatal: active media stays alive and next cycle/ICE restart will retry
+        });
+    }, TWO_AND_HALF_HOURS_MS);
+
+    return () => {
+      cancelled = true;
+      stopRefresh();
+    };
   }, [phase]);
 
   // Measure real WebRTC capture, encoder, codec, bitrate & dropped frames via RTCRtpSender.getStats()
@@ -1938,6 +2292,10 @@ export function BroadcastView({
       liveAudioDiagRef.current = EMPTY_AUDIO_DIAGNOSTICS;
       statsSnapshotRef.current = null;
       audioStatsSnapshotRef.current = null;
+      stabilityTrackerRef.current.reset();
+      setStabilitySummary(null);
+      setGameCaptureDiagnosis(null);
+      setP2pLiveTelemetry(null);
       return undefined;
     }
 
@@ -2205,9 +2563,201 @@ export function BroadcastView({
 
     async function pollDiagnostics() {
       const p2p = p2pSessionRef.current;
+      const nativeP2p = nativeP2pSessionRef.current;
       const track = localVideoTrackRef.current;
       const rawTrack = captureRef.current?.videoTrack ?? null;
       if (cancelled) return;
+
+      if (nativeP2p && !roomRef.current && !p2p) {
+        try {
+          const stats = await nativeP2p.getStats();
+          if (cancelled || !stats) return;
+          const now = Date.now();
+          const meta = nativeBroadcastMetaRef.current;
+          const peers = Array.isArray(stats.peers)
+            ? (stats.peers as Array<Record<string, unknown>>)
+            : [];
+          const connectedPeers = nativeP2p.getConnectedPeerCount();
+          setViewerCount(connectedPeers);
+
+          const encodedFrames =
+            typeof stats.encodedFrames === 'number' ? stats.encodedFrames : 0;
+          const encodedBytesTotal =
+            typeof stats.encodedBytesTotal === 'number' ? stats.encodedBytesTotal : 0;
+          const wgcFramesCaptured =
+            typeof stats.wgcFramesCaptured === 'number' ? stats.wgcFramesCaptured : 0;
+          const poolDrops =
+            typeof stats.poolBackpressureDrops === 'number'
+              ? stats.poolBackpressureDrops
+              : 0;
+          let maxPeerFramesSent = 0;
+          let totalPeerDrops = 0;
+          let totalKeyFramesSent = 0;
+          for (const p of peers) {
+            if (typeof p.framesSent === 'number' && p.framesSent > maxPeerFramesSent) {
+              maxPeerFramesSent = p.framesSent;
+            }
+            if (typeof p.queueDroppedFrames === 'number') {
+              totalPeerDrops += p.queueDroppedFrames;
+            }
+            if (typeof p.pSliceDroppedAwaitingIdr === 'number') {
+              totalPeerDrops += p.pSliceDroppedAwaitingIdr;
+            }
+            if (typeof p.keyFramesSent === 'number') {
+              totalKeyFramesSent += p.keyFramesSent;
+            }
+          }
+
+          const prev = nativePrevStatsRef.current;
+          const dtSec = prev ? Math.max(0.1, (now - prev.tsMs) / 1000) : 0;
+          let instantEncodeFps =
+            typeof stats.encodedFps === 'number' && stats.encodedFps > 0
+              ? Math.round(stats.encodedFps)
+              : null;
+          let instantSentFps: number | null = connectedPeers > 0 ? instantEncodeFps : 0;
+          let instantBitrateBps =
+            typeof stats.encodedBitrateMbps === 'number' && stats.encodedBitrateMbps > 0
+              ? Math.round(stats.encodedBitrateMbps * 1_000_000)
+              : null;
+          let instantCaptureFps: number | null = instantEncodeFps;
+
+          if (prev && dtSec >= 0.4) {
+            const dEnc = encodedFrames - prev.encodedFrames;
+            if (dEnc >= 0) {
+              instantEncodeFps = Math.round(dEnc / dtSec);
+            }
+            const dSent = maxPeerFramesSent - prev.framesSent;
+            if (connectedPeers > 0 && dSent >= 0) {
+              instantSentFps = Math.round(dSent / dtSec);
+            }
+            const dBytes = encodedBytesTotal - prev.encodedBytesTotal;
+            if (encodedBytesTotal > 0 && dBytes >= 0) {
+              instantBitrateBps = Math.round((dBytes * 8) / dtSec);
+            }
+            const dWgc = wgcFramesCaptured - prev.wgcFramesCaptured;
+            if (wgcFramesCaptured > 0 && dWgc >= 0) {
+              instantCaptureFps = Math.round(dWgc / dtSec);
+            } else {
+              instantCaptureFps = instantEncodeFps;
+            }
+          }
+
+          nativePrevStatsRef.current = {
+            tsMs: now,
+            encodedFrames,
+            encodedBytesTotal,
+            framesSent: maxPeerFramesSent,
+            wgcFramesCaptured,
+          };
+
+          const capW =
+            typeof stats.captureWidth === 'number' && stats.captureWidth > 0
+              ? stats.captureWidth
+              : (meta?.width ?? null);
+          const capH =
+            typeof stats.captureHeight === 'number' && stats.captureHeight > 0
+              ? stats.captureHeight
+              : (meta?.height ?? null);
+          const outW =
+            typeof stats.width === 'number' && stats.width > 0
+              ? stats.width
+              : (meta?.width ?? null);
+          const outH =
+            typeof stats.height === 'number' && stats.height > 0
+              ? stats.height
+              : (meta?.height ?? null);
+          const encoderImpl =
+            typeof stats.encoder === 'string' && stats.encoder.trim()
+              ? `BLACK ENGINE NATIVE · ${stats.encoder.trim()}`
+              : 'BLACK ENGINE NATIVE (H.264 MFT)';
+          const targetMbps =
+            typeof stats.targetBitrateMbps === 'number' && stats.targetBitrateMbps > 0
+              ? stats.targetBitrateMbps
+              : null;
+          const nativeTargetBps =
+            targetMbps !== null
+              ? Math.round(targetMbps * 1_000_000)
+              : resolveTargetBitrateBps(
+                  qualityRef.current,
+                  fpsRef.current,
+                  manualBitrateMbpsRef.current,
+                  effectiveMaxManualBitrateMbps,
+                );
+          const nativeBottleneck = classifyOriginBottleneck({
+            targetFps: fpsRef.current,
+            trackSettingsFps: fpsRef.current,
+            mediaSourceFps: instantCaptureFps,
+            encodeFps: instantEncodeFps,
+            sentFps: connectedPeers > 0 ? instantSentFps : instantEncodeFps,
+            framesEncoded: encodedFrames,
+            encodeTimeMs: null,
+            encoderMode: 'hardware',
+            qualityLimitationReason: poolDrops > 0 ? 'cpu' : 'none',
+            qualityLimitationDurationsDelta: null,
+            packetLossRate: null,
+            sourceHeight: capH,
+            txHeight: outH,
+          });
+
+          const nativeDiag: LiveEncoderDiagnostics = {
+            ...EMPTY_DIAGNOSTICS,
+            encoderMode: 'hardware',
+            codec: 'H.264',
+            sourceWidth: capW,
+            sourceHeight: capH,
+            captureFps: instantCaptureFps,
+            trackSettingsFps: fpsRef.current,
+            mediaSourceFps: instantCaptureFps,
+            encodeFps: instantEncodeFps,
+            sentFps: connectedPeers > 0 ? instantSentFps : 0,
+            txWidth: outW,
+            txHeight: outH,
+            bitrateBps: instantBitrateBps,
+            senderMaxBitrateBps: nativeTargetBps,
+            encoderImplementation: encoderImpl,
+            powerEfficientEncoder: true,
+            qualityLimitationReason: poolDrops > 0 ? 'cpu' : 'none',
+            framesDropped: poolDrops + totalPeerDrops,
+            keyFramesEncoded: totalKeyFramesSent,
+            activeLayersCount: 1,
+            activeLayerRids: ['native-h264'],
+            bottleneck: nativeBottleneck,
+          };
+
+          liveDiagRef.current = nativeDiag;
+          setLiveDiag(nativeDiag);
+
+          if (meta?.hasAudio && stats.audioActive === true) {
+            const audioDiag: LiveAudioDiagnostics = {
+              codec: 'OPUS',
+              bitrateBps: desktopAudioBitrateKbpsRef.current * 1000,
+              targetBitrateBps: desktopAudioBitrateKbpsRef.current * 1000,
+              sampleRate: 48_000,
+              channelCount: 2,
+              stereoSignaled: true,
+              sdpFmtpLine: 'stereo=1;sprop-stereo=1;useinbandfec=1',
+              trackState: 'live',
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+              voiceIsolation: false,
+              audioLevel: null,
+              clippingDetected: false,
+              packetLossRate: null,
+              jitterMs: null,
+              displaySurface:
+                meta.displaySurface === 'monitor' || meta.displaySurface === 'window'
+                  ? meta.displaySurface
+                  : 'unknown',
+            };
+            liveAudioDiagRef.current = audioDiag;
+            setLiveAudioDiag(audioDiag);
+          }
+        } catch {
+          // Ignore transient IPC stats timeout
+        }
+        return;
+      }
 
       if (p2p && !roomRef.current) {
         try {
@@ -2294,14 +2844,88 @@ export function BroadcastView({
           };
           liveDiagRef.current = p2pDiag;
           setLiveDiag(p2pDiag);
+          setP2pLiveTelemetry(telemetry);
+          setStabilitySummary(
+            stabilityTrackerRef.current.record({
+              timestamp: now,
+              targetFps: fpsRef.current,
+              capturedFps: p2pDiag.captureFps,
+              encodedFps: p2pDiag.encodeFps,
+              sentFps: p2pDiag.sentFps,
+              bitrateBps: p2pDiag.bitrateBps,
+              rttMs: p2pDiag.rttMs,
+              jitterMs: p2pDiag.jitterMs,
+              packetLossRate: p2pDiag.packetLossRate,
+              encodeTimeMs: p2pDiag.encodeTimeMs,
+            }),
+          );
+          setGameCaptureDiagnosis(
+            classifyGameCaptureDiagnosis({
+              targetFps: fpsRef.current,
+              capturedFps: p2pDiag.captureFps,
+              encodedFps: p2pDiag.encodeFps,
+              encodeTimeMs: p2pDiag.encodeTimeMs,
+              encoderMode: p2pDiag.encoderMode,
+              displaySurface: captureRef.current?.displaySurface ?? 'unknown',
+              sourceWidth: p2pDiag.sourceWidth,
+              sourceHeight: p2pDiag.sourceHeight,
+              encodedWidth: p2pDiag.txWidth,
+              encodedHeight: p2pDiag.txHeight,
+              crossAdapterCopyLikely:
+                (desktopSysTelemetryRef.current?.gpu?.gpuCount ?? 0) > 1 &&
+                desktopGpuPreferenceRef.current !== 'auto',
+              isDesktop: desktopPerfSupported,
+            }),
+          );
           diagnosticHistoryRef.current.push(
             createBroadcasterDiagnosticSample(p2pDiag, now),
           );
+          if (chromiumBenchRecorderRef.current.isActive()) {
+            const rawTrackSettings = captureRef.current?.videoTrack?.getSettings?.() as
+              | (MediaTrackSettings & { displaySurface?: string; resizeMode?: string })
+              | undefined;
+            chromiumBenchRecorderRef.current.record({
+              timestampMs: now,
+              trackSettings: {
+                width: typeof rawTrackSettings?.width === 'number' ? rawTrackSettings.width : null,
+                height: typeof rawTrackSettings?.height === 'number' ? rawTrackSettings.height : null,
+                frameRate:
+                  typeof rawTrackSettings?.frameRate === 'number'
+                    ? rawTrackSettings.frameRate
+                    : null,
+                displaySurface:
+                  rawTrackSettings?.displaySurface ?? captureRef.current?.displaySurface ?? null,
+                resizeMode: rawTrackSettings?.resizeMode ?? null,
+              },
+              mediaSourceFps: telemetry.mediaSourceFps ?? null,
+              framesEncoded: telemetry.framesEncoded ?? null,
+              framesSent: telemetry.framesSent ?? null,
+              framesDropped: telemetry.framesDropped ?? null,
+              totalEncodeTimeSec: telemetry.totalEncodeTimeSec ?? null,
+              encodeFps: realEncodeFps,
+              sentFps: realSentFps,
+              encodeTimeMs: telemetry.encodeTimeMs ?? null,
+              qualityLimitationReason: telemetry.qualityLimitationReason ?? null,
+              qualityLimitationDurations: telemetry.qualityLimitationDurations ?? null,
+              encoderImplementation: telemetry.encoderImplementation ?? null,
+              powerEfficientEncoder: telemetry.powerEfficientEncoder ?? null,
+              codec: telemetry.codec ?? null,
+              hugeFramesSent: telemetry.hugeFramesSent ?? null,
+              nackCount: telemetry.nackCount ?? null,
+              pliCount: telemetry.pliCount ?? null,
+              bitrateBps: telemetry.aggregateOutboundBitrateBps,
+              outboundWidth: telemetry.outboundWidth ?? null,
+              outboundHeight: telemetry.outboundHeight ?? null,
+              rttMs: telemetry.rttMs,
+              packetLossRate: telemetry.packetLossRate,
+            });
+          }
 
           const targetP2pBitrateBps = resolveTargetBitrateBps(
             qualityRef.current,
             fpsRef.current,
             manualBitrateMbpsRef.current,
+            effectiveMaxManualBitrateMbps,
           );
           const p2pNetEval = blackNetworkEngineRef.current.evaluate({
             rttMs: telemetry.rttMs,
@@ -2327,6 +2951,8 @@ export function BroadcastView({
             realSentFps,
             bandwidthLimited: telemetry.qualityLimitationReason === 'bandwidth',
             manualBitrateMbps: manualBitrateMbpsRef.current,
+            manualQualityLocked: desktopManualLockRef.current,
+            manualFpsLocked: desktopManualLockRef.current,
             previousBitrateScale: p2pNetEval.recommendedBitrateScale,
           });
           if (
@@ -2363,6 +2989,7 @@ export function BroadcastView({
               qualityRef.current,
               fpsRef.current,
               manualBitrateMbpsRef.current,
+              effectiveMaxManualBitrateMbps,
             ),
             codec: p2pDiag.codec,
           });
@@ -2439,6 +3066,38 @@ export function BroadcastView({
         ) {
           setLiveDiag(diagnostics);
         }
+        setStabilitySummary(
+          stabilityTrackerRef.current.record({
+            timestamp: Date.now(),
+            targetFps: fpsRef.current,
+            capturedFps: diagnostics.captureFps,
+            encodedFps: diagnostics.encodeFps,
+            sentFps: diagnostics.sentFps,
+            bitrateBps: diagnostics.bitrateBps,
+            rttMs: diagnostics.rttMs,
+            jitterMs: diagnostics.jitterMs,
+            packetLossRate: diagnostics.packetLossRate,
+            encodeTimeMs: diagnostics.encodeTimeMs,
+          }),
+        );
+        setGameCaptureDiagnosis(
+          classifyGameCaptureDiagnosis({
+            targetFps: fpsRef.current,
+            capturedFps: diagnostics.captureFps,
+            encodedFps: diagnostics.encodeFps,
+            encodeTimeMs: diagnostics.encodeTimeMs,
+            encoderMode: diagnostics.encoderMode,
+            displaySurface: captureRef.current?.displaySurface ?? 'unknown',
+            sourceWidth: diagnostics.sourceWidth,
+            sourceHeight: diagnostics.sourceHeight,
+            encodedWidth: diagnostics.txWidth,
+            encodedHeight: diagnostics.txHeight,
+            crossAdapterCopyLikely:
+              (desktopSysTelemetryRef.current?.gpu?.gpuCount ?? 0) > 1 &&
+              desktopGpuPreferenceRef.current !== 'auto',
+            isDesktop: desktopPerfSupported,
+          }),
+        );
 
         audioStatsSnapshotRef.current = audioRes.nextSnapshot;
         const prevAudioDiag = liveAudioDiagRef.current;
@@ -2451,6 +3110,46 @@ export function BroadcastView({
         }
 
         const now = Date.now();
+        if (chromiumBenchRecorderRef.current.isActive()) {
+          const rawTrackSettings = captureRef.current?.videoTrack?.getSettings?.() as
+            | (MediaTrackSettings & { displaySurface?: string; resizeMode?: string })
+            | undefined;
+          chromiumBenchRecorderRef.current.record({
+            timestampMs: now,
+            trackSettings: {
+              width: typeof rawTrackSettings?.width === 'number' ? rawTrackSettings.width : null,
+              height: typeof rawTrackSettings?.height === 'number' ? rawTrackSettings.height : null,
+              frameRate:
+                typeof rawTrackSettings?.frameRate === 'number'
+                  ? rawTrackSettings.frameRate
+                  : null,
+              displaySurface:
+                rawTrackSettings?.displaySurface ?? captureRef.current?.displaySurface ?? null,
+              resizeMode: rawTrackSettings?.resizeMode ?? null,
+            },
+            mediaSourceFps: diagnostics.captureFps ?? null,
+            framesEncoded: nextSnapshot?.framesEncoded ?? null,
+            framesSent: nextSnapshot?.framesSent ?? null,
+            framesDropped: diagnostics.framesDropped ?? null,
+            totalEncodeTimeSec: nextSnapshot?.totalEncodeTime ?? null,
+            encodeFps: diagnostics.encodeFps ?? null,
+            sentFps: diagnostics.sentFps ?? null,
+            encodeTimeMs: diagnostics.encodeTimeMs ?? null,
+            qualityLimitationReason: diagnostics.qualityLimitationReason ?? null,
+            qualityLimitationDurations: diagnostics.qualityLimitationDurations ?? null,
+            encoderImplementation: diagnostics.encoderImplementation ?? null,
+            powerEfficientEncoder: diagnostics.powerEfficientEncoder ?? null,
+            codec: diagnostics.codec ?? null,
+            hugeFramesSent: null,
+            nackCount: null,
+            pliCount: null,
+            bitrateBps: diagnostics.bitrateBps ?? null,
+            outboundWidth: diagnostics.txWidth ?? null,
+            outboundHeight: diagnostics.txHeight ?? null,
+            rttMs: diagnostics.rttMs ?? null,
+            packetLossRate: diagnostics.packetLossRate ?? null,
+          });
+        }
         const plan = publishPlanRef.current;
         const sessionMgr = encoderSessionRef.current;
         const activeViewers = roomRef.current?.remoteParticipants.size ?? 0;
@@ -2811,7 +3510,7 @@ export function BroadcastView({
           const encName =
             diagnostics.encoderImplementation || diagnostics.codec || 'CPU';
           setHardwareNotice(
-            `O navegador está utilizando codificação por software (${encName}) neste momento; monitorando desempenho real.`,
+            `${isElectronDesktopEnvironment() ? 'O aplicativo Desktop' : 'O navegador'} está utilizando codificação por software (${encName}) neste momento; monitorando desempenho real.`,
           );
         }
       } catch {
@@ -2846,6 +3545,103 @@ export function BroadcastView({
     };
   }, [phase, hwMode, quality, fps]);
 
+  // Opt-in on-demand Chromium/WebRTC diagnostic benchmark controller (0 overhead when inactive).
+  // Used in Etapa 2 physical comparison tests against native/black-engine-bench without adding UI clutter.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const triggerDownload = (filename: string, content: string, mime: string) => {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
+
+    const controller = {
+      start: (opts?: {
+        sceneLabel?: string | null;
+        gameFpsBefore?: number | null;
+        gameFpsDuring?: number | null;
+        maxSamples?: number;
+      }) => {
+        const activeTransport: 'p2p' | 'livekit' = p2pSessionRef.current ? 'p2p' : 'livekit';
+        chromiumBenchRecorderRef.current.start({
+          appVersion: '1.0.6',
+          transport: activeTransport,
+          requestedQuality: qualityRef.current,
+          requestedFps: fpsRef.current,
+          manualBitrateMbps: manualBitrateMbpsRef.current,
+          manualResolutionLock: desktopManualLockRef.current,
+          requestedCodec: requestedCodecRef.current,
+          requestedHardwareAcceleration: requestedHwModeRef.current,
+          sceneLabel: opts?.sceneLabel ?? null,
+          gameFpsBefore: opts?.gameFpsBefore ?? null,
+          gameFpsDuring: opts?.gameFpsDuring ?? null,
+          maxSamples: opts?.maxSamples,
+        });
+        return { started: true, transport: activeTransport };
+      },
+      stop: (opts?: { gameFpsBefore?: number | null; gameFpsDuring?: number | null }) => {
+        const report = chromiumBenchRecorderRef.current.stop(opts);
+        lastChromiumBenchReportRef.current = report;
+        return report;
+      },
+      isActive: () => chromiumBenchRecorderRef.current.isActive(),
+      getSampleCount: () => chromiumBenchRecorderRef.current.getSampleCount(),
+      getLastReport: () => lastChromiumBenchReportRef.current,
+      getCodecTransparency: () =>
+        buildCodecAccelerationTransparency({
+          requestedCodec: requestedCodecRef.current,
+          negotiatedCodec: liveDiagRef.current.codec,
+          encoderImplementation: liveDiagRef.current.encoderImplementation,
+          requestedHardwareMode: requestedHwModeRef.current,
+          effectiveEncoderMode: liveDiagRef.current.encoderMode,
+        }),
+      getResolutionStatus: () =>
+        evaluateResolutionPreservationStatus({
+          quality: qualityRef.current,
+          manualResolutionLock: desktopManualLockRef.current,
+          deliveredWidth: liveDiagRef.current.txWidth,
+          deliveredHeight: liveDiagRef.current.txHeight,
+          qualityLimitationReason: liveDiagRef.current.qualityLimitationReason,
+        }),
+      downloadJson: () => {
+        const report = lastChromiumBenchReportRef.current;
+        if (!report) return false;
+        triggerDownload(
+          `black-stream-chromium-bench-${report.runId}.json`,
+          JSON.stringify(report, null, 2),
+          'application/json;charset=utf-8',
+        );
+        return true;
+      },
+      downloadCsv: () => {
+        const report = lastChromiumBenchReportRef.current;
+        if (!report) return false;
+        triggerDownload(
+          `black-stream-chromium-bench-${report.runId}.csv`,
+          chromiumBenchmarkReportToCsv(report),
+          'text/csv;charset=utf-8',
+        );
+        return true;
+      },
+    };
+
+    const win = window as unknown as {
+      __blackStreamChromiumBench?: typeof controller;
+    };
+    win.__blackStreamChromiumBench = controller;
+    return () => {
+      if (win.__blackStreamChromiumBench === controller) {
+        delete win.__blackStreamChromiumBench;
+      }
+    };
+  }, []);
+
   async function publishScreenVideoTrack(
     room: Room,
     capture: ScreenCaptureResult,
@@ -2876,10 +3672,12 @@ export function BroadcastView({
     const effectiveHwMode = desktopPerfSupported
       ? resolveEffectiveDesktopHardwareMode(desktopGpuPreferenceRef.current, hwMode)
       : hwMode;
+    requestedHwModeRef.current = effectiveHwMode;
     const desktopCodecDecision = desktopPerfSupported
       ? resolveDesktopCodecForActiveGpu({
           preferredCodec: desktopPreferredCodecRef.current,
           gpuPreference: desktopGpuPreferenceRef.current,
+          hardwareMode: effectiveHwMode,
           sysTelemetry: desktopSysTelemetryRef.current,
           hwReport: resolvedCaps,
           transport: 'livekit',
@@ -2888,6 +3686,7 @@ export function BroadcastView({
     const preferredCodec = desktopPerfSupported
       ? (desktopCodecDecision?.effectiveCodec ?? desktopPreferredCodecRef.current)
       : 'auto';
+    requestedCodecRef.current = preferredCodec;
     const effectiveDesktopGpu = desktopPerfSupported
       ? resolveDesktopEffectiveGpuInfo(
           resolvedCaps?.gpu ?? null,
@@ -3094,7 +3893,7 @@ export function BroadcastView({
     });
     if (!presetResult.ok) {
       setHardwareNotice(
-        `Transmissão iniciada, mas o navegador não confirmou todos os parâmetros do sender (${presetResult.error ?? 'setParameters falhou'}).`,
+        `Transmissão iniciada, mas ${getPlatformRuntimeTerm('definite')} não confirmou todos os parâmetros do sender (${presetResult.error ?? 'setParameters falhou'}).`,
       );
     }
 
@@ -3123,6 +3922,27 @@ export function BroadcastView({
       });
       if (nextState) {
         setDesktopSmartAudioState(nextState);
+      }
+    }
+
+    if (nativeP2pSessionRef.current) {
+      await nativeP2pSessionRef.current.setAudioControl({
+        volume: clampedVol,
+        muted: nextMuted,
+      });
+      if (
+        nativeWasapiAudioActiveRef.current &&
+        window.blackStreamDesktop?.updateWindowsAudioMixer
+      ) {
+        const res = await window.blackStreamDesktop
+          .updateWindowsAudioMixer({
+            muted: nextMuted,
+            volume: clampedVol,
+          })
+          .catch(() => null);
+        if (res?.state) {
+          setDesktopSmartAudioState(res.state);
+        }
       }
     }
 
@@ -3344,7 +4164,7 @@ export function BroadcastView({
           hasTabAudio: false,
           audioNotice:
             current.audioNotice ??
-            'A faixa de áudio da captura foi encerrada pelo navegador.',
+            `A faixa de áudio da captura foi encerrada ${isElectronDesktopEnvironment() ? 'pelo aplicativo Desktop ou sistema' : 'pelo navegador'}.`,
         };
         captureRef.current = updatedCapture;
         setCaptureResult(updatedCapture);
@@ -3384,7 +4204,9 @@ export function BroadcastView({
         detail: captureRef.current?.displaySurface ?? null,
       });
       setSwitchSourceNotice(
-        'O compartilhamento anterior foi interrompido pelo navegador ou a janela foi fechada. A transmissão continua aberta — clique em "Trocar compartilhamento" para escolher outra tela, janela ou guia.',
+        isElectronDesktopEnvironment()
+          ? 'O compartilhamento anterior foi interrompido ou a janela foi fechada. A transmissão continua aberta — clique em "Trocar compartilhamento" para escolher outra tela ou janela.'
+          : 'O compartilhamento anterior foi interrompido pelo navegador ou a janela foi fechada. A transmissão continua aberta — clique em "Trocar compartilhamento" para escolher outra tela, janela ou guia.',
       );
 
       const current = captureRef.current;
@@ -3769,7 +4591,7 @@ export function BroadcastView({
         hasTabAudio: false,
         audioNotice:
           capture.audioNotice ??
-          'O navegador retornou uma faixa de áudio, mas não foi possível publicá-la no LiveKit.',
+          `${isElectronDesktopEnvironment() ? 'O aplicativo Desktop' : 'O navegador'} retornou uma faixa de áudio, mas não foi possível publicá-la no LiveKit.`,
       };
       captureRef.current = capture;
       setCaptureResult(capture);
@@ -3889,6 +4711,7 @@ export function BroadcastView({
       ? resolveDesktopCodecForActiveGpu({
           preferredCodec: desktopPreferredCodecRef.current,
           gpuPreference: desktopGpuPreferenceRef.current,
+          hardwareMode: effectiveP2pHwMode,
           sysTelemetry: desktopSysTelemetryRef.current,
           hwReport: effectiveP2pCaps,
           transport: 'p2p',
@@ -3897,6 +4720,8 @@ export function BroadcastView({
     const resolvedP2pPrimaryCodec = desktopPerfSupported
       ? (desktopP2pCodecDecision?.p2pPrimaryCodec ?? p2pCodecPlan.primaryCodec)
       : p2pCodecPlan.primaryCodec;
+    requestedCodecRef.current = resolvedP2pPrimaryCodec;
+    requestedHwModeRef.current = effectiveP2pHwMode;
 
     const p2p = new P2PRoomSession({
       roomName,
@@ -3905,6 +4730,8 @@ export function BroadcastView({
         quality: targetQuality,
         fps: targetFps,
         manualBitrateMbps: manualBitrateMbpsRef.current,
+        maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+        manualResolutionLock: desktopManualLockRef.current,
         nativeWidth: capture.actualWidth,
         nativeHeight: capture.actualHeight,
         preferredCodec: resolvedP2pPrimaryCodec,
@@ -4246,6 +5073,23 @@ export function BroadcastView({
     }
   }
 
+  const syncDesktopActiveSession = (
+    roomName: string,
+    hostSecret: string,
+    mode: StreamMode,
+    guestToken?: string | null,
+  ) => {
+    window.blackStreamDesktop?.setActiveDesktopBroadcastSession?.({
+      roomName,
+      hostSecret,
+      streamMode: mode,
+      guestSessionToken:
+        mode === 'guest-private'
+          ? (guestToken ?? getStoredGuestStreamSessionToken())
+          : null,
+    });
+  };
+
   async function startBroadcastWithCapture(
     initialCapture: ScreenCaptureResult | null,
   ) {
@@ -4461,10 +5305,17 @@ export function BroadcastView({
         }
       }
 
+      endedRoomNamesRef.current.delete(startRes.stream.roomName);
       sessionRef.current = {
         roomName: startRes.stream.roomName,
         hostSecret: startRes.hostSecret,
       };
+      syncDesktopActiveSession(
+        startRes.stream.roomName,
+        startRes.hostSecret,
+        targetMode,
+        startRes.guestSessionToken,
+      );
       const resolvedPrivateCode =
         targetMode === 'guest-private'
           ? (startRes.inviteCode ?? startRes.accessCode ?? null)
@@ -4941,9 +5792,16 @@ export function BroadcastView({
 
     const room = roomRef.current;
     const p2p = p2pSessionRef.current;
+    const nativeP2p = nativeP2pSessionRef.current;
     const session = sessionRef.current;
     const liveKitConnected =
       Boolean(room) && room?.state === ConnectionState.Connected;
+    if (nativeP2p) {
+      setSwitchSourceNotice(
+        'No BLACK ENGINE NATIVE, trocar a fonte de captura exige encerrar e iniciar uma nova transmissão.',
+      );
+      return;
+    }
     if (!session || (!liveKitConnected && !p2p)) {
       setSwitchSourceNotice(
         'Não foi possível trocar a fonte porque a sala está desconectada.',
@@ -5120,10 +5978,23 @@ export function BroadcastView({
   async function handleUpdateDesktopMixerApps(
     apps: DesktopWindowsAudioMixerSelection[],
   ) {
-    if (!smartAudioBridgeRef.current) return;
-    const nextState = await smartAudioBridgeRef.current.updateMixer({ apps });
-    if (nextState) {
-      setDesktopSmartAudioState(nextState);
+    if (smartAudioBridgeRef.current) {
+      const nextState = await smartAudioBridgeRef.current.updateMixer({ apps });
+      if (nextState) {
+        setDesktopSmartAudioState(nextState);
+      }
+      return;
+    }
+    if (
+      nativeWasapiAudioActiveRef.current &&
+      window.blackStreamDesktop?.updateWindowsAudioMixer
+    ) {
+      const res = await window.blackStreamDesktop
+        .updateWindowsAudioMixer({ apps })
+        .catch(() => null);
+      if (res?.state) {
+        setDesktopSmartAudioState(res.state);
+      }
     }
   }
 
@@ -5131,10 +6002,26 @@ export function BroadcastView({
     muted?: boolean;
     volume?: number;
   }) {
-    if (!smartAudioBridgeRef.current) return;
-    const nextState = await smartAudioBridgeRef.current.updateMixer(patch);
-    if (nextState) {
-      setDesktopSmartAudioState(nextState);
+    if (smartAudioBridgeRef.current) {
+      const nextState = await smartAudioBridgeRef.current.updateMixer(patch);
+      if (nextState) {
+        setDesktopSmartAudioState(nextState);
+      }
+      return;
+    }
+    if (nativeP2pSessionRef.current) {
+      await nativeP2pSessionRef.current.setAudioControl(patch);
+    }
+    if (
+      nativeWasapiAudioActiveRef.current &&
+      window.blackStreamDesktop?.updateWindowsAudioMixer
+    ) {
+      const res = await window.blackStreamDesktop
+        .updateWindowsAudioMixer(patch)
+        .catch(() => null);
+      if (res?.state) {
+        setDesktopSmartAudioState(res.state);
+      }
     }
   }
 
@@ -5219,7 +6106,466 @@ export function BroadcastView({
         return null;
       };
 
+    async function tryStartNativeDesktopBroadcast(): Promise<{
+      handled: boolean;
+      fallbackReason: string | null;
+    }> {
+      if (
+        !bridge?.getExperimentalNativeEngineStatus ||
+        !bridge?.startExperimentalNativeEngineSession ||
+        !bridge?.sendExperimentalNativeEngineSignal ||
+        !bridge?.onExperimentalNativeEngineEvent
+      ) {
+        return { handled: false, fallbackReason: null };
+      }
+
+      const nativeStatus = await bridge
+        .getExperimentalNativeEngineStatus()
+        .catch(() => null);
+      if (!nativeStatus?.ok || !nativeStatus.enabled) {
+        return { handled: false, fallbackReason: null };
+      }
+      if (!nativeStatus.probe?.available) {
+        return {
+          handled: false,
+          fallbackReason: `Binário nativo indisponível (${nativeStatus.probe?.reason || 'não compilado'}). Usando Chromium/WebRTC.`,
+        };
+      }
+      if (
+        desktopGpuPreferenceRef.current === 'cpu' ||
+        hwMode === 'disabled'
+      ) {
+        return {
+          handled: false,
+          fallbackReason:
+            'Modo CPU (SW) selecionado — BLACK ENGINE NATIVE exige codificador H.264 em GPU. Usando Chromium/WebRTC em CPU.',
+        };
+      }
+
+      // Resolve exact capture target without ever silently falling back from a window to a full monitor
+      let screenSourceIds: string[] = [];
+      if (payload.source.kind === 'screen' && bridge.listDesktopSources) {
+        const listed = await bridge.listDesktopSources().catch(() => []);
+        screenSourceIds = listed
+          .filter((item) => item.kind === 'screen')
+          .map((item) => item.id);
+      }
+      const captureTarget = resolveNativeCaptureTargetFromDesktopSource(
+        {
+          id: payload.source.id,
+          name: payload.source.name,
+          kind: payload.source.kind,
+          processHint: payload.source.processHint,
+        },
+        nativeStatus.preferredCaptureApi,
+        screenSourceIds,
+      );
+      if (!captureTarget.ok) {
+        return {
+          handled: false,
+          fallbackReason:
+            captureTarget.error ||
+            'Alvo de captura incompatível com o motor nativo. Usando Chromium/WebRTC.',
+        };
+      }
+
+      captureTestAbortRef.current?.abort();
+      setPreviewDisabled(true);
+      setDiagnosticsExpanded(false);
+      setErrorMessage(null);
+      setErrorDetail(null);
+      setHardwareNotice(null);
+      setSwitchSourceNotice(null);
+      setNeedsNewTab(false);
+      setActiveStream(null);
+      setPrivateAccessCode(null);
+      setGuestInviteExpiresAt(null);
+      setGuestInviteRevoked(false);
+      setInviteActionNotice(null);
+      setConnectedViewers([]);
+      setViewersListExpanded(false);
+      setIsNetworkReconnecting(false);
+      setReconnectAttempt(0);
+      endingRef.current = false;
+      isUserEndingRef.current = false;
+      reconnectingLoopActiveRef.current = false;
+      isSwitchingSourceRef.current = false;
+      isShareInterruptedRef.current = false;
+      setIsSwitchingSource(false);
+      setIsShareInterrupted(false);
+      setPhase('connecting');
+
+      let startedRoom: { roomName: string; hostSecret: string; mode: StreamMode } | null = null;
+      let startedNativeSession: NativeP2PBroadcastSession | null = null;
+      let startedDirectWasapi = false;
+
+      const rollbackNativeAttempt = async (reason: string) => {
+        if (startedNativeSession) {
+          await startedNativeSession.disconnect(false).catch(() => {});
+          if (nativeP2pSessionRef.current === startedNativeSession) {
+            nativeP2pSessionRef.current = null;
+          }
+          startedNativeSession = null;
+        }
+        await bridge.stopExperimentalNativeEngineSession?.().catch(() => {});
+        if (nativeWasapiStateUnsubRef.current) {
+          try {
+            nativeWasapiStateUnsubRef.current();
+          } catch {
+            // ignore
+          }
+          nativeWasapiStateUnsubRef.current = null;
+        }
+        if (startedDirectWasapi) {
+          nativeWasapiAudioActiveRef.current = false;
+          await bridge.stopWindowsAudioSession?.().catch(() => {});
+          setDesktopSmartAudioState(null);
+        }
+        nativeBroadcastMetaRef.current = null;
+        setNativeBroadcastMeta(null);
+        if (startedRoom) {
+          endedRoomNamesRef.current.add(startedRoom.roomName);
+          await endStreamSession(
+            startedRoom.roomName,
+            startedRoom.hostSecret,
+            startedRoom.mode,
+          ).catch(() => {});
+          window.blackStreamDesktop?.setActiveDesktopBroadcastSession?.(null);
+          if (sessionRef.current?.roomName === startedRoom.roomName) {
+            sessionRef.current = null;
+          }
+          startedRoom = null;
+        }
+        setPhase('setup');
+        return { handled: false, fallbackReason: reason };
+      };
+
+      try {
+        // 1) Start existing Windows WASAPI audio capture (zero changes to WASAPI modules;
+        //    electron/main.cjs taps onPcmFrame directly into black_engine_webrtc.exe Opus pipe)
+        let hasNativeAudio = false;
+        if (
+          useWindowsSmartAudio &&
+          resolvedAudioMode !== 'muted' &&
+          bridge.startWindowsAudioSession
+        ) {
+          if (nativeWasapiStateUnsubRef.current) {
+            try {
+              nativeWasapiStateUnsubRef.current();
+            } catch {
+              // ignore
+            }
+            nativeWasapiStateUnsubRef.current = null;
+          }
+          if (bridge.onWindowsAudioState) {
+            nativeWasapiStateUnsubRef.current = bridge.onWindowsAudioState((state) => {
+              setDesktopSmartAudioState(state);
+            });
+          }
+          const audioRes = await bridge
+            .startWindowsAudioSession(
+              resolvedAudioMode === 'app-exclusive'
+                ? {
+                    mode: 'app-exclusive',
+                    sourceId: payload.source.id,
+                    sourceName: payload.source.name,
+                    processHint: payload.source.processHint,
+                    muted: outgoingAudioMutedRef.current,
+                    volume: outgoingAudioVolumeRef.current,
+                  }
+                : {
+                    mode: 'screen-mixer',
+                    selectedApps: payload.initialMixerApps ?? [],
+                  },
+            )
+            .catch(() => null);
+          if (audioRes?.state) {
+            setDesktopSmartAudioState(audioRes.state);
+          }
+          if (
+            audioRes?.ok &&
+            audioRes.state &&
+            audioRes.state.status !== 'unsupported' &&
+            audioRes.state.status !== 'error'
+          ) {
+            startedDirectWasapi = true;
+            nativeWasapiAudioActiveRef.current = true;
+            hasNativeAudio = true;
+          } else {
+            // Strict zero-fallback policy for audio: keep video-only if WASAPI app capture fails
+            if (nativeWasapiStateUnsubRef.current) {
+              try {
+                nativeWasapiStateUnsubRef.current();
+              } catch {
+                // ignore
+              }
+              nativeWasapiStateUnsubRef.current = null;
+            }
+          }
+        }
+
+        // 2) Authenticate and create room requesting P2P signaling bootstrap
+        let resolvedAuthenticated = isAuthenticatedRef.current;
+        let liveToken: string | null = null;
+        if (isSupabaseConfigured()) {
+          liveToken = await getSupabaseAccessToken().catch(() => null);
+          if (!liveToken && resolvedAuthenticated) {
+            liveToken = await getSupabaseAccessToken({ forceRefresh: true }).catch(() => null);
+          }
+          if (liveToken) {
+            resolvedAuthenticated = true;
+          }
+        }
+        const targetMode: StreamMode = resolvedAuthenticated
+          ? selectedBroadcastModeRef.current
+          : 'guest-private';
+        activeStreamModeRef.current = targetMode;
+        setActiveStreamMode(targetMode);
+
+        if (resolvedAuthenticated && isSupabaseConfigured() && liveToken) {
+          const synced = await syncSupabaseBackendSession(liveToken).catch(() => false);
+          if (!synced) {
+            const refreshedToken = await getSupabaseAccessToken({ forceRefresh: true }).catch(
+              () => null,
+            );
+            if (refreshedToken) {
+              liveToken = refreshedToken;
+              await syncSupabaseBackendSession(refreshedToken, { forceRefresh: true }).catch(
+                () => false,
+              );
+            }
+          }
+        }
+
+        const curQuality = qualityRef.current;
+        const curFps = fpsRef.current;
+        const preset = QUALITY_PRESETS[curQuality];
+        const hostName = userName?.trim() || getOrCreateAutoHostName();
+        const targetBitrateMbps =
+          manualBitrateMbpsRef.current ??
+          Math.max(
+            2,
+            Math.round(
+              resolveTargetBitrateBps(
+                curQuality,
+                curFps,
+                null,
+                effectiveMaxManualBitrateMbps,
+              ) / 1_000_000,
+            ),
+          );
+        const displaySurface: 'monitor' | 'window' =
+          payload.source.kind === 'screen' ? 'monitor' : 'window';
+        const startRequestPayload = {
+          title: title.trim() || undefined,
+          hostName,
+          quality: curQuality,
+          fps: curFps,
+          isPrivate: false,
+          preferredTransport: 'p2p' as const,
+          inviteExpiresInMinutes:
+            targetMode === 'guest-private' ? inviteExpiresInMinutes : null,
+          actualWidth: preset.width,
+          actualHeight: preset.height,
+          actualFps: curFps,
+          hasTabAudio: hasNativeAudio,
+          displaySurface,
+        };
+
+        let startRes;
+        try {
+          startRes = await startStreamSession(startRequestPayload, targetMode);
+        } catch (startErr) {
+          if (
+            resolvedAuthenticated &&
+            targetMode === 'friends' &&
+            isSupabaseConfigured() &&
+            startErr instanceof StartStreamError &&
+            startErr.status === 401
+          ) {
+            const refreshedToken = await getSupabaseAccessToken({ forceRefresh: true }).catch(
+              () => null,
+            );
+            if (refreshedToken) {
+              await syncSupabaseBackendSession(refreshedToken, { forceRefresh: true }).catch(
+                () => false,
+              );
+              startRes = await startStreamSession(startRequestPayload, targetMode);
+            } else {
+              throw startErr;
+            }
+          } else {
+            throw startErr;
+          }
+        }
+
+        startedRoom = {
+          roomName: startRes.stream.roomName,
+          hostSecret: startRes.hostSecret,
+          mode: targetMode,
+        };
+
+        if (startRes.transport !== 'p2p' || !startRes.p2p) {
+          return await rollbackNativeAttempt(
+            'Servidor não liberou transporte WebRTC P2P para o motor nativo. Revertendo automaticamente para Chromium/WebRTC.',
+          );
+        }
+
+        endedRoomNamesRef.current.delete(startRes.stream.roomName);
+        sessionRef.current = {
+          roomName: startRes.stream.roomName,
+          hostSecret: startRes.hostSecret,
+        };
+        syncDesktopActiveSession(
+          startRes.stream.roomName,
+          startRes.hostSecret,
+          targetMode,
+          startRes.guestSessionToken,
+        );
+
+        const resolvedPrivateCode =
+          targetMode === 'guest-private'
+            ? (startRes.inviteCode ?? startRes.accessCode ?? null)
+            : null;
+        const resolvedPrivateExpiresAt =
+          targetMode === 'guest-private' ? (startRes.inviteExpiresAt ?? null) : null;
+
+        // 3) Connect NativeP2PBroadcastSession (black_engine_webrtc.exe + P2PSignalingTransport)
+        const nativeSession = new NativeP2PBroadcastSession({
+          roomName: startRes.stream.roomName,
+          bootstrap: startRes.p2p,
+          captureTarget,
+          width: preset.width,
+          height: preset.height,
+          fps: curFps,
+          bitrateMbps: targetBitrateMbps,
+          gpuPreference: desktopGpuPreferenceRef.current,
+          enableAudio: hasNativeAudio && nativeStatus.opusEnabled !== false,
+          audioBitrateKbps: desktopAudioBitrateKbpsRef.current,
+          audioVolume: outgoingAudioVolumeRef.current,
+          audioMuted: outgoingAudioMutedRef.current,
+          callbacks: {
+            onPeerCountChange: (connectedCount) => {
+              setViewerCount(connectedCount);
+              if (connectedCount === 0) {
+                setConnectedViewers([]);
+              }
+              const activeSession = sessionRef.current;
+              if (activeSession) {
+                void sendStreamHeartbeat(
+                  activeSession.roomName,
+                  activeSession.hostSecret,
+                  {
+                    viewerCount: connectedCount,
+                    p2pConnectionPath: 'direct-stun',
+                  },
+                  activeStreamModeRef.current,
+                  (viewers) => {
+                    setConnectedViewers(viewers);
+                  },
+                );
+              }
+            },
+            onConnectionStateChange: (state) => {
+              if (state === 'connected') {
+                setConnectionState(ConnectionState.Connected);
+              } else if (state === 'reconnecting') {
+                setConnectionState(ConnectionState.Reconnecting);
+              } else if (state === 'connecting') {
+                setConnectionState(ConnectionState.Connecting);
+              } else {
+                setConnectionState(ConnectionState.Disconnected);
+              }
+            },
+            onHelperError: (msg, fatal) => {
+              setHardwareNotice(
+                fatal
+                  ? `BLACK ENGINE NATIVE interrompido: ${msg}. Encerre ou reinicie para usar Chromium/WebRTC.`
+                  : `BLACK ENGINE NATIVE: ${msg}`,
+              );
+            },
+            onHelperStopped: (reason) => {
+              if (!endingRef.current && !isUserEndingRef.current) {
+                setHardwareNotice(
+                  `BLACK ENGINE NATIVE encerrado inesperadamente (${reason}). Reinicie a transmissão ou desative o motor nativo nas configurações.`,
+                );
+              }
+            },
+          },
+        });
+        startedNativeSession = nativeSession;
+        nativeP2pSessionRef.current = nativeSession;
+
+        const connectRes = await nativeSession.connect();
+        if (!connectRes.ok) {
+          return await rollbackNativeAttempt(
+            `BLACK ENGINE NATIVE falhou ao iniciar (${connectRes.error || 'erro desconhecido'}). Revertendo automaticamente para Chromium/WebRTC.`,
+          );
+        }
+
+        const nextNativeMeta = {
+          width: preset.width,
+          height: preset.height,
+          fps: curFps,
+          hasAudio: connectRes.audioActive,
+          displaySurface,
+          captureApi: captureTarget.captureApi,
+          sourceName: payload.source.name ?? null,
+        };
+        nativeBroadcastMetaRef.current = nextNativeMeta;
+        setNativeBroadcastMeta(nextNativeMeta);
+
+        const confirmed = await confirmStreamLive(
+          startRes.stream.roomName,
+          startRes.hostSecret,
+          {
+            actualWidth: preset.width,
+            actualHeight: preset.height,
+            actualFps: curFps,
+            hasTabAudio: connectRes.audioActive,
+            displaySurface,
+          },
+          targetMode,
+        );
+
+        setActiveStream(confirmed);
+        notifyPresenceHeartbeat('stream-confirmed', { force: true });
+        setViewerCount(nativeSession.getConnectedPeerCount());
+        setConnectionState(ConnectionState.Connected);
+
+        const tlsLabel =
+          connectRes.tlsBackend === 'mbedtls' ? 'MbedTLS' : 'OpenSSL';
+        const audioLabel = connectRes.audioActive
+          ? 'áudio WASAPI Opus sincronizado'
+          : 'somente vídeo H.264';
+        setHardwareNotice(
+          `BLACK ENGINE NATIVE ativo (${captureTarget.captureApi.toUpperCase()} · ${preset.width}×${preset.height} @ ${curFps} FPS · ${targetBitrateMbps} Mbps · TLS ${tlsLabel} · ${audioLabel}).`,
+        );
+
+        if (targetMode === 'guest-private') {
+          setPrivateAccessCode(resolvedPrivateCode);
+          setGuestInviteExpiresAt(resolvedPrivateExpiresAt);
+          setGuestInviteRevoked(false);
+          onGuestStreamCreated?.();
+        }
+
+        setPhase('live');
+        return { handled: true, fallbackReason: null };
+      } catch (nativeErr) {
+        const msg =
+          nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+        return await rollbackNativeAttempt(
+          `BLACK ENGINE NATIVE falhou (${msg}). Revertendo automaticamente para Chromium/WebRTC.`,
+        );
+      }
+    }
+
     if (purpose === 'start') {
+      const nativeAttempt = await tryStartNativeDesktopBroadcast();
+      if (nativeAttempt.handled) {
+        return;
+      }
+
       try {
         let chosenCapture = await captureExclusiveTabScreen(
           qualityRef.current,
@@ -5243,6 +6589,9 @@ export function BroadcastView({
           );
         }
         await startBroadcastWithCapture(chosenCapture);
+        if (nativeAttempt.fallbackReason) {
+          setHardwareNotice(nativeAttempt.fallbackReason);
+        }
       } catch (err) {
         const unavailableRes = getUnavailableWindowResolution();
         if (unavailableRes) {
@@ -5261,6 +6610,12 @@ export function BroadcastView({
     }
 
     if (purpose === 'switch') {
+      if (nativeP2pSessionRef.current) {
+        setSwitchSourceNotice(
+          'Troca de fonte a quente no BLACK ENGINE NATIVE requer encerrar e iniciar a transmissão novamente com a nova fonte.',
+        );
+        return;
+      }
       isSwitchingSourceRef.current = true;
       setIsSwitchingSource(true);
       setSwitchSourceNotice(null);
@@ -5425,8 +6780,17 @@ export function BroadcastView({
   ) {
     const room = roomRef.current;
     const p2p = p2pSessionRef.current;
+    const nativeP2p = nativeP2pSessionRef.current;
     const cap = captureRef.current;
     const session = sessionRef.current;
+    if (nativeP2p && !cap) {
+      if (nextQuality !== qualityRef.current || nextFps !== fpsRef.current) {
+        setSwitchSourceNotice(
+          'Alterar resolução ou FPS no BLACK ENGINE NATIVE exige reiniciar a transmissão. O bitrate pode ser ajustado ao vivo.',
+        );
+      }
+      return;
+    }
     if ((!room && !p2p) || !cap || !session || reconfiguringRef.current) return;
 
     const qualityChanged = nextQuality !== qualityRef.current;
@@ -5476,6 +6840,7 @@ export function BroadcastView({
         nextQuality,
         nextFps,
         manualBitrateMbpsRef.current,
+        effectiveMaxManualBitrateMbps,
       );
 
       if (p2p && !room) {
@@ -5483,6 +6848,8 @@ export function BroadcastView({
           quality: nextQuality,
           fps: nextFps,
           manualBitrateMbps: manualBitrateMbpsRef.current,
+          maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+          manualResolutionLock: desktopManualLockRef.current,
           nativeWidth: nextCapture.actualWidth,
           nativeHeight: nextCapture.actualHeight,
         });
@@ -5673,6 +7040,25 @@ export function BroadcastView({
 
     if (phase !== 'live') return;
 
+    const nativeP2p = nativeP2pSessionRef.current;
+    if (nativeP2p) {
+      const targetMbps =
+        normalizedManual ??
+        Math.max(
+          2,
+          Math.round(
+            resolveTargetBitrateBps(
+              qualityRef.current,
+              fpsRef.current,
+              null,
+              effectiveMaxManualBitrateMbps,
+            ) / 1_000_000,
+          ),
+        );
+      await nativeP2p.setBitrateMbps(targetMbps);
+      return;
+    }
+
     const p2p = p2pSessionRef.current;
     const track = localVideoTrackRef.current;
     const cap = captureRef.current;
@@ -5683,6 +7069,8 @@ export function BroadcastView({
         quality: qualityRef.current,
         fps: fpsRef.current,
         manualBitrateMbps: normalizedManual,
+        maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+        manualResolutionLock: desktopManualLockRef.current,
         nativeWidth: cap.actualWidth,
         nativeHeight: cap.actualHeight,
       });
@@ -6138,17 +7526,39 @@ export function BroadcastView({
     );
   }
 
-  if (phase === 'live' && captureResult) {
+  if (phase === 'live' && (captureResult || nativeBroadcastMeta)) {
+    const isNativeEngineLive = !captureResult && Boolean(nativeBroadcastMeta);
+    const effectiveHasAudio = captureResult
+      ? captureResult.hasTabAudio
+      : Boolean(nativeBroadcastMeta?.hasAudio);
+    const effectiveDisplaySurface =
+      captureResult?.displaySurface ??
+      nativeBroadcastMeta?.displaySurface ??
+      'unknown';
+    const effectiveAudioNotice = captureResult?.audioNotice ?? null;
+    const effectiveQualityNotice = captureResult?.qualityNotice ?? null;
     const preset = QUALITY_PRESETS[quality];
-    const sourceW = liveDiag.sourceWidth ?? captureResult.actualWidth;
-    const sourceH = liveDiag.sourceHeight ?? captureResult.actualHeight;
+    const sourceW =
+      liveDiag.sourceWidth ??
+      captureResult?.actualWidth ??
+      nativeBroadcastMeta?.width ??
+      null;
+    const sourceH =
+      liveDiag.sourceHeight ??
+      captureResult?.actualHeight ??
+      nativeBroadcastMeta?.height ??
+      null;
     const sourceResLabel =
       sourceW && sourceH ? `${sourceW}×${sourceH}` : 'Indisponível';
     const txResLabel =
       liveDiag.txWidth && liveDiag.txHeight
         ? `${liveDiag.txWidth}×${liveDiag.txHeight}`
         : 'Indisponível';
-    const captureFpsVal = liveDiag.captureFps ?? captureResult.actualFps;
+    const captureFpsVal =
+      liveDiag.captureFps ??
+      captureResult?.actualFps ??
+      nativeBroadcastMeta?.fps ??
+      null;
     const captureFpsText =
       captureFpsVal !== null ? `${captureFpsVal} FPS` : 'Indisponível';
 
@@ -6159,7 +7569,8 @@ export function BroadcastView({
           ? 'Aguardando espectador'
           : `Codificação: ${txResLabel} · Indisponível`;
 
-    const capturedHeight = captureResult.actualHeight ?? null;
+    const capturedHeight =
+      captureResult?.actualHeight ?? nativeBroadcastMeta?.height ?? null;
     const baseLiveQualities: StreamQuality[] = desktopPerfSupported
       ? [...QUALITIES, '2160p']
       : QUALITIES;
@@ -6198,7 +7609,7 @@ export function BroadcastView({
       captureFpsVal > 0 &&
       captureFpsVal < fps * 0.85
     ) {
-      encoderNotice = `A captura do navegador/monitor está entregando ${captureFpsVal} FPS reais (abaixo dos ${fps} FPS escolhidos — limite do monitor, janela ou taxa real da origem).`;
+      encoderNotice = `A captura ${isElectronDesktopEnvironment() ? 'da tela/janela' : 'do navegador/monitor'} está entregando ${captureFpsVal} FPS reais (abaixo dos ${fps} FPS escolhidos — limite do monitor, janela ou taxa real da origem).`;
     } else if (
       viewerCount > 0 &&
       liveDiag.encodeTimeMs !== null &&
@@ -6219,7 +7630,7 @@ export function BroadcastView({
       } else if (liveDiag.qualityLimitationReason === 'bandwidth') {
         encoderNotice = `A rede está limitando o envio real para ${liveDiag.encodeFps} FPS (abaixo dos ${fps} FPS escolhidos).`;
       } else {
-        encoderNotice = `Taxa de codificação atual em ${liveDiag.encodeFps} FPS (abaixo dos ${fps} FPS escolhidos — pode ocorrer em telas estáticas ou por limite do navegador/dispositivo).`;
+        encoderNotice = `Taxa de codificação atual em ${liveDiag.encodeFps} FPS (abaixo dos ${fps} FPS escolhidos — pode ocorrer em telas estáticas ou por limite ${isElectronDesktopEnvironment() ? 'do sistema/GPU' : 'do navegador/dispositivo'}).`;
       }
     }
 
@@ -6270,6 +7681,17 @@ export function BroadcastView({
         <header className="border-b border-white/[0.08] bg-[#080607]/95 backdrop-blur-md">
           <div className="max-w-6xl mx-auto px-4 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
+              {onBrowseStreams && (
+                <button
+                  type="button"
+                  onClick={onBrowseStreams}
+                  title="Voltar ao menu principal mantendo sua transmissão ao vivo ativa"
+                  className="min-h-[34px] px-2.5 rounded-lg border border-white/[0.12] bg-[#140E10] hover:bg-white/[0.08] text-xs font-medium text-[#D4D4D8] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Menu</span>
+                </button>
+              )}
               <span className="inline-flex items-center gap-2 text-xs font-semibold tracking-wide text-[#EF4444] shrink-0">
                 <span className="w-2 h-2 rounded-full bg-[#EF4444]" />
                 AO VIVO
@@ -6277,6 +7699,11 @@ export function BroadcastView({
               <span className="text-sm font-medium text-white truncate">
                 {activeStream?.title || title.trim() || 'Transmissão ao vivo'}
               </span>
+              {isNativeEngineLive && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-[#EF4444]/45 bg-[#2A0A10] px-2 py-0.5 text-[11px] font-semibold text-[#FCA5A5] shrink-0">
+                  BLACK ENGINE NATIVE
+                </span>
+              )}
               {activeStreamMode === 'guest-private' ? (
                 <span className="inline-flex items-center gap-1 rounded-md border border-[#DC2626]/40 bg-[#260B11] px-2 py-0.5 text-[11px] font-semibold text-[#FCA5A5] shrink-0">
                   <Lock className="w-3 h-3" />
@@ -6755,7 +8182,27 @@ export function BroadcastView({
                     : 'Trocar compartilhamento'}
                 </button>
               </div>
-            ) : !previewDisabled ? (
+            ) : isNativeEngineLive ? (
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090708] text-center px-6 gap-3">
+                <span className="inline-flex items-center gap-2 rounded-md border border-[#EF4444]/40 bg-[#24090F] px-3 py-1 text-xs font-semibold text-[#FCA5A5]">
+                  <span className="w-2 h-2 rounded-full bg-[#EF4444]" />
+                  BLACK ENGINE NATIVE ATIVO
+                </span>
+                <div className="space-y-1.5 max-w-lg">
+                  <p className="text-sm font-semibold text-white">
+                    Captura direta nativa ({nativeBroadcastMeta?.captureApi === 'wgc-window' ? 'WGC Janela' : 'DXGI Desktop Duplication'}) · {sourceResLabel} · {fps} FPS
+                  </p>
+                  <p className="text-xs text-[#A1A1AA]">
+                    A captura D3D11 e a codificação H.264 em GPU acontecem fora do Chromium para reduzir impacto no jogo. A prévia local no host fica desativada nesse modo; os espectadores recebem o vídeo normalmente.
+                  </p>
+                  {nativeBroadcastMeta?.sourceName && (
+                    <p className="text-xs font-mono-tabular text-[#D4D4D8]">
+                      Fonte: {nativeBroadcastMeta.sourceName}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : !previewDisabled && captureResult ? (
               <StableVideoStage
                 rawVideoTrack={
                   isShareInterrupted ? null : captureResult.videoTrack
@@ -6771,7 +8218,7 @@ export function BroadcastView({
                     Prévia local desativada
                   </p>
                   <p className="text-xs text-[#A1A1AA]">
-                    A captura e a publicação ao vivo continuam ativas, reduzindo carga local de GPU e navegador durante jogos pesados.
+                    A captura e a publicação ao vivo continuam ativas, reduzindo carga local de GPU e {isElectronDesktopEnvironment() ? 'do aplicativo Desktop' : 'navegador'} durante jogos pesados.
                   </p>
                 </div>
                 <button
@@ -6806,13 +8253,13 @@ export function BroadcastView({
               )}
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1.5">
-                {captureResult.hasTabAudio ? (
+                {effectiveHasAudio ? (
                   <>
                     <Volume2 className="w-4 h-4 text-[#EF4444]" />
                     <span className="text-white">
-                      {captureResult.displaySurface === 'monitor'
+                      {effectiveDisplaySurface === 'monitor'
                         ? 'Áudio da tela ativo'
-                        : captureResult.displaySurface === 'window'
+                        : effectiveDisplaySurface === 'window'
                           ? 'Áudio da janela ativo'
                           : 'Áudio da guia ativo'}
                     </span>
@@ -6827,24 +8274,30 @@ export function BroadcastView({
             </div>
 
             <div className="flex items-center gap-3 text-xs text-[#71717A]">
-              <span>Prévia silenciada para evitar eco</span>
-              <button
-                type="button"
-                onClick={() => setPreviewDisabled((prev) => !prev)}
-                className="min-h-[32px] px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#120D0F] hover:bg-white/[0.06] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                {previewDisabled ? (
-                  <>
-                    <Eye className="w-3.5 h-3.5 text-[#EF4444]" />
-                    Ativar prévia
-                  </>
-                ) : (
-                  <>
-                    <EyeOff className="w-3.5 h-3.5" />
-                    Desativar prévia
-                  </>
-                )}
-              </button>
+              {isNativeEngineLive ? (
+                <span>Pipeline direto GPU (sem prévia local)</span>
+              ) : (
+                <>
+                  <span>Prévia silenciada para evitar eco</span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDisabled((prev) => !prev)}
+                    className="min-h-[32px] px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#120D0F] hover:bg-white/[0.06] text-xs font-medium text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {previewDisabled ? (
+                      <>
+                        <Eye className="w-3.5 h-3.5 text-[#EF4444]" />
+                        Ativar prévia
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" />
+                        Desativar prévia
+                      </>
+                    )}
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -6990,7 +8443,7 @@ export function BroadcastView({
                   Áudio enviado na live
                 </span>
                 <span className="text-xs font-semibold font-mono-tabular text-white">
-                  {captureResult.hasTabAudio
+                  {effectiveHasAudio
                     ? `${outgoingAudioPercent}%`
                     : 'Sem faixa'}
                 </span>
@@ -6999,7 +8452,7 @@ export function BroadcastView({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={!captureResult.hasTabAudio}
+                    disabled={!effectiveHasAudio}
                     onClick={() =>
                       void applyOutgoingAudioState(
                         outgoingAudioVolume,
@@ -7026,7 +8479,7 @@ export function BroadcastView({
                   </button>
                   <button
                     type="button"
-                    disabled={!captureResult.hasTabAudio}
+                    disabled={!effectiveHasAudio}
                     onClick={() =>
                       void applyOutgoingAudioState(
                         Math.max(0, outgoingAudioVolume - 0.1),
@@ -7040,7 +8493,7 @@ export function BroadcastView({
                   </button>
                   <button
                     type="button"
-                    disabled={!captureResult.hasTabAudio}
+                    disabled={!effectiveHasAudio}
                     onClick={() =>
                       void applyOutgoingAudioState(
                         Math.min(1, outgoingAudioVolume + 0.1),
@@ -7058,7 +8511,7 @@ export function BroadcastView({
                   min={0}
                   max={1}
                   step={0.05}
-                  disabled={!captureResult.hasTabAudio}
+                  disabled={!effectiveHasAudio}
                   value={outgoingAudioMuted ? 0 : outgoingAudioVolume}
                   onChange={(e) =>
                     void applyOutgoingAudioState(Number(e.target.value), false)
@@ -7084,11 +8537,11 @@ export function BroadcastView({
           )}
 
           {(switchSourceNotice ||
-            captureResult.audioNotice ||
-            captureResult.qualityNotice ||
+            effectiveAudioNotice ||
+            effectiveQualityNotice ||
             encoderNotice ||
             hardwareNotice ||
-            (captureResult.hasTabAudio &&
+            (effectiveHasAudio &&
               (liveAudioDiag.clippingDetected === true ||
                 liveAudioDiag.echoCancellation === true ||
                 liveAudioDiag.noiseSuppression === true ||
@@ -7106,24 +8559,24 @@ export function BroadcastView({
                   <span>{hardwareNotice}</span>
                 </div>
               )}
-              {captureResult.audioNotice && (
+              {effectiveAudioNotice && (
                 <div className="flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
-                  <span>{captureResult.audioNotice}</span>
+                  <span>{effectiveAudioNotice}</span>
                 </div>
               )}
-              {captureResult.hasTabAudio &&
+              {effectiveHasAudio &&
                 (liveAudioDiag.echoCancellation === true ||
                   liveAudioDiag.noiseSuppression === true ||
                   liveAudioDiag.autoGainControl === true) && (
                   <div className="flex items-start gap-2.5">
                     <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
                     <span>
-                      O navegador ou sistema operacional manteve processamento de áudio ativo na captura ({formatApmStatus(liveAudioDiag)}), o que pode abafar ou comprimir o som original.
+                      {isElectronDesktopEnvironment() ? 'O aplicativo Desktop ou o Windows' : 'O navegador ou sistema operacional'} manteve processamento de áudio ativo na captura ({formatApmStatus(liveAudioDiag)}), o que pode abafar ou comprimir o som original.
                     </span>
                   </div>
                 )}
-              {captureResult.hasTabAudio &&
+              {effectiveHasAudio &&
                 liveAudioDiag.clippingDetected === true && (
                   <div className="flex items-start gap-2.5">
                     <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
@@ -7132,10 +8585,10 @@ export function BroadcastView({
                     </span>
                   </div>
                 )}
-              {captureResult.qualityNotice && (
+              {effectiveQualityNotice && (
                 <div className="flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
-                  <span>{captureResult.qualityNotice}</span>
+                  <span>{effectiveQualityNotice}</span>
                 </div>
               )}
               {encoderNotice && (
@@ -7169,6 +8622,12 @@ export function BroadcastView({
                     ? 'Conectado'
                     : 'Preparando'
               }
+              stabilitySummary={stabilitySummary}
+              gameCaptureDiagnosis={gameCaptureDiagnosis}
+              connectionPathLabel={p2pLiveTelemetry?.connectionPathLabel ?? null}
+              signalingConnected={p2pLiveTelemetry?.signalingConnected ?? null}
+              recoveryAttempts={p2pLiveTelemetry?.recoveryAttempts ?? null}
+              lastDisconnectReason={p2pLiveTelemetry?.lastDisconnectReason ?? null}
             />
           )}
 
@@ -7640,11 +9099,11 @@ export function BroadcastView({
                   Diagnóstico de áudio (WebRTC real)
                 </span>
                 <span className="text-xs text-[#71717A]">
-                  Origem: {formatSurfaceLabel(captureResult.displaySurface)}
+                  Origem: {formatSurfaceLabel(effectiveDisplaySurface)}
                 </span>
               </div>
 
-              {!captureResult.hasTabAudio ? (
+              {!effectiveHasAudio ? (
                 <p className="text-xs text-[#71717A]">
                   Nenhuma faixa de áudio capturada nesta transmissão.
                 </p>
@@ -7751,7 +9210,7 @@ export function BroadcastView({
                 ? shortcutMap.floatingPanelToggle.label
                 : ''
             }
-            hasAudioTrack={captureResult.hasTabAudio}
+            hasAudioTrack={effectiveHasAudio}
             outgoingAudioMuted={outgoingAudioMuted}
             outgoingAudioVolume={outgoingAudioVolume}
             quality={quality}
@@ -7761,7 +9220,7 @@ export function BroadcastView({
             currentResolution={compactResolution}
             connectionState={connectionState}
             isReconnectingNetwork={isNetworkReconnecting}
-            previewVideoTrack={captureResult.videoTrack}
+            previewVideoTrack={captureResult?.videoTrack ?? null}
             onSwitchSource={() => void handleSwitchShareSource()}
             onExternalPiPStateChange={setIsFloatingPanelExternal}
             onClose={() => setFloatingPanelOpen(false)}
@@ -7906,7 +9365,9 @@ export function BroadcastView({
               Configurar transmissão
             </h1>
             <p className="text-sm text-[#A1A1AA] leading-relaxed">
-              Ajuste nome, privacidade, qualidade, FPS, bitrate e áudio. Ao iniciar, o seletor nativo do navegador abrirá para escolher a guia, janela ou tela inteira.
+              {desktopPerfSupported
+                ? 'Ajuste nome, privacidade, qualidade, FPS, bitrate e áudio. Ao iniciar, o seletor de captura do aplicativo Desktop abrirá para escolher a tela inteira ou janela.'
+                : 'Ajuste nome, privacidade, qualidade, FPS, bitrate e áudio. Ao iniciar, o seletor nativo do navegador abrirá para escolher a guia, janela ou tela inteira.'}
             </p>
           </div>
 
@@ -8166,7 +9627,7 @@ export function BroadcastView({
               {quality === '1440p' && (
                 <p className="mt-2 text-xs text-[#A1A1AA] leading-relaxed">
                   {activeCaps?.encode1440pSupported === false
-                    ? 'Aviso: este navegador reportou limitação na codificação 2K por hardware; se necessário, a proteção automática ajustará para manter FPS estável.'
+                    ? `Aviso: ${isElectronDesktopEnvironment() ? 'este dispositivo' : 'este navegador'} reportou limitação na codificação 2K por hardware; se necessário, a proteção automática ajustará para manter FPS estável.`
                     : 'Modo 2K (2560×1440): aproveita monitores QHD/4K e maior upload disponível, com fallback automático para espectadores em 1080p.'}
                 </p>
               )}
@@ -8210,7 +9671,7 @@ export function BroadcastView({
               </div>
               {fps >= 90 && (
                 <p className="mt-2 text-xs text-[#71717A] leading-relaxed">
-                  90 e 120 FPS dependem da taxa do monitor e suporte do navegador.
+                  90 e 120 FPS dependem da taxa do monitor e suporte {isElectronDesktopEnvironment() ? 'da GPU e do sistema' : 'do navegador'}.
                 </p>
               )}
             </div>

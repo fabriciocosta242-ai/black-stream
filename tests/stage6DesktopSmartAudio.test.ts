@@ -540,8 +540,16 @@ test('8 & 9. Strict Web/Mobile Web separation and existing LiveKit ScreenShareAu
 test('10. Non-Windows safe native loader, UtilityProcess service fallback, and electron-builder packaging integrity', async () => {
   // On Linux build environment, native loader fails cleanly without throwing
   const loaded = loadNativeAddon();
-  assert.equal(loaded.addon, null);
-  assert.ok(typeof loaded.error === 'string' && loaded.error.length > 0);
+  if (process.platform !== 'win32') {
+    assert.equal(loaded.addon, null);
+    assert.ok(typeof loaded.error === 'string' && loaded.error.length > 0);
+  } else if (loaded.addon === null) {
+    assert.ok(typeof loaded.error === 'string' && loaded.error.length > 0);
+  } else {
+    assert.equal(typeof loaded.addon, 'object');
+    assert.ok(typeof loaded.binaryPath === 'string' && loaded.binaryPath.length > 0);
+    assert.equal(fs.existsSync(loaded.binaryPath), true);
+  }
 
   // Main-process audio service returns safe unsupported response on Linux without throwing
   const service = createWindowsAudioService({ utilityProcess: null });
@@ -627,3 +635,4 @@ test('11. Windows 31.25ms timer jitter does not drop WASAPI audio, device-invali
   assert.ok(smartAudioSrc.includes("addEventListener('statechange'"));
   assert.ok(smartAudioSrc.includes('lastResumeAttemptAt'));
 });
+

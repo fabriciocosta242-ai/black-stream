@@ -92,6 +92,7 @@ import {
 } from './src/server/supabaseAdmin.ts';
 import {
   areUsersAcceptedFriendsServerSide,
+  areUsersAcceptedFriendsServerSideWithStatus,
   canUserAccessHostStream,
   getAcceptedFriendIdsForUser,
   getAcceptedFriendIdsForUserWithStatus,
@@ -120,6 +121,8 @@ interface ActiveStreamViewer {
   supabaseToken?: string;
   inviteVersion?: number;
   joinedAt: number;
+  lastFriendshipVerifiedAt?: number;
+  authFailureSince?: number | null;
 }
 
 interface StreamSseClient {
@@ -160,9 +163,11 @@ interface InternalStreamRecord extends PublicStream {
 
 const DEFAULT_PORT = 3000;
 const DEFAULT_TITLE = 'Transmissão ao vivo';
-const HEARTBEAT_TTL_MS = 45_000;
-const HOST_RECONNECT_GRACE_MS = 45_000;
+const HEARTBEAT_TTL_MS = 90_000;
+const HOST_RECONNECT_GRACE_MS = 90_000;
 const RECONCILE_INTERVAL_MS = 12_000;
+const MAX_TRANSIENT_AUTH_GRACE_MS = 5 * 60 * 1000;
+const RECENTLY_ENDED_ROOM_TTL_MS = 15 * 60 * 1000;
 const LIVEKIT_PROBE_CACHE_TTL_MS = 45_000;
 const ACCESS_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
@@ -1026,6 +1031,8 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   }
 
   const activeStreams = new Map<string, InternalStreamRecord>();
+  // Tombstones for intentionally ended streams so stray heartbeats/rejoins can never resurrect them
+  const recentlyEndedRooms = new Map<string, number>();
   const sseClients = new Set<StreamSseClient>();
   // Authenticated P2P signaling relay rooms keyed by high-entropy channelId -> (peerId -> WebSocket)
   const p2pRelayRooms = new Map<string, Map<string, WebSocket>>();
@@ -1654,29 +1661,57 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         : stream.hostAuthSource === 'supabase'
           ? 'supabase'
           : 'local';
-    const supabaseToken = viewerRecord?.supabaseToken ?? stream.hostSupabaseToken;
-    const isAllowed = await areUsersAcceptedFriendsServerSide(
+    const friendshipCheck = await areUsersAcceptedFriendsServerSideWithStatus(
       ticket.userId,
       stream.hostUserId,
       authSource,
       accountStore,
-      { bypassCache, supabaseToken },
+      {
+        bypassCache,
+        supabaseToken: viewerRecord?.supabaseToken ?? stream.hostSupabaseToken,
+        fallbackSupabaseToken: stream.hostSupabaseToken,
+      },
     );
+    // Fail-closed for initial joins / unadmitted peers; for already-admitted active viewers
+    // sending signaling messages, tolerate only brief transient auth lookup errors up to
+    // MAX_TRANSIENT_AUTH_GRACE_MS (5 min) — never treat persistent auth failure as permanent access.
+    const now = Date.now();
+    let isAllowed = false;
+    if (friendshipCheck.ok) {
+      isAllowed = friendshipCheck.allowed;
+      if (viewerRecord && friendshipCheck.allowed) {
+        viewerRecord.authFailureSince = null;
+        viewerRecord.lastFriendshipVerifiedAt = now;
+      }
+    } else if (viewerRecord && !bypassCache) {
+      const failureSince = viewerRecord.authFailureSince ?? now;
+      viewerRecord.authFailureSince = failureSince;
+      isAllowed = now - failureSince <= MAX_TRANSIENT_AUTH_GRACE_MS;
+    }
 
     if (!isAllowed) {
-      stream.revokedUserIds.add(ticket.userId);
-      stream.revokedPrincipalKeys.add(`u:${ticket.userId}`);
+      if (friendshipCheck.ok && !friendshipCheck.allowed) {
+        stream.revokedUserIds.add(ticket.userId);
+        stream.revokedPrincipalKeys.add(`u:${ticket.userId}`);
+      }
       return {
         allowed: false,
-        reason:
-          'Esta transmissão é exclusiva para amigos aceitos do transmissor.',
+        reason: friendshipCheck.ok
+          ? 'Esta transmissão é exclusiva para amigos aceitos do transmissor.'
+          : 'Não foi possível revalidar sua permissão de acesso à transmissão.',
       };
     }
 
     return { allowed: true };
   }
 
-  async function endAndCleanupStream(roomName: string): Promise<void> {
+  async function endAndCleanupStream(
+    roomName: string,
+    endOptions?: { intentional?: boolean },
+  ): Promise<void> {
+    if (endOptions?.intentional) {
+      recentlyEndedRooms.set(roomName, Date.now());
+    }
     const existing = activeStreams.get(roomName);
     if (!existing) return;
 
@@ -1739,9 +1774,15 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   }
 
   async function reconcileActiveStreams(): Promise<void> {
+    const now = Date.now();
+    // Prune expired intentional-end tombstones
+    for (const [endedRoom, endedAt] of recentlyEndedRooms.entries()) {
+      if (now - endedAt > RECENTLY_ENDED_ROOM_TTL_MS) {
+        recentlyEndedRooms.delete(endedRoom);
+      }
+    }
     if (activeStreams.size === 0) return;
 
-    const now = Date.now();
     const roomService = createRoomServiceClient();
 
     for (const [roomName, stream] of Array.from(activeStreams.entries())) {
@@ -1778,7 +1819,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
             );
             continue;
           }
-          const stillFriends = await areUsersAcceptedFriendsServerSide(
+          const friendshipCheck = await areUsersAcceptedFriendsServerSideWithStatus(
             viewer.userId,
             stream.hostUserId,
             viewer.authSource,
@@ -1786,16 +1827,37 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
             {
               bypassCache: true,
               supabaseToken: viewer.supabaseToken ?? stream.hostSupabaseToken,
+              fallbackSupabaseToken: stream.hostSupabaseToken,
             },
           );
-          if (!stillFriends) {
-            await revokeViewerFromStream(
-              stream,
-              viewer.viewerIdentity,
-              viewer.userId,
-              'Seu acesso a esta transmissão foi encerrado porque a amizade foi removida.',
-              'user',
-            );
+          // Authoritative result: update verification timestamp or immediately evict on unfriend.
+          // Transient lookup errors (!ok): tolerate ONLY up to MAX_TRANSIENT_AUTH_GRACE_MS (5 min),
+          // then fail closed so auth errors are never treated as permanent authorization.
+          if (friendshipCheck.ok) {
+            if (friendshipCheck.allowed) {
+              viewer.authFailureSince = null;
+              viewer.lastFriendshipVerifiedAt = now;
+            } else {
+              await revokeViewerFromStream(
+                stream,
+                viewer.viewerIdentity,
+                viewer.userId,
+                'Seu acesso a esta transmissão foi encerrado porque a amizade foi removida.',
+                'user',
+              );
+            }
+          } else {
+            const failureSince = viewer.authFailureSince ?? now;
+            viewer.authFailureSince = failureSince;
+            if (now - failureSince > MAX_TRANSIENT_AUTH_GRACE_MS) {
+              await revokeViewerFromStream(
+                stream,
+                viewer.viewerIdentity,
+                viewer.userId,
+                'Não foi possível revalidar sua permissão de acesso à transmissão.',
+                'user',
+              );
+            }
           }
         }
       }
@@ -4705,7 +4767,180 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     async (req: Request, res: Response) => {
       const roomName = String(req.params.roomName || '');
       const stream = activeStreams.get(roomName);
-      if (!stream || stream.streamMode !== 'friends') {
+      if (!stream) {
+        const body = (req.body || {}) as Partial<StartStreamRequest> & {
+          restoreIfMissing?: unknown;
+          p2pChannelId?: unknown;
+        };
+        if (
+          body.restoreIfMissing !== true ||
+          recentlyEndedRooms.has(roomName) ||
+          !/^bs-[a-z0-9-]{4,80}$/i.test(roomName)
+        ) {
+          res.status(404).json({
+            error: 'A sala anterior já expirou e foi encerrada.',
+          });
+          return;
+        }
+        // Strictly require server-verified account authentication before restoring a vanished room
+        // (never trust X-Host-Secret alone once in-memory state was lost).
+        const auth = await resolveRequestAuthContext(req);
+        if (!auth) {
+          res.status(401).json({
+            error: 'Faça login na sua conta para restaurar a transmissão.',
+            requiresAuth: true,
+          });
+          return;
+        }
+        // Prevent duplicate active friends streams for the same host account
+        let existingOwned: InternalStreamRecord | null = null;
+        for (const candidate of activeStreams.values()) {
+          if (candidate.streamMode === 'friends' && candidate.hostUserId === auth.userId) {
+            existingOwned = candidate;
+            break;
+          }
+        }
+        if (existingOwned) {
+          existingOwned.hostDisconnectedAt = null;
+          existingOwned.lastHeartbeatAt = Date.now();
+          if (existingOwned.hostAuthSource === 'supabase' && auth.supabaseToken) {
+            existingOwned.hostSupabaseToken = auth.supabaseToken;
+          }
+          res.json({
+            wsUrl: '',
+            token: '',
+            hostIdentity: existingOwned.hostIdentity,
+            hostSecret: existingOwned.hostSecret,
+            restored: false,
+            streamMode: existingOwned.streamMode,
+            ...(existingOwned.accessCode ? { accessCode: existingOwned.accessCode } : {}),
+            stream: toPublicStream(existingOwned, `u:${existingOwned.hostUserId}`),
+            transport: existingOwned.transport,
+            transportReason: existingOwned.transportReason,
+            ...(existingOwned.transport === 'p2p'
+              ? {
+                  p2p: await buildP2PBootstrap(
+                    existingOwned,
+                    existingOwned.hostIdentity,
+                    'host',
+                    existingOwned.hostUserId,
+                    'user',
+                  ),
+                }
+              : {}),
+          });
+          return;
+        }
+
+        const now = Date.now();
+        const hostAccount = accountStore.getUserById(auth.userId);
+        const title = sanitizeText(body.title, DEFAULT_TITLE, 80);
+        const hostName = sanitizeText(
+          body.hostName,
+          hostAccount?.name || `Host #${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+          40,
+        );
+        const quality = normalizeQuality(body.quality);
+        const fps = normalizeFps(body.fps);
+        const isPrivate = Boolean(body.isPrivate);
+        const displaySurface = normalizeDisplaySurface(body.displaySurface);
+        const hostIdentity = `host-${crypto.randomUUID().slice(0, 12)}`;
+        const candidateSecret = extractHostSecret(req);
+        const hostSecret =
+          candidateSecret && /^[a-f0-9]{64}$/i.test(candidateSecret)
+            ? candidateSecret
+            : crypto.randomBytes(32).toString('hex');
+        const requestedChannelId =
+          typeof body.p2pChannelId === 'string' &&
+          /^[a-f0-9]{24,64}$/i.test(body.p2pChannelId.trim())
+            ? body.p2pChannelId.trim()
+            : null;
+        const channelInUse =
+          requestedChannelId !== null &&
+          Array.from(activeStreams.values()).some(
+            (s) => s.p2pChannelId === requestedChannelId,
+          );
+        const p2pChannelId =
+          requestedChannelId && !channelInUse
+            ? requestedChannelId
+            : crypto.randomBytes(16).toString('hex');
+        const accessCode = isPrivate ? generatePrivateAccessCode(activeStreams) : null;
+
+        const restoredRecord: InternalStreamRecord = {
+          roomName,
+          title,
+          hostName,
+          quality,
+          fps,
+          actualWidth:
+            typeof body.actualWidth === 'number' && body.actualWidth > 0
+              ? Math.round(body.actualWidth)
+              : null,
+          actualHeight:
+            typeof body.actualHeight === 'number' && body.actualHeight > 0
+              ? Math.round(body.actualHeight)
+              : null,
+          actualFps:
+            typeof body.actualFps === 'number' && body.actualFps > 0
+              ? Math.round(body.actualFps)
+              : null,
+          hasTabAudio: Boolean(body.hasTabAudio),
+          displaySurface,
+          viewerCount: 0,
+          startedAt: now,
+          streamMode: 'friends',
+          isPrivate,
+          originDiagnostics: sanitizeOriginDiagnostics(body.originDiagnostics),
+          hostUserId: auth.userId,
+          hostGuestSessionId: null,
+          hostAuthSource: auth.source,
+          hostSupabaseToken: auth.supabaseToken,
+          hostSecret,
+          hostIdentity,
+          accessCode,
+          inviteCode: null,
+          inviteVersion: 0,
+          inviteRevoked: false,
+          inviteExpiresAt: null,
+          authorizedGuestGrants: new Map<string, GuestInviteGrant>(),
+          hostDisconnectedAt: null,
+          isLiveConfirmed: true,
+          lastHeartbeatAt: now,
+          activeViewerIdentities: new Set<string>(),
+          activeViewersByIdentity: new Map<string, ActiveStreamViewer>(),
+          revokedUserIds: new Set<string>(),
+          revokedPrincipalKeys: new Set<string>(),
+          transport: 'p2p',
+          transportReason: 'primary',
+          p2pChannelId,
+          p2pConnectionPath: 'unknown',
+        };
+        activeStreams.set(roomName, restoredRecord);
+        if (!restoredRecord.isPrivate) {
+          void broadcastStreamEventForRecord(restoredRecord, 'stream:started');
+        }
+        res.json({
+          wsUrl: '',
+          token: '',
+          hostIdentity: restoredRecord.hostIdentity,
+          hostSecret: restoredRecord.hostSecret,
+          restored: true,
+          streamMode: restoredRecord.streamMode,
+          ...(restoredRecord.accessCode ? { accessCode: restoredRecord.accessCode } : {}),
+          stream: toPublicStream(restoredRecord, `u:${restoredRecord.hostUserId}`),
+          transport: 'p2p',
+          transportReason: 'primary',
+          p2p: await buildP2PBootstrap(
+            restoredRecord,
+            restoredRecord.hostIdentity,
+            'host',
+            restoredRecord.hostUserId,
+            'user',
+          ),
+        });
+        return;
+      }
+      if (stream.streamMode !== 'friends') {
         res.status(404).json({
           error: 'A sala anterior já expirou e foi encerrada.',
         });
@@ -4815,8 +5050,18 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
   app.post('/api/streams/:roomName/heartbeat', async (req: Request, res: Response) => {
     const roomName = String(req.params.roomName || '');
     const stream = activeStreams.get(roomName);
+    if (!stream && recentlyEndedRooms.has(roomName)) {
+      res.status(410).json({
+        error: 'Esta transmissão já foi encerrada.',
+        code: 'STREAM_ENDED',
+      });
+      return;
+    }
     if (!stream || stream.streamMode !== 'friends') {
-      res.status(404).json({ error: 'Transmissão não encontrada.' });
+      res.status(404).json({
+        error: 'Transmissão não encontrada.',
+        code: 'STREAM_NOT_FOUND',
+      });
       return;
     }
 
@@ -4852,11 +5097,135 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     });
   });
 
+  app.post('/api/streams/:roomName/refresh-ice', async (req: Request, res: Response) => {
+    const roomName = String(req.params.roomName || '');
+    const stream = activeStreams.get(roomName);
+    if (!stream || stream.streamMode !== 'friends') {
+      res.status(404).json({
+        error: 'Transmissão não encontrada.',
+        code: 'STREAM_NOT_FOUND',
+      });
+      return;
+    }
+    if (stream.transport !== 'p2p') {
+      res.status(400).json({
+        error: 'Esta transmissão não utiliza transporte P2P.',
+      });
+      return;
+    }
+
+    const secret = extractHostSecret(req);
+    if (secret) {
+      if (!timingSafeMatch(secret, stream.hostSecret)) {
+        res.status(403).json({ error: 'Não autorizado para renovar credenciais P2P.' });
+        return;
+      }
+      const callerAuth = await resolveRequestAuthContext(req);
+      if (callerAuth && callerAuth.userId !== stream.hostUserId) {
+        res.status(403).json({
+          error: 'Apenas a conta que iniciou a transmissão pode renovar como host.',
+        });
+        return;
+      }
+      stream.hostDisconnectedAt = null;
+      stream.lastHeartbeatAt = Date.now();
+      if (
+        stream.hostAuthSource === 'supabase' &&
+        callerAuth?.supabaseToken &&
+        callerAuth.userId === stream.hostUserId
+      ) {
+        stream.hostSupabaseToken = callerAuth.supabaseToken;
+      }
+      res.json({
+        p2p: await buildP2PBootstrap(
+          stream,
+          stream.hostIdentity,
+          'host',
+          stream.hostUserId,
+          'user',
+        ),
+      });
+      return;
+    }
+
+    const auth = await resolveRequestAuthContext(req);
+    if (!auth) {
+      res.status(401).json({
+        error: 'Faça login na sua conta para renovar a conexão P2P.',
+        requiresAuth: true,
+      });
+      return;
+    }
+    if (stream.revokedUserIds.has(auth.userId)) {
+      res.status(403).json({
+        error: 'Seu acesso a esta transmissão foi revogado.',
+        accessDenied: true,
+      });
+      return;
+    }
+    const isFriendOrHost = await canUserAccessHostStream(
+      auth,
+      stream.hostUserId,
+      accountStore,
+      { bypassCache: true },
+    );
+    if (!isFriendOrHost) {
+      res.status(403).json({
+        error: 'Você não tem permissão para assistir a esta transmissão.',
+        accessDenied: true,
+      });
+      return;
+    }
+
+    const rawPeerId = (req.body as { peerId?: unknown } | undefined)?.peerId;
+    const requestedPeerId =
+      typeof rawPeerId === 'string' && rawPeerId.trim().length > 0 && rawPeerId.trim().length <= 128
+        ? rawPeerId.trim()
+        : null;
+
+    let resolvedViewer =
+      requestedPeerId ? stream.activeViewersByIdentity.get(requestedPeerId) ?? null : null;
+    if (resolvedViewer && resolvedViewer.userId !== auth.userId) {
+      resolvedViewer = null;
+    }
+    if (!resolvedViewer) {
+      for (const candidate of stream.activeViewersByIdentity.values()) {
+        if (candidate.principalType === 'user' && candidate.userId === auth.userId) {
+          resolvedViewer = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!resolvedViewer && stream.isPrivate) {
+      res.status(403).json({
+        error: 'Acesso à sala privada não confirmado para renovação.',
+        requiresAccessCode: true,
+      });
+      return;
+    }
+
+    if (resolvedViewer) {
+      if (auth.supabaseToken) {
+        resolvedViewer.supabaseToken = auth.supabaseToken;
+      }
+      resolvedViewer.authFailureSince = null;
+      resolvedViewer.lastFriendshipVerifiedAt = Date.now();
+    }
+    const peerId =
+      resolvedViewer?.viewerIdentity ??
+      `viewer-${auth.userId.slice(0, 8)}-${crypto.randomBytes(4).toString('hex')}`;
+
+    res.json({
+      p2p: await buildP2PBootstrap(stream, peerId, 'viewer', auth.userId, 'user'),
+    });
+  });
+
   app.post('/api/streams/:roomName/end', async (req: Request, res: Response) => {
     const roomName = String(req.params.roomName || '');
     const stream = activeStreams.get(roomName);
     if (!stream) {
-      res.json({ ok: true });
+      res.json({ ok: true, alreadyEnded: true });
       return;
     }
     if (stream.streamMode !== 'friends') {
@@ -4872,7 +5241,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       return;
     }
 
-    await endAndCleanupStream(roomName);
+    await endAndCleanupStream(roomName, { intentional: true });
     res.json({ ok: true });
   });
 
@@ -5387,7 +5756,208 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
   app.post('/api/guest/streams/:roomName/rejoin', async (req: Request, res: Response) => {
     const roomName = String(req.params.roomName || '');
-    const check = await verifyPrivateStreamHostAccess(req, activeStreams.get(roomName));
+    const existingStream = activeStreams.get(roomName);
+    if (!existingStream) {
+      const body = (req.body || {}) as Partial<StartStreamRequest> & {
+        restoreIfMissing?: unknown;
+        inviteCode?: unknown;
+        p2pChannelId?: unknown;
+      };
+      if (
+        body.restoreIfMissing !== true ||
+        recentlyEndedRooms.has(roomName) ||
+        !/^bsg-[a-z0-9-]{4,80}$/i.test(roomName)
+      ) {
+        res.status(404).json({ error: 'Live privada não encontrada.' });
+        return;
+      }
+      const existingAuth = await resolveRequestAuthContext(req);
+      const guestSession = existingAuth ? null : resolveGuestStreamSession(req);
+      if (!existingAuth && !guestSession) {
+        res.status(401).json({
+          error: 'Sessão não autenticada para restaurar a Live privada.',
+        });
+        return;
+      }
+      const hostPrincipalType: 'user' | 'guest' = existingAuth ? 'user' : 'guest';
+      const hostPrincipalId = existingAuth
+        ? existingAuth.userId
+        : guestSession!.guestSessionId;
+      const hostPrincipalKey =
+        hostPrincipalType === 'user'
+          ? `u:${hostPrincipalId}`
+          : `g:${hostPrincipalId}`;
+
+      // Prevent duplicate active guest-private rooms for the same host principal
+      let existingOwned: InternalStreamRecord | null = null;
+      for (const candidate of activeStreams.values()) {
+        if (candidate.streamMode !== 'guest-private') continue;
+        const candidateKey =
+          candidate.hostAuthSource === 'guest' && candidate.hostGuestSessionId
+            ? `g:${candidate.hostGuestSessionId}`
+            : `u:${candidate.hostUserId}`;
+        if (candidateKey === hostPrincipalKey) {
+          existingOwned = candidate;
+          break;
+        }
+      }
+      if (existingOwned) {
+        existingOwned.hostDisconnectedAt = null;
+        existingOwned.lastHeartbeatAt = Date.now();
+        res.json({
+          wsUrl: '',
+          token: '',
+          hostIdentity: existingOwned.hostIdentity,
+          hostSecret: existingOwned.hostSecret,
+          restored: false,
+          streamMode: existingOwned.streamMode,
+          inviteCode: existingOwned.inviteCode
+            ? formatInviteCode(existingOwned.inviteCode)
+            : undefined,
+          inviteExpiresAt: existingOwned.inviteExpiresAt,
+          stream: toPublicStream(existingOwned, hostPrincipalKey),
+          transport: existingOwned.transport,
+          transportReason: existingOwned.transportReason,
+          ...(existingOwned.transport === 'p2p'
+            ? {
+                p2p: await buildP2PBootstrap(
+                  existingOwned,
+                  existingOwned.hostIdentity,
+                  'host',
+                  hostPrincipalId,
+                  hostPrincipalType,
+                  existingOwned.inviteVersion,
+                ),
+              }
+            : {}),
+        });
+        return;
+      }
+
+      const now = Date.now();
+      const hostAccount = existingAuth
+        ? accountStore.getUserById(existingAuth.userId)
+        : null;
+      const defaultHostName = existingAuth
+        ? hostAccount?.name ||
+          `Host #${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+        : `Visitante #${hostPrincipalId.slice(0, 4).toUpperCase()}`;
+      const title = sanitizeText(body.title, 'Live privada', 80);
+      const hostName = sanitizeText(body.hostName, defaultHostName, 40);
+      const quality = normalizeQuality(body.quality);
+      const fps = normalizeFps(body.fps);
+      const displaySurface = normalizeDisplaySurface(body.displaySurface);
+      const hostIdentity =
+        hostPrincipalType === 'user'
+          ? `host-${crypto.randomUUID().slice(0, 12)}`
+          : `ghost-${crypto.randomUUID().slice(0, 12)}`;
+      const candidateSecret = extractHostSecret(req);
+      const hostSecret =
+        candidateSecret && /^[a-f0-9]{64}$/i.test(candidateSecret)
+          ? candidateSecret
+          : crypto.randomBytes(32).toString('hex');
+      const requestedChannelId =
+        typeof body.p2pChannelId === 'string' &&
+        /^[a-f0-9]{24,64}$/i.test(body.p2pChannelId.trim())
+          ? body.p2pChannelId.trim()
+          : null;
+      const channelInUse =
+        requestedChannelId !== null &&
+        Array.from(activeStreams.values()).some(
+          (s) => s.p2pChannelId === requestedChannelId,
+        );
+      const p2pChannelId =
+        requestedChannelId && !channelInUse
+          ? requestedChannelId
+          : crypto.randomBytes(16).toString('hex');
+      const activeCodes = collectActiveInviteCodes();
+      const requestedInvite =
+        typeof body.inviteCode === 'string' ? normalizeInviteCode(body.inviteCode) : '';
+      const normalizedInviteCode =
+        requestedInvite &&
+        requestedInvite.length >= 8 &&
+        requestedInvite.length <= 24 &&
+        !activeCodes.has(requestedInvite)
+          ? requestedInvite
+          : generateHighEntropyInviteCode(activeCodes);
+      const formattedInviteCode = formatInviteCode(normalizedInviteCode);
+
+      const restoredRecord: InternalStreamRecord = {
+        roomName,
+        title,
+        hostName,
+        quality,
+        fps,
+        actualWidth:
+          typeof body.actualWidth === 'number' && body.actualWidth > 0
+            ? Math.round(body.actualWidth)
+            : null,
+        actualHeight:
+          typeof body.actualHeight === 'number' && body.actualHeight > 0
+            ? Math.round(body.actualHeight)
+            : null,
+        actualFps:
+          typeof body.actualFps === 'number' && body.actualFps > 0
+            ? Math.round(body.actualFps)
+            : null,
+        hasTabAudio: Boolean(body.hasTabAudio),
+        displaySurface,
+        viewerCount: 0,
+        startedAt: now,
+        streamMode: 'guest-private',
+        isPrivate: true,
+        originDiagnostics: sanitizeOriginDiagnostics(body.originDiagnostics),
+        hostUserId: existingAuth ? existingAuth.userId : '',
+        hostGuestSessionId: existingAuth ? null : hostPrincipalId,
+        hostAuthSource: existingAuth ? existingAuth.source : 'guest',
+        hostSupabaseToken: existingAuth?.supabaseToken,
+        hostSecret,
+        hostIdentity,
+        accessCode: null,
+        inviteCode: normalizedInviteCode,
+        inviteVersion: 1,
+        inviteRevoked: false,
+        inviteExpiresAt: null,
+        authorizedGuestGrants: new Map<string, GuestInviteGrant>(),
+        hostDisconnectedAt: null,
+        isLiveConfirmed: true,
+        lastHeartbeatAt: now,
+        activeViewerIdentities: new Set<string>(),
+        activeViewersByIdentity: new Map<string, ActiveStreamViewer>(),
+        revokedUserIds: new Set<string>(),
+        revokedPrincipalKeys: new Set<string>(),
+        transport: 'p2p',
+        transportReason: 'primary',
+        p2pChannelId,
+        p2pConnectionPath: 'unknown',
+      };
+      activeStreams.set(roomName, restoredRecord);
+      void broadcastStreamEventForRecord(restoredRecord, 'stream:started');
+      res.json({
+        wsUrl: '',
+        token: '',
+        hostIdentity: restoredRecord.hostIdentity,
+        hostSecret: restoredRecord.hostSecret,
+        restored: true,
+        streamMode: restoredRecord.streamMode,
+        inviteCode: formattedInviteCode,
+        inviteExpiresAt: restoredRecord.inviteExpiresAt,
+        stream: toPublicStream(restoredRecord, hostPrincipalKey),
+        transport: 'p2p',
+        transportReason: 'primary',
+        p2p: await buildP2PBootstrap(
+          restoredRecord,
+          restoredRecord.hostIdentity,
+          'host',
+          hostPrincipalId,
+          hostPrincipalType,
+          restoredRecord.inviteVersion,
+        ),
+      });
+      return;
+    }
+
+    const check = await verifyPrivateStreamHostAccess(req, existingStream);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error });
       return;
@@ -5480,9 +6050,20 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
 
   app.post('/api/guest/streams/:roomName/heartbeat', async (req: Request, res: Response) => {
     const roomName = String(req.params.roomName || '');
-    const check = await verifyPrivateStreamHostAccess(req, activeStreams.get(roomName));
+    const existing = activeStreams.get(roomName);
+    if (!existing && recentlyEndedRooms.has(roomName)) {
+      res.status(410).json({
+        error: 'Esta Live privada já foi encerrada.',
+        code: 'STREAM_ENDED',
+      });
+      return;
+    }
+    const check = await verifyPrivateStreamHostAccess(req, existing);
     if (!check.ok) {
-      res.status(check.status).json({ error: check.error });
+      res.status(check.status).json({
+        error: check.error,
+        ...(check.status === 404 ? { code: 'STREAM_NOT_FOUND' } : {}),
+      });
       return;
     }
     const { stream, hostPrincipalKey } = check;
@@ -5500,11 +6081,123 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
     });
   });
 
+  app.post('/api/guest/streams/:roomName/refresh-ice', async (req: Request, res: Response) => {
+    const roomName = String(req.params.roomName || '');
+    const stream = activeStreams.get(roomName);
+    if (!stream || stream.streamMode !== 'guest-private') {
+      res.status(404).json({
+        error: 'Esta Live privada já foi encerrada ou não está mais disponível.',
+        code: 'STREAM_NOT_FOUND',
+      });
+      return;
+    }
+    if (stream.transport !== 'p2p') {
+      res.status(400).json({ error: 'Esta Live privada não utiliza transporte P2P.' });
+      return;
+    }
+
+    const secret = extractHostSecret(req);
+    if (secret) {
+      const check = await verifyPrivateStreamHostAccess(req, stream);
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+      stream.hostDisconnectedAt = null;
+      stream.lastHeartbeatAt = Date.now();
+      res.json({
+        p2p: await buildP2PBootstrap(
+          stream,
+          stream.hostIdentity,
+          'host',
+          check.hostPrincipalId,
+          check.hostPrincipalType,
+          stream.inviteVersion,
+        ),
+      });
+      return;
+    }
+
+    if (stream.inviteRevoked || isGuestInviteExpired(stream)) {
+      res.status(403).json({
+        error: stream.inviteRevoked
+          ? 'O convite desta Live privada foi revogado pelo transmissor.'
+          : 'O convite desta Live privada expirou.',
+        accessDenied: true,
+      });
+      return;
+    }
+
+    const auth = await resolveRequestAuthContext(req);
+    const guestSession = auth ? null : resolveGuestStreamSession(req);
+    const principalType: 'user' | 'guest' | null = auth
+      ? 'user'
+      : guestSession
+        ? 'guest'
+        : null;
+    const principalId = auth ? auth.userId : guestSession?.guestSessionId ?? null;
+    const principalKey =
+      principalType === 'user' && principalId
+        ? `u:${principalId}`
+        : principalType === 'guest' && principalId
+          ? `g:${principalId}`
+          : null;
+
+    if (
+      !principalType ||
+      !principalId ||
+      !principalKey ||
+      stream.revokedPrincipalKeys.has(principalKey) ||
+      !isPrincipalAuthorizedForGuestStream(stream, principalKey)
+    ) {
+      res.status(403).json({
+        error: 'Acesso não autorizado para renovar credenciais desta Live privada.',
+        accessDenied: true,
+      });
+      return;
+    }
+
+    const rawPeerId = (req.body as { peerId?: unknown } | undefined)?.peerId;
+    const requestedPeerId =
+      typeof rawPeerId === 'string' && rawPeerId.trim().length > 0 && rawPeerId.trim().length <= 128
+        ? rawPeerId.trim()
+        : null;
+
+    let resolvedViewer =
+      requestedPeerId ? stream.activeViewersByIdentity.get(requestedPeerId) ?? null : null;
+    if (resolvedViewer && resolvedViewer.principalKey !== principalKey) {
+      resolvedViewer = null;
+    }
+    if (!resolvedViewer) {
+      for (const candidate of stream.activeViewersByIdentity.values()) {
+        if (candidate.principalKey === principalKey) {
+          resolvedViewer = candidate;
+          break;
+        }
+      }
+    }
+
+    const peerId =
+      resolvedViewer?.viewerIdentity ??
+      `${principalType === 'guest' ? 'guest' : 'viewer'}-${principalId.slice(0, 8)}-${crypto.randomBytes(4).toString('hex')}`;
+
+    res.json({
+      p2p: await buildP2PBootstrap(
+        stream,
+        peerId,
+        'viewer',
+        principalId,
+        principalType,
+        stream.inviteVersion,
+      ),
+    });
+  });
+
   app.post('/api/guest/streams/:roomName/end', async (req: Request, res: Response) => {
     const roomName = String(req.params.roomName || '');
     const stream = activeStreams.get(roomName);
     if (!stream) {
-      res.json({ ok: true });
+      res.json({ ok: true, alreadyEnded: true });
       return;
     }
     if (stream.streamMode !== 'guest-private') {
@@ -5533,7 +6226,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       }
     }
 
-    await endAndCleanupStream(roomName);
+    await endAndCleanupStream(roomName, { intentional: true });
     res.json({ ok: true });
   });
 
@@ -6613,7 +7306,10 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
         ws.on('close', () => {
           if (authGraceTimer) clearTimeout(authGraceTimer);
           clearInterval(pingTimer);
-          detachP2pRelayPeer(true);
+          // Do NOT broadcast `peer-bye` on unexpected signaling socket close: WebRTC UDP/TURN
+          // media remains alive while the client reconnects `/api/ws` in ~750 ms.
+          // Explicit departures still send `p2p:leave` -> `detachP2pRelayPeer(true)`.
+          detachP2pRelayPeer(false);
           if (userId) {
             const set = wsClientsByUser.get(userId);
             if (set) {
@@ -6703,6 +7399,7 @@ export async function createAppServer(options: AppServerOptions = {}): Promise<{
       }
       sseClients.clear();
       activeStreams.clear();
+      recentlyEndedRooms.clear();
       guestSessionManager.clear();
       inviteRateLimiter.clear();
       await new Promise<void>((resolve) => {

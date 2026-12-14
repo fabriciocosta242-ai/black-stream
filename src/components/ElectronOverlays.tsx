@@ -974,7 +974,14 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
   );
   const [broadcastSourcesLoading, setBroadcastSourcesLoading] = useState(false);
   const [copiedBroadcastCode, setCopiedBroadcastCode] = useState(false);
+  const [renderedMiniFps, setRenderedMiniFps] = useState<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const canvasElForCtxRef = useRef<HTMLCanvasElement | null>(null);
+  const renderFpsCounterRef = useRef<{ windowStart: number; frames: number }>({
+    windowStart: 0,
+    frames: 0,
+  });
   const binaryDecodeBusyRef = useRef(false);
   const pendingBinaryPacketRef = useRef<import('../lib/overlayHotkey').MiniBlackBinaryFramePacket | null>(null);
   const lastRoomRef = useRef<string | null>(initialState?.roomName ?? null);
@@ -1037,9 +1044,13 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
               current.bytes instanceof Uint8Array
                 ? current.bytes
                 : new Uint8Array(current.bytes as ArrayBufferLike);
-            const blobBytes = new Uint8Array(rawBytes.byteLength);
-            blobBytes.set(rawBytes);
-            const blob = new Blob([blobBytes.buffer], {
+            const blobPart: ArrayBuffer =
+              rawBytes.buffer instanceof ArrayBuffer &&
+              rawBytes.byteOffset === 0 &&
+              rawBytes.byteLength === rawBytes.buffer.byteLength
+                ? rawBytes.buffer
+                : rawBytes.slice().buffer;
+            const blob = new Blob([blobPart], {
               type: current.mimeType || 'image/jpeg',
             });
             const bitmap = await createImageBitmap(blob);
@@ -1048,17 +1059,42 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
                 const targetCanvas = canvasRef.current;
                 const drawW = bitmap.width || current.width;
                 const drawH = bitmap.height || current.height;
-                if (targetCanvas.width !== drawW || targetCanvas.height !== drawH) {
+                const resized =
+                  targetCanvas.width !== drawW || targetCanvas.height !== drawH;
+                if (resized) {
                   targetCanvas.width = drawW;
                   targetCanvas.height = drawH;
                 }
-                const ctx = targetCanvas.getContext('2d', { alpha: false });
+                if (canvasElForCtxRef.current !== targetCanvas || !canvasCtxRef.current) {
+                  canvasElForCtxRef.current = targetCanvas;
+                  canvasCtxRef.current = targetCanvas.getContext('2d', {
+                    alpha: false,
+                    desynchronized: true,
+                  });
+                }
+                const ctx = canvasCtxRef.current;
                 if (ctx) {
-                  ctx.imageSmoothingEnabled = true;
-                  ctx.imageSmoothingQuality = 'high';
+                  if (resized) {
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
+                  }
                   ctx.drawImage(bitmap, 0, 0, drawW, drawH);
                 }
                 setHasBinaryFrame((prev) => (prev ? prev : true));
+
+                const nowMs = performance.now();
+                const counter = renderFpsCounterRef.current;
+                if (counter.windowStart === 0) {
+                  counter.windowStart = nowMs;
+                }
+                counter.frames += 1;
+                const elapsedMs = nowMs - counter.windowStart;
+                if (elapsedMs >= 1000) {
+                  const measuredFps = Math.round((counter.frames * 1000) / elapsedMs);
+                  counter.windowStart = nowMs;
+                  counter.frames = 0;
+                  setRenderedMiniFps(measuredFps);
+                }
               }
             } finally {
               bitmap.close();
@@ -2222,7 +2258,11 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
                 {state.resolutionText && state.resolutionText !== '--' && (
                   <span className="font-mono-tabular text-[#A1A1AA]">
                     · {state.resolutionText}
-                    {state.fpsText && state.fpsText !== '--' ? ` · ${state.fpsText}` : ''}
+                    {renderedMiniFps !== null && renderedMiniFps > 0
+                      ? ` · Mini ${renderedMiniFps} FPS`
+                      : state.fpsText && state.fpsText !== '--'
+                        ? ` · ${state.fpsText}`
+                        : ''}
                   </span>
                 )}
               </div>

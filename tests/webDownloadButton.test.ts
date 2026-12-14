@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   BLACK_STREAM_WINDOWS_DOWNLOAD_URL,
   BLACK_STREAM_WINDOWS_INSTALLER_FILENAME,
+  BLACK_STREAM_WINDOWS_RELEASE_INFO,
   Sidebar,
 } from '../src/components/Sidebar.tsx';
 import {
@@ -92,7 +93,7 @@ const ELECTRON_DESKTOP_WINDOW: PlatformWindowLike = {
   },
 };
 
-test('Web main menu renders BAIXAR BLACK STREAM button with exact direct v1.0.3 installer download link', () => {
+test('Web main menu renders BAIXAR BLACK STREAM button with exact direct v1.0.5 installer download link', () => {
   const html = renderSidebarHtml(WEB_BROWSER_WINDOW);
 
   // Split desktop <aside> and mobile <header>
@@ -108,7 +109,7 @@ test('Web main menu renders BAIXAR BLACK STREAM button with exact direct v1.0.3 
   assert.ok(asideHtml.includes('BAIXAR BLACK STREAM'), 'Must display exact text BAIXAR BLACK STREAM');
   assert.ok(
     asideHtml.includes(`href="${BLACK_STREAM_WINDOWS_DOWNLOAD_URL}"`),
-    'Must link directly to the v1.0.3 Windows .exe installer URL',
+    'Must link directly to the v1.0.5 Windows .exe installer URL',
   );
   assert.ok(
     asideHtml.includes(`download="${BLACK_STREAM_WINDOWS_INSTALLER_FILENAME}"`),
@@ -116,11 +117,25 @@ test('Web main menu renders BAIXAR BLACK STREAM button with exact direct v1.0.3 
   );
   assert.equal(
     BLACK_STREAM_WINDOWS_DOWNLOAD_URL,
-    'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.3/BLACK-STREAM-Setup-1.0.3-x64.exe',
+    'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.5/BLACK-STREAM-Setup-1.0.5-x64.exe',
   );
   assert.equal(
     BLACK_STREAM_WINDOWS_INSTALLER_FILENAME,
-    'BLACK-STREAM-Setup-1.0.3-x64.exe',
+    'BLACK-STREAM-Setup-1.0.5-x64.exe',
+  );
+  assert.deepEqual(BLACK_STREAM_WINDOWS_RELEASE_INFO, {
+    appName: 'BLACK STREAM',
+    version: '1.0.5',
+    platform: 'Windows 64 bits (x64)',
+    approximateSize: '137,64 MB',
+    status: 'Versão estável oficial',
+  });
+  assert.ok(
+    asideHtml.includes('v1.0.5') &&
+      asideHtml.includes('Windows 64 bits (x64)') &&
+      asideHtml.includes('137,64 MB') &&
+      asideHtml.includes('Versão estável oficial'),
+    'Must expose updated v1.0.5 release metadata on the download control',
   );
 
   // Must NOT open GitHub Releases page or use target="_blank"

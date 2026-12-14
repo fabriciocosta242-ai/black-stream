@@ -653,8 +653,17 @@ export function useLiveStreams(
       }
     };
 
+    const handleExplicitRefresh = () => {
+      if (!active) return;
+      void loadStreamsSnapshot(false);
+    };
+
     window.addEventListener('focus', handleFocusOrVisible);
     window.addEventListener('online', handleOnline);
+    window.addEventListener(
+      'blackstream:streams-refresh-requested',
+      handleExplicitRefresh,
+    );
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleFocusOrVisible);
     }
@@ -667,6 +676,10 @@ export function useLiveStreams(
       }
       window.removeEventListener('focus', handleFocusOrVisible);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener(
+        'blackstream:streams-refresh-requested',
+        handleExplicitRefresh,
+      );
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleFocusOrVisible);
       }

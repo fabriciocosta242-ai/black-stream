@@ -1,0 +1,97 @@
+{
+  "version": "1.0.6",
+  "stage": "native-integration-consolidated",
+  "costModel": "100%-free-open-source",
+  "paidServicesUsed": false,
+  "electronAbiCoupling": false,
+  "cmakePolicyVersionMinimum": "3.5",
+  "supportedTlsBackends": [
+    "openssl",
+    "mbedtls"
+  ],
+  "dependencies": [
+    {
+      "name": "libdatachannel",
+      "version": "v0.24.7",
+      "license": "MPL-2.0",
+      "repository": "https://github.com/paullouisageneau/libdatachannel.git",
+      "role": "Core WebRTC C++17 transport (SDP, DTLS-SRTP, RFC 6184 H.264 + RFC 7587 Opus RTP packetizers, RTCP SR/NACK/PLI)",
+      "localDir": "libdatachannel-src",
+      "estimatedStaticBinaryImpactMB": 2.9,
+      "required": true
+    },
+    {
+      "name": "openssl",
+      "version": "3.x (local static/vcpkg)",
+      "license": "Apache-2.0",
+      "repository": "https://github.com/openssl/openssl.git",
+      "role": "Primary DTLS 1.2 / SRTP cryptography backend for full Chromium/Edge/Firefox/Safari handshake compatibility",
+      "localDir": "external-openssl-prefix",
+      "estimatedStaticBinaryImpactMB": 4.5,
+      "required": false
+    },
+    {
+      "name": "mbedtls",
+      "version": "v3.6.2",
+      "license": "Apache-2.0 OR GPL-2.0-or-later",
+      "repository": "https://github.com/Mbed-TLS/mbedtls.git",
+      "role": "Optional fallback DTLS 1.2 / SRTP cryptography backend with recursive submodules + MBEDTLS_SSL_DTLS_SRTP",
+      "localDir": "mbedtls-src",
+      "installDir": "mbedtls-install",
+      "estimatedStaticBinaryImpactMB": 1.9,
+      "required": false
+    },
+    {
+      "name": "opus",
+      "version": "v1.5.2",
+      "license": "BSD-3-Clause",
+      "repository": "https://github.com/xiph/opus.git",
+      "role": "Pure C low-latency 48 kHz stereo Opus audio encoder for synchronized WASAPI audio on the same WebRTC PeerConnection",
+      "localDir": "opus-src",
+      "estimatedStaticBinaryImpactMB": 0.6,
+      "required": true
+    },
+    {
+      "name": "libjuice (submodule of libdatachannel)",
+      "version": "bundled-with-v0.24.7",
+      "license": "MPL-2.0",
+      "repository": "https://github.com/paullouisageneau/libjuice.git",
+      "role": "ICE / STUN / TURN connectivity agent",
+      "localDir": "libdatachannel-src/deps/libjuice",
+      "estimatedStaticBinaryImpactMB": 0.4,
+      "required": true
+    },
+    {
+      "name": "libsrtp (submodule of libdatachannel)",
+      "version": "bundled-with-v0.24.7",
+      "license": "BSD-3-Clause",
+      "repository": "https://github.com/cisco/libsrtp.git",
+      "role": "SRTP / SRTCP media encryption",
+      "localDir": "libdatachannel-src/deps/libsrtp",
+      "estimatedStaticBinaryImpactMB": 0.5,
+      "required": true
+    },
+    {
+      "name": "usrsctp (submodule of libdatachannel)",
+      "version": "bundled-with-v0.24.7",
+      "license": "BSD-3-Clause",
+      "repository": "https://github.com/sctplab/usrsctp.git",
+      "role": "SCTP transport bundled by libdatachannel",
+      "localDir": "libdatachannel-src/deps/usrsctp",
+      "estimatedStaticBinaryImpactMB": 0.7,
+      "required": true
+    },
+    {
+      "name": "plog (submodule of libdatachannel)",
+      "version": "bundled-with-v0.24.7",
+      "license": "MIT",
+      "repository": "https://github.com/SergiusTheBest/plog.git",
+      "role": "Header-only logger used internally by libdatachannel",
+      "localDir": "libdatachannel-src/deps/plog",
+      "estimatedStaticBinaryImpactMB": 0.05,
+      "required": true
+    }
+  ],
+  "activeTlsBackend": "openssl",
+  "generatedAt": "2026-12-14T12:47:44.511Z"
+}

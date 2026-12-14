@@ -139,7 +139,7 @@ export function DesktopWindowsSettingsCard() {
                 </span>
               </div>
               <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
-                Abre o BLACK STREAM automaticamente ao entrar no Windows, mantendo atalho global e bandeja prontos.
+                Abre o BLACK STREAM automaticamente na bandeja ao entrar no Windows (com baixo consumo de GPU), enquanto abrir pelo ícone manualmente sempre abre a janela principal normalmente.
                 {!supportsLoginItem && ' (Disponível no aplicativo instalado para Windows.)'}
                 {supportsLoginItem && !isPackaged && ' (Aplicado automaticamente no aplicativo instalado.)'}
               </p>
@@ -162,10 +162,10 @@ export function DesktopWindowsSettingsCard() {
           <label className="flex items-start justify-between gap-4 rounded-xl border border-white/[0.08] bg-[#080607] p-3.5 cursor-pointer">
             <div className="space-y-1">
               <span className="text-xs font-semibold text-white block">
-                Iniciar minimizado na bandeja do sistema
+                Iniciar minimizado na bandeja com o Windows
               </span>
               <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
-                Ao iniciar o aplicativo (inclusive com o Windows), inicia discretamente nos ícones ocultos sem abrir a janela principal.
+                Na inicialização automática com o Windows, inicia discretamente nos ícones ocultos sem abrir a janela. Abrir o BLACK STREAM manualmente pelo atalho, Menu Iniciar ou barra de tarefas sempre abre a janela principal.
               </p>
             </div>
             <input

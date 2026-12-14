@@ -1,0 +1,15 @@
+{
+  "version": "1.0.6",
+  "tlsBackend": "openssl",
+  "tlsReason": "explicit-openssl (cli:--openssl-root)",
+  "opensslVersion": "3.5.10",
+  "mbedtlsVersion": null,
+  "msvcStaticRuntime": true,
+  "libdatachannelVersion": "0.24.7",
+  "opusEnabled": true,
+  "opusVersion": "1.5.2",
+  "audioMode": "native-opus-wasapi",
+  "builtAt": "2026-12-14T15:49:16.000Z",
+  "sizeBytes": 6860800,
+  "sha256": "ba01e9c4d8c3dd4b4a0ed83b499308a64c115165f6ed07d287d118642ef182bd"
+}

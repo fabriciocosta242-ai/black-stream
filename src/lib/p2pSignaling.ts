@@ -1,6 +1,7 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { P2PSignalingBootstrap } from '../shared/types';
 import { resolveApiWsUrl } from './apiBase';
+import { createBackgroundSafeInterval } from './streamStabilityTracker';
 import { getSupabaseClient, isSupabaseConfigured } from './supabaseClient';
 
 export type P2PSignalKind =
@@ -34,12 +35,20 @@ export interface P2PSignalEnvelope {
   sentAt: number;
 }
 
+export interface P2PSignalingDiagnostics {
+  connected: boolean;
+  reconnectCount: number;
+  lastDisconnectReason: string | null;
+}
+
 export interface P2PSignalingTransport {
   readonly provider: 'supabase-realtime' | 'backend-ws' | 'hybrid-dual' | 'in-memory';
   connect(): Promise<void>;
   send(envelope: P2PSignalEnvelope): Promise<void>;
   onMessage(handler: (envelope: P2PSignalEnvelope) => void): () => void;
   onStatusChange?(handler: (connected: boolean) => void): () => void;
+  updateSignalingToken?(nextToken: string): void;
+  getDiagnostics?(): P2PSignalingDiagnostics;
   disconnect(): Promise<void>;
 }
 
@@ -307,12 +316,15 @@ export class SupabaseRealtimeSignalingTransport implements P2PSignalingTransport
  * Runs over same-origin TLS (443 in production), enforcing server-verified
  * HMAC room tickets, automatic exponential backoff, and online recovery.
  */
+const WS_CLIENT_PING_INTERVAL_MS = 20_000;
+const WS_CLIENT_PONG_TIMEOUT_MS = 10_000;
+
 export class BackendWebSocketSignalingTransport implements P2PSignalingTransport {
   readonly provider = 'backend-ws' as const;
   private readonly roomName: string;
   private readonly channelId: string;
   private readonly peerId: string;
-  private readonly signalingToken: string;
+  private signalingToken: string;
   private readonly wsEndpointUrl?: string;
   private ws: WebSocket | null = null;
   private listeners = new Set<(env: P2PSignalEnvelope) => void>();
@@ -321,7 +333,13 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
   private connected = false;
   private closedByUser = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopPingInterval: (() => void) | null = null;
+  private pongTimeout: ReturnType<typeof setTimeout> | null = null;
+  private lastPingSentAt = 0;
   private reconnectAttempt = 0;
+  private reconnectCount = 0;
+  private hasConnectedOnce = false;
+  private lastDisconnectReason: string | null = null;
   private onlineHandler: (() => void) | null = null;
 
   constructor(params: {
@@ -336,6 +354,95 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
     this.peerId = params.peerId;
     this.signalingToken = params.signalingToken;
     this.wsEndpointUrl = params.wsEndpointUrl;
+  }
+
+  updateSignalingToken(nextToken: string): void {
+    const trimmed = nextToken.trim();
+    if (!trimmed) return;
+    const changed = this.signalingToken !== trimmed;
+    this.signalingToken = trimmed;
+    // Rotate the authenticated signaling ticket on the live open socket so 6h+ sessions
+    // refresh server-side ticket expiration without closing the WebSocket.
+    if (
+      changed &&
+      !this.closedByUser &&
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN
+    ) {
+      try {
+        this.ws.send(
+          JSON.stringify({
+            type: 'p2p:join',
+            roomName: this.roomName,
+            channelId: this.channelId,
+            peerId: this.peerId,
+            token: trimmed,
+          }),
+        );
+      } catch {
+        // Reconnect path will automatically use the updated token
+      }
+    }
+  }
+
+  getDiagnostics(): P2PSignalingDiagnostics {
+    return {
+      connected: this.connected,
+      reconnectCount: this.reconnectCount,
+      lastDisconnectReason: this.lastDisconnectReason,
+    };
+  }
+
+  private clearKeepAliveTimers(): void {
+    if (this.stopPingInterval !== null) {
+      this.stopPingInterval();
+      this.stopPingInterval = null;
+    }
+    if (this.pongTimeout !== null) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = null;
+    }
+  }
+
+  private startKeepAlive(ws: WebSocket): void {
+    this.clearKeepAliveTimers();
+    const sendPingAndArmTimeout = () => {
+      if (this.closedByUser || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      const pingSentAt = Date.now();
+      this.lastPingSentAt = pingSentAt;
+      try {
+        ws.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        return;
+      }
+      if (this.pongTimeout !== null) {
+        clearTimeout(this.pongTimeout);
+      }
+      this.pongTimeout = setTimeout(() => {
+        this.pongTimeout = null;
+        if (this.ws !== ws || this.closedByUser) return;
+        // Guard against OS sleep or severe background-tab timer freeze: if the timeout
+        // callback itself woke up far later than expected, issue one fresh ping probe
+        // instead of prematurely tearing down a potentially healthy socket.
+        const elapsed = Date.now() - pingSentAt;
+        if (elapsed > WS_CLIENT_PONG_TIMEOUT_MS + 15_000 && this.lastPingSentAt === pingSentAt) {
+          sendPingAndArmTimeout();
+          return;
+        }
+        this.lastDisconnectReason = 'ws-pong-timeout';
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }, WS_CLIENT_PONG_TIMEOUT_MS);
+    };
+    this.stopPingInterval = createBackgroundSafeInterval(
+      sendPingAndArmTimeout,
+      WS_CLIENT_PING_INTERVAL_MS,
+    );
   }
 
   onMessage(handler: (envelope: P2PSignalEnvelope) => void): () => void {
@@ -391,9 +498,15 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
       p2pToken: this.signalingToken,
     });
     if (this.wsEndpointUrl) {
-      if (this.wsEndpointUrl.includes('p2pToken=')) return this.wsEndpointUrl;
-      const sep = this.wsEndpointUrl.includes('?') ? '&' : '?';
-      return `${this.wsEndpointUrl}${sep}${qs.toString()}`;
+      try {
+        const parsed = new URL(this.wsEndpointUrl);
+        parsed.searchParams.set('p2pToken', this.signalingToken);
+        return parsed.toString();
+      } catch {
+        const cleaned = this.wsEndpointUrl.replace(/([?&])p2pToken=[^&]*/g, '$1').replace(/[?&]$/, '');
+        const sep = cleaned.includes('?') ? '&' : '?';
+        return `${cleaned}${sep}${qs.toString()}`;
+      }
     }
     const resolved = resolveApiWsUrl(`/api/ws?${qs.toString()}`);
     if (resolved) return resolved;
@@ -410,6 +523,31 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
 
   private openSocket(isInitial: boolean): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      // Ensure zero duplicate reconnect timers or lingering sockets before opening a new one
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.clearKeepAliveTimers();
+      if (this.ws) {
+        const prev = this.ws;
+        this.ws = null;
+        try {
+          prev.onopen = null;
+          prev.onmessage = null;
+          prev.onerror = null;
+          prev.onclose = null;
+          if (
+            prev.readyState === WebSocket.OPEN ||
+            prev.readyState === WebSocket.CONNECTING
+          ) {
+            prev.close();
+          }
+        } catch {
+          // ignore cleanup errors on superseded socket
+        }
+      }
+
       let settled = false;
       const url = this.resolveWsUrl();
       const ws = new WebSocket(url);
@@ -447,7 +585,22 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
             error?: string;
             envelope?: P2PSignalEnvelope;
           };
+          if (parsed.type === 'pong') {
+            if (this.pongTimeout !== null) {
+              clearTimeout(this.pongTimeout);
+              this.pongTimeout = null;
+            }
+            return;
+          }
           if (parsed.type === 'p2p:joined') {
+            const wasDisconnected = !this.connected;
+            if (this.hasConnectedOnce && wasDisconnected) {
+              this.reconnectCount += 1;
+            }
+            this.hasConnectedOnce = true;
+            if (wasDisconnected || !this.stopPingInterval) {
+              this.startKeepAlive(ws);
+            }
             this.emitStatus(true);
             const queued = this.pendingOutgoing.splice(0);
             for (const env of queued) {
@@ -531,6 +684,12 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
 
       ws.onclose = (closeEvent) => {
         if (this.ws === ws) {
+          this.clearKeepAliveTimers();
+          if (!this.closedByUser) {
+            this.lastDisconnectReason = closeEvent.reason
+              ? `ws-close-${closeEvent.code}:${closeEvent.reason}`
+              : `ws-close-${closeEvent.code || 'unknown'}`;
+          }
           this.emitStatus(false);
         }
         if (closeEvent.code === 4003 || closeEvent.code === 4004) {
@@ -581,6 +740,7 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
   async disconnect(): Promise<void> {
     this.closedByUser = true;
     this.detachOnlineListener();
+    this.clearKeepAliveTimers();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -644,6 +804,31 @@ export class DualBridgeSignalingTransport implements P2PSignalingTransport {
 
   getConnectedTransportCount(): number {
     return this.connectedIndices.size;
+  }
+
+  updateSignalingToken(nextToken: string): void {
+    for (const transport of this.transports) {
+      transport.updateSignalingToken?.(nextToken);
+    }
+  }
+
+  getDiagnostics(): P2PSignalingDiagnostics {
+    let reconnectCount = 0;
+    let lastDisconnectReason: string | null = null;
+    for (const transport of this.transports) {
+      const diag = transport.getDiagnostics?.();
+      if (diag) {
+        reconnectCount += diag.reconnectCount;
+        if (diag.lastDisconnectReason) {
+          lastDisconnectReason = diag.lastDisconnectReason;
+        }
+      }
+    }
+    return {
+      connected: this.aggregateConnected,
+      reconnectCount,
+      lastDisconnectReason,
+    };
   }
 
   onMessage(handler: (envelope: P2PSignalEnvelope) => void): () => void {
