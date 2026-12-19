@@ -708,9 +708,9 @@ test('Persistence round-trip preserves gpuPreference + lastGpuSummary + captureE
   }
 });
 
-test('Scope guard: version 1.0.3 preserved, Electron/Preload IPC wired, native WASAPI untouched, GPU UI Desktop-gated', () => {
+test('Scope guard: version 1.0.7 preserved, Electron/Preload IPC wired, native WASAPI untouched, GPU UI Desktop-gated', () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.6');
+  assert.equal(pkg.version, '1.0.7');
 
   const mainSrc = fs.readFileSync(path.resolve('electron/main.cjs'), 'utf8');
   assert.ok(mainSrc.includes('buildWindowsGpuLaunchConfig'));
@@ -722,7 +722,7 @@ test('Scope guard: version 1.0.3 preserved, Electron/Preload IPC wired, native W
   assert.ok(preloadSrc.includes('relaunchDesktopApp'));
 
   const panelSrc = fs.readFileSync(path.resolve('src/components/DesktopPerformancePanel.tsx'), 'utf8');
-  assert.ok(panelSrc.includes('Seleção de GPU para Codificação'));
+  assert.ok(panelSrc.includes('Aceleração por Hardware e GPU'));
   assert.ok(panelSrc.includes('Reiniciar para aplicar GPU'));
 
   const broadcastSrc = fs.readFileSync(path.resolve('src/views/BroadcastView.tsx'), 'utf8');

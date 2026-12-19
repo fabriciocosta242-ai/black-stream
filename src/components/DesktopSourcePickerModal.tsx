@@ -700,26 +700,49 @@ export function DesktopSourcePickerModal({
 
           {activeTab === 'screen' && isWinSmartAudio && includeAudio && (
             <div className="rounded-xl border border-white/[0.1] bg-[#080507] p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <SlidersHorizontal className="w-3.5 h-3.5 text-[#EF4444]" />
                   <p className="text-xs font-semibold text-white">
                     Modo B — Mixer de aplicativos da tela inteira
                   </p>
+                  {mixerApps.length > 0 && (
+                    <span className="text-[10px] font-mono text-[#A1A1AA]">
+                      ({mixerApps.filter((a) => a.enabled).length}/{mixerApps.length} selecionados)
+                    </span>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void loadWindowsAudioApps()}
-                  className="text-[11px] text-[#A1A1AA] hover:text-white inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw
-                    className={`w-3 h-3 ${loadingAudioApps ? 'animate-spin text-[#EF4444]' : ''}`}
-                  />
-                  Atualizar apps
-                </button>
+                <div className="flex items-center gap-2">
+                  {mixerApps.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allEnabled = mixerApps.every((a) => a.enabled);
+                        setMixerApps((prev) =>
+                          prev.map((item) => ({ ...item, enabled: !allEnabled })),
+                        );
+                      }}
+                      className="text-[11px] font-medium text-[#FCA5A5] hover:text-white cursor-pointer"
+                    >
+                      {mixerApps.every((a) => a.enabled)
+                        ? 'Limpar seleção'
+                        : 'Selecionar todos'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void loadWindowsAudioApps()}
+                    className="text-[11px] text-[#A1A1AA] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${loadingAudioApps ? 'animate-spin text-[#EF4444]' : ''}`}
+                    />
+                    Atualizar apps
+                  </button>
+                </div>
               </div>
               <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
-                Marque apenas os aplicativos cujo áudio deve entrar na transmissão (ex.: jogo + Spotify). Discord, navegador, notificações desmarcadas e microfone ficam de fora. Você também pode ajustar o Mixer ao vivo durante a transmissão.
+                Marque os aplicativos cujo áudio deve entrar na transmissão (ex.: jogo + Spotify). Discord, navegador, notificações desmarcadas e microfone ficam de fora. Você também pode ajustar o Mixer ao vivo durante a transmissão.
               </p>
 
               {smartAudioCaps && !smartAudioCaps.supported ? (
@@ -736,43 +759,52 @@ export function DesktopSourcePickerModal({
                 </p>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto pr-1">
-                  {mixerApps.map((app) => (
-                    <button
-                      key={app.appKey}
-                      type="button"
-                      onClick={() =>
-                        setMixerApps((prev) =>
-                          prev.map((item) =>
-                            item.appKey === app.appKey
-                              ? { ...item, enabled: !item.enabled }
-                              : item,
-                          ),
-                        )
-                      }
-                      aria-pressed={app.enabled}
-                      className={`rounded-lg border px-2.5 py-1.5 text-left flex items-center gap-2 cursor-pointer transition-colors ${
-                        app.enabled
-                          ? 'border-[#EF4444]/50 bg-[#1B080D] text-white'
-                          : 'border-white/[0.08] bg-[#0B0709] text-[#D4D4D8] hover:border-white/20'
-                      }`}
-                    >
-                      <span
-                        className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                  {mixerApps.map((app) => {
+                    const hasActiveSignal = (app.peakLevel ?? 0) > 0.01;
+                    return (
+                      <button
+                        key={app.appKey}
+                        type="button"
+                        onClick={() =>
+                          setMixerApps((prev) =>
+                            prev.map((item) =>
+                              item.appKey === app.appKey
+                                ? { ...item, enabled: !item.enabled }
+                                : item,
+                            ),
+                          )
+                        }
+                        aria-pressed={app.enabled}
+                        className={`rounded-lg border px-2.5 py-1.5 text-left flex items-center gap-2 cursor-pointer transition-colors ${
                           app.enabled
-                            ? 'bg-[#DC2626] border-[#EF4444] text-white'
-                            : 'border-white/25 bg-black/40 text-transparent'
+                            ? 'border-[#EF4444]/50 bg-[#1B080D] text-white'
+                            : 'border-white/[0.08] bg-[#0B0709] text-[#D4D4D8] hover:border-white/20'
                         }`}
                       >
-                        <Check className="w-2.5 h-2.5" />
-                      </span>
-                      <span className="text-[11px] font-medium truncate flex-1">
-                        {app.displayName}
-                      </span>
-                      <span className="text-[10px] font-mono text-[#71717A] truncate max-w-[90px]">
-                        {app.processName}
-                      </span>
-                    </button>
-                  ))}
+                        <span
+                          className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                            app.enabled
+                              ? 'bg-[#DC2626] border-[#EF4444] text-white'
+                              : 'border-white/25 bg-black/40 text-transparent'
+                          }`}
+                        >
+                          <Check className="w-2.5 h-2.5" />
+                        </span>
+                        {hasActiveSignal && (
+                          <span
+                            title="Emitindo áudio agora"
+                            className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                          />
+                        )}
+                        <span className="text-[11px] font-medium truncate flex-1">
+                          {app.displayName}
+                        </span>
+                        <span className="text-[10px] font-mono text-[#71717A] truncate max-w-[90px]">
+                          {app.processName}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>

@@ -268,7 +268,7 @@ test('Electron Windows capture engine builds WGC + D3D11 flags and DXGI fallback
   assert.ok(wgc.enableFeatures.includes('WebRtcAllowWgcWindowCapturer'));
   assert.ok(wgc.enableFeatures.includes('WebRtcAllowWgcScreenCapturer'));
   assert.ok(wgc.enableFeatures.includes('PlatformHEVCEncoderSupport'));
-  assert.deepEqual(wgc.disableFeatures, ['WebRtcAllowWgcZeroHz']);
+  assert.deepEqual(wgc.disableFeatures, ['WebRtcAllowWgcZeroHz', 'CalculateNativeWinOcclusion']);
 
   const dxgi = perfTelemetryMod.buildWindowsCaptureFeatureFlags('dxgi');
   assert.equal(dxgi.captureEngine, 'dxgi');
@@ -389,7 +389,7 @@ test('AMD AMF verification distinguishes real hardware confirmation from CPU fal
   assert.ok(softwareFallback.notice && /AMD|fallback/i.test(softwareFallback.notice));
 });
 
-test('Desktop Performance Engine validates 720p/1080p/2K/4K, 30/60/90/120 FPS, up to 80 Mbps bitrate, and verified codecs only', () => {
+test('Desktop Performance Engine validates 720p/1080p/2K/4K, 30/60/90 selectable FPS, up to 80 Mbps bitrate, and verified codecs only', () => {
   const hwReport = createRx7600HardwareReport();
   const sys4k144 = createRx7600SystemTelemetry();
 
@@ -424,18 +424,25 @@ test('Desktop Performance Engine validates 720p/1080p/2K/4K, 30/60/90/120 FPS, u
   const resSwOnly = evaluateDesktopResolutionOptions(hwReport, sys4k144, 'disabled');
   assert.equal(resSwOnly.find((r) => r.quality === '2160p')?.supported, false);
 
-  // FPS validation: 120 FPS recommended on 144 Hz + HW; warns on 60 Hz; disabled on CPU-only
+  // The Desktop selector stops at 90 FPS; internal 120 FPS support is reserved for later.
   const fps144 = evaluateDesktopFpsOptions(hwReport, sys4k144, 'auto');
-  assert.equal(fps144.find((f) => f.fps === 120)?.supported, true);
-  assert.equal(fps144.find((f) => f.fps === 120)?.warning, null);
+  assert.deepEqual(fps144.map((f) => f.fps), [30, 60, 90]);
+  assert.equal(fps144.find((f) => f.fps === 90)?.supported, true);
+  assert.equal(fps144.find((f) => f.fps === 90)?.warning, null);
+  assert.equal(fps144.find((f) => f.fps === 60)?.recommended, true);
+  assert.equal(fps144.some((f) => f.fps === 120), false);
 
   const fps60Hz = evaluateDesktopFpsOptions(hwReport, sys1080p60, 'auto');
-  const opt120On60 = fps60Hz.find((f) => f.fps === 120);
-  assert.equal(opt120On60?.supported, true);
-  assert.ok(opt120On60?.warning && /60 Hz/i.test(opt120On60.warning));
+  const opt90On60 = fps60Hz.find((f) => f.fps === 90);
+  assert.equal(opt90On60?.supported, true);
+  assert.ok(opt90On60?.warning && /60 Hz/i.test(opt90On60.warning));
 
   const fpsSwOnly = evaluateDesktopFpsOptions(hwReport, sys4k144, 'disabled');
-  assert.equal(fpsSwOnly.find((f) => f.fps === 120)?.supported, false);
+  assert.deepEqual(fpsSwOnly.map((f) => f.fps), [30, 60, 90]);
+  const opt90SwOnly = fpsSwOnly.find((f) => f.fps === 90);
+  assert.equal(opt90SwOnly?.supported, true);
+  assert.ok(opt90SwOnly?.warning && /CPU/i.test(opt90SwOnly.warning));
+  assert.equal(sanitizeDesktopPerformanceProfile({ fps: 120 }).fps, 90);
 
   // Codec options never enable unsupported H.265 when senderSupported === false
   const codecs = evaluateDesktopCodecOptions(hwReport, sys4k144, 'auto');
@@ -616,11 +623,11 @@ test('STRICT WEB ISOLATION: DesktopPerformancePanel and DesktopLiveDiagnosticsCa
         sysTelemetry: sys,
       }),
     );
-    assert.match(panelHtml, /Performance Engine Desktop \(Windows\)/i);
+    assert.match(panelHtml, /Computador e Qualidade de Transmissão \(Desktop\)/i);
     assert.match(panelHtml, /AMD Radeon RX 7600/i);
     assert.match(panelHtml, /AMD AMF \/ VCN/i);
-    assert.match(panelHtml, /WGC \+ D3D11/i);
-    assert.match(panelHtml, /DXGI Fallback/i);
+    assert.match(panelHtml, /BLACK ENGINE NATIVE/i);
+    assert.match(panelHtml, /144 Hz/i);
     assert.match(panelHtml, /80 Mbps/i);
     assert.match(panelHtml, /4K/i);
 
@@ -733,6 +740,6 @@ test('Release guardrails: package.json version stays at 1.0.3 and electron/updat
   const pkg = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'),
   ) as { version: string };
-  assert.equal(pkg.version, '1.0.6');
+  assert.equal(pkg.version, '1.0.7');
   assert.ok(fs.existsSync(path.resolve(process.cwd(), 'electron/updater.cjs')));
 });

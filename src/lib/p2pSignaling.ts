@@ -20,6 +20,8 @@ export interface P2PSignalEnvelope {
   fromPeerId: string;
   fromRole: 'host' | 'viewer';
   fromPublishing?: boolean;
+  /** Optional non-sensitive client platform identifier for structured diagnostics */
+  fromPlatform?: 'desktop-windows' | 'web-desktop' | 'web-mobile' | 'unknown';
   /** Optional target peer ID; omitted for room-wide hello/bye */
   toPeerId?: string;
   /** Optional unique message ID used to deduplicate dual-bus signaling envelopes */
@@ -332,6 +334,8 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
   private pendingOutgoing: P2PSignalEnvelope[] = [];
   private connected = false;
   private closedByUser = false;
+  private revokedByServer = false;
+  private awaitingTokenRefresh = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stopPingInterval: (() => void) | null = null;
   private pongTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -341,6 +345,7 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
   private hasConnectedOnce = false;
   private lastDisconnectReason: string | null = null;
   private onlineHandler: (() => void) | null = null;
+  private readonly onIngress?: (kind: string, decision: string) => void;
 
   constructor(params: {
     roomName: string;
@@ -348,12 +353,14 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
     peerId: string;
     signalingToken: string;
     wsEndpointUrl?: string;
+    onIngress?: (kind: string, decision: string) => void;
   }) {
     this.roomName = params.roomName;
     this.channelId = params.channelId;
     this.peerId = params.peerId;
     this.signalingToken = params.signalingToken;
     this.wsEndpointUrl = params.wsEndpointUrl;
+    this.onIngress = params.onIngress;
   }
 
   updateSignalingToken(nextToken: string): void {
@@ -361,11 +368,13 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
     if (!trimmed) return;
     const changed = this.signalingToken !== trimmed;
     this.signalingToken = trimmed;
+    if (this.closedByUser || this.revokedByServer) return;
+    const wasBlockedOnToken = this.awaitingTokenRefresh;
+    this.awaitingTokenRefresh = false;
     // Rotate the authenticated signaling ticket on the live open socket so 6h+ sessions
     // refresh server-side ticket expiration without closing the WebSocket.
     if (
       changed &&
-      !this.closedByUser &&
       this.ws &&
       this.ws.readyState === WebSocket.OPEN
     ) {
@@ -382,6 +391,22 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
       } catch {
         // Reconnect path will automatically use the updated token
       }
+      return;
+    }
+    // If socket was paused waiting for a fresh token (e.g. after 4003 or room rejoin)
+    // or is currently disconnected, immediately reconnect using the new token.
+    if (
+      (wasBlockedOnToken || (changed && !this.connected)) &&
+      (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING)
+    ) {
+      this.reconnectAttempt = 0;
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      void this.openSocket(false).catch(() => {
+        this.scheduleReconnect();
+      });
     }
   }
 
@@ -471,17 +496,41 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
     }
   }
 
+  private scheduleReconnect(): void {
+    if (
+      this.closedByUser ||
+      this.revokedByServer ||
+      this.awaitingTokenRefresh ||
+      this.connected ||
+      this.reconnectTimer !== null
+    ) {
+      return;
+    }
+    const delay = Math.min(5000, 750 * Math.pow(1.6, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedByUser && !this.revokedByServer && !this.awaitingTokenRefresh && !this.connected) {
+        void this.openSocket(false).catch(() => {
+          this.scheduleReconnect();
+        });
+      }
+    }, delay);
+  }
+
   private attachOnlineListener(): void {
     if (this.onlineHandler || typeof window === 'undefined') return;
     this.onlineHandler = () => {
-      if (this.closedByUser || this.connected) return;
+      if (this.closedByUser || this.revokedByServer || this.awaitingTokenRefresh || this.connected) return;
       if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
       if (this.reconnectTimer !== null) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
       }
       this.reconnectAttempt = 0;
-      void this.openSocket(false).catch(() => undefined);
+      void this.openSocket(false).catch(() => {
+        this.scheduleReconnect();
+      });
     };
     window.addEventListener('online', this.onlineHandler);
   }
@@ -516,6 +565,8 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
 
   async connect(): Promise<void> {
     this.closedByUser = false;
+    this.revokedByServer = false;
+    this.awaitingTokenRefresh = false;
     this.reconnectAttempt = 0;
     this.attachOnlineListener();
     await this.openSocket(true);
@@ -614,6 +665,7 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
             return;
           }
           if (parsed.type === 'p2p:revoked') {
+            this.revokedByServer = true;
             this.closedByUser = true;
             this.emitStatus(false);
             const reason =
@@ -644,7 +696,8 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
             return;
           }
           if (parsed.type === 'p2p:error') {
-            this.closedByUser = true;
+            this.awaitingTokenRefresh = true;
+            this.lastDisconnectReason = 'ws-signaling-auth-error';
             if (!settled) {
               settled = true;
               clearTimeout(timer);
@@ -657,10 +710,18 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
           if (parsed.type === 'p2p:signal' && parsed.envelope) {
             const env = parsed.envelope;
             if (env.channelId !== this.channelId || env.roomName !== this.roomName) {
+              this.onIngress?.(env.kind, 'room-or-channel-mismatch');
               return;
             }
-            if (env.fromPeerId === this.peerId) return;
-            if (env.toPeerId && env.toPeerId !== this.peerId) return;
+            if (env.fromPeerId === this.peerId) {
+              this.onIngress?.(env.kind, 'own-signal');
+              return;
+            }
+            if (env.toPeerId && env.toPeerId !== this.peerId) {
+              this.onIngress?.(env.kind, 'other-target');
+              return;
+            }
+            this.onIngress?.(env.kind, this.listeners.size ? 'accepted' : 'no-listener');
             for (const cb of this.listeners) {
               try {
                 cb(env);
@@ -692,8 +753,13 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
           }
           this.emitStatus(false);
         }
-        if (closeEvent.code === 4003 || closeEvent.code === 4004) {
+        if (closeEvent.code === 4004) {
+          this.revokedByServer = true;
           this.closedByUser = true;
+        } else if (closeEvent.code === 4003) {
+          // Transient ticket rejection / room restart: pause reconnect loop until a fresh token arrives
+          // (never permanently brick the transport with closedByUser = true).
+          this.awaitingTokenRefresh = true;
         }
         if (!settled && isInitial) {
           settled = true;
@@ -701,15 +767,8 @@ export class BackendWebSocketSignalingTransport implements P2PSignalingTransport
           reject(new Error('Conexão de sinalização P2P encerrada.'));
           return;
         }
-        if (!this.closedByUser && this.ws === ws) {
-          const delay = Math.min(5000, 750 * Math.pow(1.6, this.reconnectAttempt));
-          this.reconnectAttempt += 1;
-          this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = null;
-            if (!this.closedByUser) {
-              void this.openSocket(false).catch(() => undefined);
-            }
-          }, delay);
+        if (!this.closedByUser && !this.revokedByServer && !this.awaitingTokenRefresh && this.ws === ws) {
+          this.scheduleReconnect();
         }
       };
     });
@@ -945,6 +1004,9 @@ export class DualBridgeSignalingTransport implements P2PSignalingTransport {
           } else {
             this.connectedIndices.delete(index);
             this.emitAggregateStatus();
+            if (!this.closedByUser && this.connectedIndices.size === 0) {
+              this.scheduleChildRetry(index);
+            }
           }
         });
         this.unsubs.push(unsubStatus);
@@ -1050,6 +1112,8 @@ export async function connectP2PSignalingTransport(params: {
   roomName: string;
   bootstrap: P2PSignalingBootstrap;
   wsEndpointUrl?: string;
+  onIncoming?: (envelope: P2PSignalEnvelope) => void;
+  onIngress?: (kind: string, decision: string) => void;
 }): Promise<P2PSignalingTransport> {
   const { roomName, bootstrap, wsEndpointUrl } = params;
 
@@ -1059,6 +1123,7 @@ export async function connectP2PSignalingTransport(params: {
     peerId: bootstrap.peerId,
     signalingToken: bootstrap.signalingToken,
     wsEndpointUrl,
+    onIngress: params.onIngress,
   });
 
   if (
@@ -1075,10 +1140,12 @@ export async function connectP2PSignalingTransport(params: {
       peerId: bootstrap.peerId,
       transports: [supaTransport, wsTransport],
     });
-    await dual.connect();
+    if (params.onIncoming) dual.onMessage(params.onIncoming);
+    try { await dual.connect(); } catch (err) { if (params.onIncoming) await dual.disconnect(); throw err; }
     return dual;
   }
 
-  await wsTransport.connect();
+  if (params.onIncoming) wsTransport.onMessage(params.onIncoming);
+  try { await wsTransport.connect(); } catch (err) { if (params.onIncoming) await wsTransport.disconnect(); throw err; }
   return wsTransport;
 }

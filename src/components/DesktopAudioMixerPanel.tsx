@@ -80,6 +80,33 @@ export function DesktopAudioMixerPanel({
     onUpdateApps(next);
   };
 
+  const enableActiveAudioApps = () => {
+    const appsWithSignal = mergedMixerApps.filter(
+      (item) => (item.peakLevel ?? 0) > 0.01 && item.status !== 'exited',
+    );
+    const targetKeys = new Set(
+      (appsWithSignal.length > 0 ? appsWithSignal : mergedMixerApps).map(
+        (item) => item.appKey,
+      ),
+    );
+    const next = mergedMixerApps.map((item) =>
+      targetKeys.has(item.appKey)
+        ? { ...item, enabled: true, muted: false }
+        : item,
+    );
+    onUpdateApps(next);
+  };
+
+  const toggleSelectAllApps = () => {
+    const allSelected =
+      mergedMixerApps.length > 0 && includedApps.length === mergedMixerApps.length;
+    const next = mergedMixerApps.map((item) => ({
+      ...item,
+      enabled: !allSelected,
+    }));
+    onUpdateApps(next);
+  };
+
   return (
     <section
       aria-label="Áudio inteligente por aplicativo no Desktop Windows"
@@ -219,19 +246,50 @@ export function DesktopAudioMixerPanel({
       {/* Mode B — Full-screen per-app mixer */}
       {isModeB && (
         <div className="space-y-2">
-          <div className="flex items-center justify-between text-[11px] text-[#A1A1AA]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#A1A1AA]">
             <span>
-              Incluídos na transmissão:{' '}
+              Incluídos na transmissão ({includedApps.length}/{mergedMixerApps.length}):{' '}
               <strong className="text-white">
                 {includedApps.length > 0
                   ? includedApps.map((a) => a.displayName).join(', ')
                   : 'nenhum aplicativo selecionado'}
               </strong>
             </span>
-            <span className="font-mono text-[#71717A]">
-              48 kHz Estéreo · Soft-Limiter
-            </span>
+            <div className="flex items-center gap-1.5">
+              {mergedMixerApps.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={enableActiveAudioApps}
+                    className="min-h-[26px] px-2 rounded-md border border-[#EF4444]/40 bg-[#1B080D] hover:bg-[#2A0C14] text-[10px] font-semibold text-[#FCA5A5] cursor-pointer"
+                  >
+                    Ativar com som
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleSelectAllApps}
+                    className="min-h-[26px] px-2 rounded-md border border-white/[0.1] bg-[#140E10] hover:bg-white/[0.08] text-[10px] font-medium text-[#E4E4E7] cursor-pointer"
+                  >
+                    {includedApps.length === mergedMixerApps.length
+                      ? 'Limpar seleção'
+                      : 'Selecionar todos'}
+                  </button>
+                </>
+              )}
+              <span className="font-mono text-[#71717A] hidden sm:inline">
+                48 kHz Estéreo · Soft-Limiter
+              </span>
+            </div>
           </div>
+
+          {mergedMixerApps.length > 0 && includedApps.length === 0 && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Nenhum aplicativo marcado no Mixer ainda — a live está sem áudio de aplicativo por privacidade (WASAPI sem fallback global). Clique em um app abaixo ou em <strong className="text-white">Ativar com som</strong> para incluir o som do jogo/player.
+              </span>
+            </div>
+          )}
 
           {mergedMixerApps.length === 0 ? (
             <div className="rounded-lg border border-white/[0.08] bg-[#080507] p-3 text-xs text-[#A1A1AA]">

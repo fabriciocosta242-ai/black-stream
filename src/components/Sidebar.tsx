@@ -34,12 +34,12 @@ import { PresenceBadge, PresenceStatusSelector } from './PresenceBadge';
 import { ResolvedMediaImg } from './ResolvedMedia';
 
 export const BLACK_STREAM_WINDOWS_INSTALLER_FILENAME =
-  'BLACK-STREAM-Setup-1.0.5-x64.exe';
+  'BLACK-STREAM-Setup-1.0.6-x64.exe';
 export const BLACK_STREAM_WINDOWS_DOWNLOAD_URL =
-  'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.5/BLACK-STREAM-Setup-1.0.5-x64.exe';
+  'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.6/BLACK-STREAM-Setup-1.0.6-x64.exe';
 export const BLACK_STREAM_WINDOWS_RELEASE_INFO = {
   appName: 'BLACK STREAM',
-  version: '1.0.5',
+  version: '1.0.6',
   platform: 'Windows 64 bits (x64)',
   approximateSize: '137,64 MB',
   status: 'Versão estável oficial',

@@ -224,6 +224,11 @@ export interface BlackStreamDesktopBridge {
   onElectronMiniBlackWindowState?: (
     cb: (state: ElectronMiniBlackWindowStatePayload) => void,
   ) => () => void;
+  getMiniBlackState?: () => Promise<ElectronMiniBlackSyncState | null>;
+  notifyMiniBlackReady?: () => void;
+  onElectronMiniBlackReady?: (cb: () => void) => () => void;
+  sendElectronMiniBlackFrameAck?: (sequence?: number) => void;
+  onElectronMiniBlackFrameAck?: (cb: (sequence?: number) => void) => () => void;
   listDesktopSources?: (options?: {
     includeThumbnails?: boolean;
     includeIcons?: boolean;

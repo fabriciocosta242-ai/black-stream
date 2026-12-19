@@ -359,7 +359,7 @@ test('Etapa 4: Web/Mobile optimizations, honest 16-metric diagnostics, CLI rtp-l
 
   // Strict preservation & Web isolation
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.6');
+  assert.equal(pkg.version, '1.0.7');
   const mainCjs = fs.readFileSync(path.join(REPO_ROOT, 'electron', 'main.cjs'), 'utf8');
   assert.equal(mainCjs.includes('nativeWebRtcBridge'), false, 'Production main.cjs must NOT auto-load experimental bridge');
   for (const rel of [

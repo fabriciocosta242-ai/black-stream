@@ -1,7 +1,7 @@
 {
-  "version": "1.0.6",
+  "version": "1.0.7",
   "tlsBackend": "openssl",
-  "tlsReason": "explicit-openssl (cli:--openssl-root)",
+  "tlsReason": "auto-detected-openssl (home:Downloads/vcpkg/x64-windows-static)",
   "opensslVersion": "3.5.10",
   "mbedtlsVersion": null,
   "msvcStaticRuntime": true,
@@ -9,7 +9,7 @@
   "opusEnabled": true,
   "opusVersion": "1.5.2",
   "audioMode": "native-opus-wasapi",
-  "builtAt": "2026-12-14T15:49:16.000Z",
-  "sizeBytes": 6860800,
-  "sha256": "ba01e9c4d8c3dd4b4a0ed83b499308a64c115165f6ed07d287d118642ef182bd"
+  "builtAt": "2026-12-19T22:02:53.172Z",
+  "sizeBytes": 7321088,
+  "sha256": "767d493fcb0628f408e1d5279cca8507291b0233ae9c9c702fa8f7668ad2ee37"
 }

@@ -306,13 +306,35 @@ export const StableVideoStage = React.memo(function StableVideoStage({
     if (!audioEl || !audioTrack) return;
 
     audioEl.muted = mutedRef.current;
-    audioEl.volume = Math.max(0, Math.min(1, volumeRef.current));
+    try {
+      audioEl.volume = Math.max(0, Math.min(1, volumeRef.current));
+    } catch {
+      // iOS Safari treats HTMLMediaElement.volume as read-only
+    }
     audioTrack.attach(audioEl);
+
+    const kickAudioPlay = () => {
+      if (mutedRef.current) return;
+      if (audioEl.paused) {
+        audioEl.play().catch(() => {
+          onAudioBlockedRef.current?.();
+        });
+      }
+    };
+
     audioEl.play().catch(() => {
-      onAudioBlockedRef.current?.();
+      if (!mutedRef.current) {
+        onAudioBlockedRef.current?.();
+      }
     });
 
+    const underlyingAudio = audioTrack.mediaStreamTrack;
+    underlyingAudio?.addEventListener('unmute', kickAudioPlay);
+    audioEl.addEventListener('canplay', kickAudioPlay);
+
     return () => {
+      underlyingAudio?.removeEventListener('unmute', kickAudioPlay);
+      audioEl.removeEventListener('canplay', kickAudioPlay);
       audioTrack.detach(audioEl);
       if (!audioEl.paused) {
         audioEl.pause();
@@ -333,7 +355,16 @@ export const StableVideoStage = React.memo(function StableVideoStage({
     const audioEl = audioRef.current;
     if (!audioEl) return;
     audioEl.muted = muted;
-    audioEl.volume = Math.max(0, Math.min(1, volume));
+    try {
+      audioEl.volume = Math.max(0, Math.min(1, volume));
+    } catch {
+      // iOS Safari treats HTMLMediaElement.volume as read-only
+    }
+    if (!muted && audioEl.paused && audioEl.srcObject) {
+      audioEl.play().catch(() => {
+        onAudioBlockedRef.current?.();
+      });
+    }
   }, [muted, volume]);
 
   return (
@@ -354,7 +385,7 @@ export const StableVideoStage = React.memo(function StableVideoStage({
           preserveLastFrame && hasFrozenFrame ? 'opacity-100' : 'opacity-0'
         }`}
       />
-      <audio ref={audioRef} autoPlay playsInline className="hidden" />
+      <audio ref={audioRef} autoPlay playsInline aria-hidden="true" className="sr-only" />
     </div>
   );
 });

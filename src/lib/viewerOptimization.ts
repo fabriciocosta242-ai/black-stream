@@ -1112,8 +1112,11 @@ export function diagnoseViewerPlaybackLimitation(params: {
   const activeCodec = (telemetry?.codec ?? pubCaps.codecs[0] ?? '').toUpperCase();
   const recvW = telemetry?.receivedWidth ?? null;
   const recvH = telemetry?.receivedHeight ?? null;
-  const recvFps =
-    telemetry?.renderedFps ?? telemetry?.decodedFps ?? telemetry?.receivedFps ?? null;
+  const incomingFps =
+    telemetry?.receivedFps ?? telemetry?.decodedFps ?? telemetry?.renderedFps ?? null;
+  const decodedFps = telemetry?.decodedFps ?? null;
+  const renderedFps = telemetry?.renderedFps ?? null;
+  const recvFps = incomingFps;
 
   if (selectedQuality === '2160p' && sourceMaxHeight > 0 && sourceMaxHeight < 2000) {
     return `O transmissor está enviando em até ${sourceMaxHeight}p — o player não consegue aumentar além da resolução de origem.`;
@@ -1274,6 +1277,18 @@ export function diagnoseViewerPlaybackLimitation(params: {
         return `1080p selecionado, mas a banda disponível estimada (BWE: ${bweMbps} Mbps) fez o SFU entregar ${recvW ?? '?'}×${recvH}.`;
       }
       return `1080p selecionado manualmente, mas o SFU está enviando ${recvW ?? '?'}×${recvH} no momento (aguardando camada superior ou limitado na origem).`;
+    }
+    if (
+      incomingFps !== null &&
+      renderedFps !== null &&
+      incomingFps >= 68 &&
+      incomingFps - renderedFps >= 12 &&
+      renderedFps >= 48 &&
+      (decodedFps === null || decodedFps >= incomingFps * 0.85)
+    ) {
+      return `A transmissão está entregando ${incomingFps} FPS reais${
+        decodedFps !== null ? ` (decodificados: ${decodedFps} FPS)` : ''
+      }, mas a exibição local está limitada a ${renderedFps} FPS pela taxa de atualização (VSync) do monitor ou navegador.`;
     }
     if (
       typeof selectedFps === 'number' &&

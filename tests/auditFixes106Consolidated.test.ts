@@ -158,12 +158,13 @@ test('Etapa 3 — Separação dos motores: recusa CPU (SW) sem remapeamento sile
     path.join(REPO_ROOT, 'src/components/DesktopPerformancePanel.tsx'),
     'utf8',
   );
-  assert.ok(panelSrc.includes('Opções do Motor Convencional (Chromium / WebRTC)'));
-  assert.ok(panelSrc.includes('Captura nativa automática por fonte:'));
+  assert.ok(panelSrc.includes('BLACK ENGINE NATIVE (Oficial · Pronto)'));
+  assert.ok(panelSrc.includes('Verificando BLACK ENGINE NATIVE...'));
+  assert.ok(panelSrc.includes('escolhe automaticamente DXGI (tela) ou WGC (janela)'));
   assert.equal(
     panelSrc.includes('API preferida do motor nativo:'),
     false,
-    'Decorative native API switcher must be replaced with honest source-based mapping',
+    'Decorative native API switcher must remain removed',
   );
 
   const broadcastSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/views/BroadcastView.tsx'), 'utf8');

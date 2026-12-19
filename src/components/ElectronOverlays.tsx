@@ -71,7 +71,7 @@ export function ElectronOverlayHud(props: ElectronOverlayHudProps) {
     quality: '1080p',
     supportedQualities: ['480p', '720p', '1080p', '1440p', '2160p'],
     fps: 60,
-    supportedFps: [30, 60, 90, 120],
+    supportedFps: [30, 60, 90],
     manualBitrateMbps: null,
     autoBitrateBps: getBitrateForPreset('1080p', 60),
     minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
@@ -184,18 +184,19 @@ export function ElectronOverlayHud(props: ElectronOverlayHudProps) {
         (q) => q === '1440p' || rawQualities.includes(q),
       );
   const currentQuality = (state.quality ?? '1080p') as StreamQuality;
-  const supportedFps = (
+  const rawSupportedFps = (
     state.supportedFps && state.supportedFps.length > 0
       ? state.supportedFps
-      : [30, 60, 90, 120]
-  ) as StreamFps[];
+      : [30, 60, 90]
+  ).filter((f): f is StreamFps => f === 30 || f === 60 || f === 90);
+  const supportedFps: StreamFps[] =
+    rawSupportedFps.length > 0 ? rawSupportedFps : [30, 60, 90];
   const currentFpsPreset: StreamFps =
-    state.fps === 30 ||
-    state.fps === 60 ||
-    state.fps === 90 ||
-    state.fps === 120
+    state.fps === 30 || state.fps === 60 || state.fps === 90
       ? state.fps
-      : 60;
+      : state.fps === 120
+        ? 90
+        : 60;
   const currentAudioBitrateKbps: DesktopAudioBitrateKbps =
     sanitizeDesktopAudioBitrateKbps(
       state.audioBitrateKbps ?? DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS,
@@ -1019,27 +1020,79 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
     return () => window.clearTimeout(t);
   }, [copiedBroadcastCode]);
 
+  const activeTabRef = useRef<MiniBlackActiveTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const flushPendingPacketRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     const bridge = window.blackStreamDesktop;
     if (!bridge) return undefined;
     let disposed = false;
+
+    const applyIncomingState = (next: ElectronMiniBlackSyncState | null | undefined) => {
+      if (!next || disposed) return;
+      setState((prev) => ({ ...prev, ...next }));
+      if (next.windowMode) {
+        setWindowMode(next.windowMode);
+      }
+      if (next.activeTab && next.activeTab !== activeTabRef.current) {
+        setActiveTab(next.activeTab);
+      } else if (!next.activeTab && next.roomName && next.roomName !== lastRoomRef.current) {
+        setActiveTab('player');
+      }
+      if ((next.roomName ?? null) !== lastRoomRef.current) {
+        lastRoomRef.current = next.roomName ?? null;
+        pendingBinaryPacketRef.current = null;
+        canvasCtxRef.current = null;
+        canvasElForCtxRef.current = null;
+        renderFpsCounterRef.current = { windowStart: 0, frames: 0 };
+        setRenderedMiniFps(null);
+        setHasBinaryFrame(false);
+        if (!next.roomName) {
+          setFrameSrc(null);
+        }
+      }
+    };
 
     const drawBinaryPacket = async (
       packet: import('../lib/overlayHotkey').MiniBlackBinaryFramePacket,
     ) => {
       if (disposed || !packet?.bytes) return;
       if (binaryDecodeBusyRef.current) {
-        // Keep only the newest packet while decoding current frame (zero queue latency)
+        // Keep only the newest packet while decoding current frame (zero queue latency),
+        // and immediately ACK any superseded queued packet so sender never stalls 600ms!
+        const superseded = pendingBinaryPacketRef.current;
         pendingBinaryPacketRef.current = packet;
+        if (superseded && superseded.sequence !== packet.sequence) {
+          bridge.sendElectronMiniBlackFrameAck?.(superseded.sequence);
+        }
         return;
       }
+      // If canvas is not currently mounted (e.g. switching to Player tab), hold the latest frame
+      // and still ACK so sender never stalls waiting for a dropped packet.
+      if (!canvasRef.current) {
+        const superseded = pendingBinaryPacketRef.current;
+        pendingBinaryPacketRef.current = packet;
+        if (superseded && superseded.sequence !== packet.sequence) {
+          bridge.sendElectronMiniBlackFrameAck?.(superseded.sequence);
+        }
+        bridge.sendElectronMiniBlackFrameAck?.(packet.sequence);
+        return;
+      }
+
       binaryDecodeBusyRef.current = true;
       try {
         let current: import('../lib/overlayHotkey').MiniBlackBinaryFramePacket | null = packet;
         while (current && !disposed) {
           pendingBinaryPacketRef.current = null;
           const canvas = canvasRef.current;
-          if (canvas && typeof createImageBitmap === 'function') {
+          const seq = current.sequence;
+          if (!canvas) {
+            pendingBinaryPacketRef.current = current;
+            bridge.sendElectronMiniBlackFrameAck?.(seq);
+            break;
+          }
+          if (typeof createImageBitmap === 'function') {
             const rawBytes =
               current.bytes instanceof Uint8Array
                 ? current.bytes
@@ -1098,38 +1151,31 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
               }
             } finally {
               bitmap.close();
+              bridge.sendElectronMiniBlackFrameAck?.(seq);
             }
+          } else {
+            bridge.sendElectronMiniBlackFrameAck?.(seq);
           }
           current = pendingBinaryPacketRef.current;
         }
       } catch {
-        // Ignore transient decode failure on malformed/aborted frame
+        bridge.sendElectronMiniBlackFrameAck?.(packet.sequence);
       } finally {
         binaryDecodeBusyRef.current = false;
       }
     };
 
+    flushPendingPacketRef.current = () => {
+      if (disposed) return;
+      const queued = pendingBinaryPacketRef.current;
+      if (queued && canvasRef.current && !binaryDecodeBusyRef.current) {
+        pendingBinaryPacketRef.current = null;
+        void drawBinaryPacket(queued);
+      }
+    };
+
     const disposeState = bridge.onElectronMiniBlackState?.((next) => {
-      if (!next) return;
-      setState((prev) => {
-        const merged = { ...prev, ...next };
-        return merged;
-      });
-      if (next.windowMode) {
-        setWindowMode(next.windowMode);
-      }
-      if (next.activeTab) {
-        setActiveTab(next.activeTab);
-      } else if (next.roomName && next.roomName !== lastRoomRef.current) {
-        setActiveTab('player');
-      }
-      if ((next.roomName ?? null) !== lastRoomRef.current) {
-        lastRoomRef.current = next.roomName ?? null;
-        if (!next.roomName) {
-          setFrameSrc(null);
-          setHasBinaryFrame(false);
-        }
-      }
+      applyIncomingState(next);
     });
     const disposeFrame = bridge.onElectronMiniBlackFrame?.((dataUrl) => {
       if (typeof dataUrl === 'string' && dataUrl) {
@@ -1144,15 +1190,81 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
         setWindowMode(ws.windowMode);
       }
     });
+
+    // Pull latest state immediately on mount (eliminates did-finish-load timing race)
+    // and notify mainWindow that Mini Tela is mounted and ready for immediate frame #1.
+    void bridge.getMiniBlackState?.().then((initial) => {
+      if (initial) {
+        applyIncomingState(initial);
+      }
+    }).catch(() => {});
+    bridge.notifyMiniBlackReady?.();
+
     return () => {
       disposed = true;
+      flushPendingPacketRef.current = null;
       pendingBinaryPacketRef.current = null;
+      canvasCtxRef.current = null;
+      canvasElForCtxRef.current = null;
       disposeState?.();
       disposeFrame?.();
       disposeBinaryFrame?.();
       disposeWindowState?.();
     };
   }, []);
+
+  // Recover canvas cleanly whenever switching away from or returning to the Player tab
+  useEffect(() => {
+    if (activeTab !== 'player') {
+      canvasCtxRef.current = null;
+      canvasElForCtxRef.current = null;
+      setHasBinaryFrame(false);
+      return;
+    }
+    canvasCtxRef.current = null;
+    canvasElForCtxRef.current = null;
+    flushPendingPacketRef.current?.();
+    window.blackStreamDesktop?.notifyMiniBlackReady?.();
+  }, [activeTab]);
+
+  // Watchdog: if Mini Tela is on the Player tab with an active connected stream yet
+  // stops receiving binary frames for > 2.5s (e.g., after P2P reconnect or focus switch),
+  // notify mainWindow to reset scheduler delivery state and resume smooth playback.
+  useEffect(() => {
+    if (
+      activeTab !== 'player' ||
+      !state.hasWatchSession ||
+      !state.roomName ||
+      state.localPaused ||
+      state.endedReason ||
+      state.connectionState !== 'connected'
+    ) {
+      return undefined;
+    }
+    let lastObservedFrames = renderFpsCounterRef.current.frames;
+    let stagnantTicks = 0;
+    const timer = window.setInterval(() => {
+      const currentFrames = renderFpsCounterRef.current.frames;
+      if (currentFrames === lastObservedFrames && !binaryDecodeBusyRef.current) {
+        stagnantTicks += 1;
+        if (stagnantTicks >= 2) {
+          stagnantTicks = 0;
+          window.blackStreamDesktop?.notifyMiniBlackReady?.();
+        }
+      } else {
+        stagnantTicks = 0;
+        lastObservedFrames = currentFrames;
+      }
+    }, 1_500);
+    return () => window.clearInterval(timer);
+  }, [
+    activeTab,
+    state.hasWatchSession,
+    state.roomName,
+    state.localPaused,
+    state.endedReason,
+    state.connectionState,
+  ]);
 
   const sendCmd = (type: string, payload?: unknown) => {
     window.blackStreamDesktop?.sendElectronMiniBlackCommand?.({ type, payload });
@@ -1292,7 +1404,7 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
     quality: '1080p',
     supportedQualities: ['480p', '720p', '1080p', '1440p', '2160p'],
     fps: 60,
-    supportedFps: [30, 60, 90, 120],
+    supportedFps: [30, 60, 90],
     manualBitrateMbps: null,
     autoBitrateBps: getBitrateForPreset('1080p', 60),
     minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
@@ -1321,18 +1433,19 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
         (q) => q === '1440p' || bRawQualities.includes(q),
       );
   const bQuality = (bState.quality ?? '1080p') as StreamQuality;
-  const bSupportedFps = (
+  const bRawSupportedFps = (
     bState.supportedFps && bState.supportedFps.length > 0
       ? bState.supportedFps
-      : [30, 60, 90, 120]
-  ) as StreamFps[];
+      : [30, 60, 90]
+  ).filter((f): f is StreamFps => f === 30 || f === 60 || f === 90);
+  const bSupportedFps: StreamFps[] =
+    bRawSupportedFps.length > 0 ? bRawSupportedFps : [30, 60, 90];
   const bFps: StreamFps =
-    bState.fps === 30 ||
-    bState.fps === 60 ||
-    bState.fps === 90 ||
-    bState.fps === 120
+    bState.fps === 30 || bState.fps === 60 || bState.fps === 90
       ? bState.fps
-      : 60;
+      : bState.fps === 120
+        ? 90
+        : 60;
   const bAudioBitrateKbps: DesktopAudioBitrateKbps =
     sanitizeDesktopAudioBitrateKbps(
       bState.audioBitrateKbps ?? DEFAULT_DESKTOP_AUDIO_BITRATE_KBPS,
@@ -2202,7 +2315,7 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
                 <div className="flex items-center justify-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setActiveTab('watch')}
+                    onClick={() => handleSelectTab('watch')}
                     className="h-7 px-3 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-[11px] font-semibold text-white cursor-pointer"
                   >
                     Ver amigos ao vivo
@@ -2238,7 +2351,7 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
                 </p>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('watch')}
+                  onClick={() => handleSelectTab('watch')}
                   className="h-8 px-3.5 rounded-lg bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Users className="w-3.5 h-3.5" />

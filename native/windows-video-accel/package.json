@@ -4,6 +4,7 @@
   "private": true,
   "description": "Optional Windows native DXGI/D3D11/Media Foundation hardware video acceleration probe for BLACK STREAM Desktop",
   "main": "index.cjs",
+  "gypfile": false,
   "dependencies": {
     "node-addon-api": "^8.3.0"
   }

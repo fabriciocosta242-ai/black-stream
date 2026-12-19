@@ -4,9 +4,9 @@ import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { evaluateDesktopLiveComparison } from '../src/lib/desktopPerformanceEngine.ts';
 import { P2PRoomSession } from '../src/lib/p2pStreamEngine.ts';
 

@@ -1,7 +1,7 @@
 {
   "name": "black-stream",
   "private": true,
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "BLACK STREAM — Transmissão de jogos e tela em alta qualidade",
   "author": "BLACK STREAM",
   "repository": {
@@ -29,7 +29,7 @@
     "dist:win:dir": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win --dir --config electron-builder.yml",
     "dist:win": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win nsis --config electron-builder.yml && node scripts/verifyDesktopReleaseArtifacts.cjs",
     "dist:win:publish": "npm run build && node scripts/verifyDesktopBuildConfig.cjs && electron-builder --win nsis --config electron-builder.yml --publish always && node scripts/verifyDesktopReleaseArtifacts.cjs",
-    "release:check": "npm run lint && node --check electron/main.cjs electron/preload.cjs electron/runtimeConfig.cjs electron/desktopPublicConfig.cjs electron/desktopResourceManager.cjs electron/desktopBroadcastTeardown.cjs electron/updater.cjs electron/windowMatcher.cjs electron/globalShortcutGuard.cjs electron/desktopOAuthServer.cjs electron/desktopApiProxy.cjs electron/desktopDiagnostics.cjs electron/desktopWindowFocus.cjs electron/miniBlackWindowState.cjs electron/performanceTelemetry.cjs electron/windowsAudioMixer.cjs electron/windowsAudioWorker.cjs electron/windowsAudioService.cjs native/windows-wasapi-loopback/index.cjs native/windows-video-accel/index.cjs native/black-engine-bench/index.cjs scripts/verifyDesktopBuildConfig.cjs scripts/verifyDesktopReleaseArtifacts.cjs"
+    "release:check": "npm run lint && node --check electron/main.cjs electron/preload.cjs electron/runtimeConfig.cjs electron/desktopPublicConfig.cjs electron/desktopResourceManager.cjs electron/desktopBroadcastTeardown.cjs electron/updater.cjs electron/windowMatcher.cjs electron/globalShortcutGuard.cjs electron/desktopOAuthServer.cjs electron/desktopApiProxy.cjs electron/desktopDiagnostics.cjs electron/desktopWindowFocus.cjs electron/miniBlackWindowState.cjs electron/performanceTelemetry.cjs electron/libdatachannelBackend.cjs electron/nativeEngineDesktopController.cjs electron/nativeWebRtcBridge.cjs electron/windowsAudioMixer.cjs electron/windowsAudioWorker.cjs electron/windowsAudioService.cjs native/windows-wasapi-loopback/index.cjs native/windows-video-accel/index.cjs native/black-engine-webrtc/index.cjs native/black-engine-bench/index.cjs scripts/verifyDesktopBuildConfig.cjs scripts/verifyDesktopReleaseArtifacts.cjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",

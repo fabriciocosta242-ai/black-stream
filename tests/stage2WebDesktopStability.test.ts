@@ -614,12 +614,12 @@ describe('BLACK STREAM v1.0.6 Stage 2 — Web & Desktop stability, quality, and 
     assert.match(watchSrc, /refreshStreamIceCredentials/);
 
     // Preservation constraints
-    assert.equal(pkg.version, '1.0.6');
+    assert.equal(pkg.version, '1.0.7');
     assert.ok(
       sidebarSrc.includes(
-        'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.5/BLACK-STREAM-Setup-1.0.5-x64.exe',
+        'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.6/BLACK-STREAM-Setup-1.0.6-x64.exe',
       ),
-      'WEB download link must remain on official v1.0.5 release',
+      'WEB download link must point to official v1.0.6 release',
     );
     assert.ok(
       fs.existsSync(path.join(ROOT, 'electron/windowsAudioWorker.cjs')),

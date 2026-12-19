@@ -763,8 +763,9 @@ export async function captureExclusiveTabScreen(
   }
 
   const rawAudioConstraints = buildRawDisplayAudioConstraints();
-  const baseVideoConstraints = {
-    frameRate: { ideal: fps },
+  const initialMaxFps = resolveCaptureConstraintMaxFps(fps);
+  const baseVideoConstraints: MediaTrackConstraints = {
+    frameRate: { ideal: fps, max: initialMaxFps },
   };
   const preferredVideoConstraints = {
     ...baseVideoConstraints,
@@ -997,6 +998,39 @@ export async function captureExclusiveTabScreen(
   };
 }
 
+/**
+ * Adds a small VSync jitter headroom to 30/60 FPS capture `max` constraints so
+ * Windows WGC / Chromium DesktopCaptureDevice does not drop alternating frames
+ * when DWM VSync intervals jitter slightly below 16.667 ms (~29-33 FPS collapse).
+ */
+export function resolveCaptureConstraintMaxFps(
+  fps: number,
+  capabilitiesMaxFps?: number | null,
+): number {
+  const safe = Math.max(15, Math.min(240, Math.round(fps || 60)));
+  // Give a small +4 FPS DWM/VSync jitter headroom to standard targets (30/60/90/120)
+  // so 59.94-60.05 Hz / 89.9-90.1 Hz / 119.88-120.1 Hz frame intervals are never dropped
+  // to half-rate (~30-32 FPS) by Chromium's DesktopCaptureDevice frame rate limiter.
+  const withHeadroom =
+    safe === 120
+      ? 124
+      : safe === 90
+        ? 94
+        : safe === 60
+          ? 64
+          : safe === 30
+            ? 34
+            : safe;
+  if (
+    typeof capabilitiesMaxFps === 'number' &&
+    Number.isFinite(capabilitiesMaxFps) &&
+    capabilitiesMaxFps > 0
+  ) {
+    return Math.min(withHeadroom, Math.round(capabilitiesMaxFps));
+  }
+  return withHeadroom;
+}
+
 export async function applyVideoCaptureConstraints(
   videoTrack: MediaStreamTrack,
   quality: StreamQuality,
@@ -1023,12 +1057,30 @@ export async function applyVideoCaptureConstraints(
     preMeta.settingsHeight > targetPreset.height;
 
   const isDesktop = isElectronDesktopEnvironment();
-  const minFpsFloor = fps >= 60 ? 30 : Math.min(24, fps);
+  // Respect reported capture device capability ceiling when known (e.g. a 60 Hz monitor or
+  // WGC capturer reporting max 60 FPS when user asked for 90/120 FPS) so applyConstraints does
+  // NOT throw OverconstrainedError and silently fall back to Chromium's 30 FPS default.
+  const effectiveTargetFps =
+    preMeta.capabilitiesMaxFps !== null &&
+    preMeta.capabilitiesMaxFps >= 30 &&
+    preMeta.capabilitiesMaxFps < fps
+      ? Math.round(preMeta.capabilitiesMaxFps)
+      : fps;
+  // On 60 Hz / 30 Hz Windows displays (59.94–60.05 Hz with DWM VSync jitter), a razor-sharp
+  // `max: 60` cap can cause Chromium's DesktopCaptureDevice / VideoCaptureImpl to discard
+  // frames arriving slightly under 16.667 ms apart, collapsing capture to ~29–33 FPS while
+  // requesting 90 FPS yields ~55–57 FPS. Providing a small VSync headroom (60 -> 64, 30 -> 34)
+  // eliminates half-rate frame drops while keeping high-refresh monitors safely bounded.
+  const effectiveMaxFps = resolveCaptureConstraintMaxFps(
+    effectiveTargetFps,
+    preMeta.capabilitiesMaxFps,
+  );
 
-  // Apply frameRate constraints on BOTH Web and Desktop, avoiding unnecessary capture-stage
-  // rescaling (`resizeMode: 'none'`) when the source fits the preset, and only capping width/height
-  // when the captured surface strictly exceeds the selected preset (e.g. 4K monitor broadcasting 1080p).
-  // A safe min frameRate floor keeps WGC/Chromium pacing active near 60/90/120 FPS with clean fallbacks.
+  // Apply frameRate constraints cleanly on BOTH Web and Desktop:
+  // - Avoid a restrictive `min: 30` constraint alongside `ideal: 90/120`: on Windows WGC /
+  //   Chromium DesktopCaptureDevice, pairing `min` with a high `ideal`/`max` can fail constraint
+  //   solving or allow the capturer to settle near the 30 FPS floor (~31-33 ms/frame).
+  // - Keep `resizeMode: 'none'` whenever the source fits the preset to avoid extra capture scaling.
   const candidateConstraints: Array<
     MediaTrackConstraints & Record<string, unknown>
   > = [
@@ -1037,12 +1089,12 @@ export async function applyVideoCaptureConstraints(
           {
             width: { max: targetPreset.width },
             height: { max: targetPreset.height },
-            frameRate: { ideal: fps, min: minFpsFloor, max: fps },
+            frameRate: { ideal: effectiveTargetFps, max: effectiveMaxFps },
           },
           {
             width: { max: targetPreset.width },
             height: { max: targetPreset.height },
-            frameRate: { ideal: fps, min: minFpsFloor },
+            frameRate: { ideal: effectiveTargetFps },
           },
           {
             width: { max: targetPreset.width },
@@ -1052,22 +1104,22 @@ export async function applyVideoCaptureConstraints(
         ]
       : [
           {
-            frameRate: { ideal: fps, min: minFpsFloor, max: fps },
+            frameRate: { ideal: effectiveTargetFps, max: effectiveMaxFps },
             resizeMode: 'none',
           },
           {
-            frameRate: { ideal: fps, max: fps },
+            frameRate: { ideal: effectiveTargetFps },
             resizeMode: 'none',
           },
         ]),
     {
-      frameRate: { ideal: fps, min: minFpsFloor },
+      frameRate: { ideal: effectiveTargetFps, max: effectiveMaxFps },
+    },
+    {
+      frameRate: { ideal: effectiveTargetFps },
     },
     {
       frameRate: { ideal: fps },
-    },
-    {
-      frameRate: { ideal: fps, max: fps },
     },
   ];
 

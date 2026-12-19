@@ -26,7 +26,7 @@ export interface MiniBlackViewportHint {
 }
 
 export interface MiniBlackSchedulerOptions {
-  /** Base target interval in ms (e.g. 22ms ≈ 45 FPS compact, 16ms ≈ 60 FPS expanded/fullscreen). */
+  /** Base target interval in ms (e.g. 33ms ≈ 30 FPS compact, 25ms ≈ 40 FPS expanded, 22ms ≈ 45 FPS fullscreen). */
   baseIntervalMs?: number;
   /** Maximum backoff interval in ms under real encode pressure. */
   maxIntervalMs?: number;
@@ -42,6 +42,12 @@ export interface MiniBlackSchedulerOptions {
   slowEncodeThresholdMs?: number;
   /** Encode duration threshold (ms) below which interval recovers toward baseIntervalMs. */
   fastEncodeThresholdMs?: number;
+  /** When true, enforces bounded receiver ACK backpressure before encoding more frames. */
+  requireAck?: boolean;
+  /** Maximum frames allowed in-flight awaiting receiver ACK (default 1; set 2 for pipelined 60 FPS). */
+  maxInFlight?: number;
+  /** Maximum ms to wait for a receiver ACK before watchdog releases backpressure (prevents deadlocks). */
+  ackTimeoutMs?: number;
   /** Optional custom monotonic clock (ms) for deterministic scheduling/testing. */
   now?: () => number;
 }
@@ -67,11 +73,18 @@ export interface MiniBlackFrameProfile {
   targetFps: number;
 }
 
+export interface MiniBlackFrameProfileOptions {
+  /** When the user is broadcasting live at the same time, cap Mini Tela GPU/IPC overhead strictly. */
+  simultaneousBroadcastActive?: boolean;
+}
+
 export interface MiniBlackSchedulerStats {
   framesSent: number;
   framesSkipped: number;
   framesSkippedDuplicate: number;
   framesSkippedInFlight: number;
+  framesSkippedAwaitingAck?: number;
+  ackTimeouts?: number;
   droppedOverload: number;
   lastEncodeMs: number;
   lastWidth: number;
@@ -84,84 +97,91 @@ export interface MiniBlackSchedulerStats {
 }
 
 /**
- * Computes crisp, high-FPS encoding parameters for each Desktop Mini Tela window mode.
- * Even in compact mode (e.g., 460×330 logical px), delivers at least 960px wide frames
- * (or actual windowWidth * DPR up to 1280px) so GPU downsampling stays razor-sharp
- * for HUD text, crosshairs, and fast game motion.
+ * Computes fluid, GPU-safe encoding parameters for each Desktop Mini Tela window mode.
+ * Does NOT artificially hide performance issues behind a low 30 FPS cap: allows real up-to-60 FPS
+ * fluidity governed strictly by 1-in-flight receiver ACK backpressure and measured encode time,
+ * preventing IPC flooding or UI freezes while maintaining crisp clarity in all window modes.
  */
 export function computeMiniBlackFrameProfile(
   windowMode: MiniBlackWindowModeLike,
   viewport?: MiniBlackViewportHint | null,
+  options?: MiniBlackFrameProfileOptions | null,
 ): MiniBlackFrameProfile {
   const scaleFactor =
     viewport && Number.isFinite(viewport.scaleFactor) && (viewport.scaleFactor ?? 0) > 0
-      ? Math.min(3, Math.max(1, viewport.scaleFactor!))
+      ? Math.min(2.5, Math.max(1, viewport.scaleFactor!))
       : 1;
   const physicalViewportWidth =
     viewport && Number.isFinite(viewport.width) && (viewport.width ?? 0) > 0
       ? Math.round(viewport.width! * scaleFactor)
       : 0;
+  const simultaneous = Boolean(options?.simultaneousBroadcastActive);
 
   if (windowMode === 'fullscreen') {
-    const dynamicMaxW =
-      physicalViewportWidth > 0
-        ? Math.max(1920, Math.min(2560, physicalViewportWidth))
-        : 1920;
+    const dynamicMaxW = simultaneous
+      ? 1280
+      : physicalViewportWidth > 0
+        ? Math.max(1280, Math.min(1920, physicalViewportWidth))
+        : 1600;
     return {
       windowMode: 'fullscreen',
       maxWidth: dynamicMaxW,
-      minHeight: 720,
-      quality: 0.92,
-      baseIntervalMs: 16, // 60 FPS target
-      maxIntervalMs: 36, // ~28 FPS worst-case floor
+      minHeight: simultaneous ? 540 : 720,
+      quality: simultaneous ? 0.8 : 0.85,
+      baseIntervalMs: simultaneous ? 22 : 16, // 45 FPS while broadcasting, full 60 FPS standalone
+      maxIntervalMs: 55,
       mimeType: 'image/jpeg',
-      targetFps: 60,
+      targetFps: simultaneous ? 45 : 60,
     };
   }
   if (windowMode === 'expanded') {
-    const dynamicMaxW =
-      physicalViewportWidth > 0
-        ? Math.max(1280, Math.min(1600, physicalViewportWidth))
+    const dynamicMaxW = simultaneous
+      ? 960
+      : physicalViewportWidth > 0
+        ? Math.max(960, Math.min(1440, physicalViewportWidth))
         : 1280;
     return {
       windowMode: 'expanded',
       maxWidth: dynamicMaxW,
-      minHeight: 540,
-      quality: 0.9,
-      baseIntervalMs: 16, // 60 FPS target
-      maxIntervalMs: 42, // ~24 FPS worst-case floor
+      minHeight: 480,
+      quality: simultaneous ? 0.78 : 0.82,
+      baseIntervalMs: simultaneous ? 22 : 16, // 45 FPS while broadcasting, full 60 FPS standalone
+      maxIntervalMs: 55,
       mimeType: 'image/jpeg',
-      targetFps: 60,
+      targetFps: simultaneous ? 45 : 60,
     };
   }
 
-  // Compact mode (v1.0.6): crisp HD-class output at full 60 FPS pacing so small/cornered
-  // Mini Tela windows stay just as fluid as expanded/fullscreen (eliminates 1 FPS stall).
-  const dynamicMaxW =
-    physicalViewportWidth > 0
-      ? Math.max(960, Math.min(1280, Math.round(physicalViewportWidth * 1.25)))
-      : 960;
+  // Compact mode: crisp HD-friendly preview at true fluid up-to-60 FPS governed by ACK backpressure.
+  const dynamicMaxW = simultaneous
+    ? 720
+    : physicalViewportWidth > 0
+      ? Math.max(720, Math.min(960, physicalViewportWidth))
+      : 800;
   return {
     windowMode: 'compact',
     maxWidth: dynamicMaxW,
     minHeight: 360,
-    quality: 0.88,
-    baseIntervalMs: 16, // 60 FPS target even when small/compact
-    maxIntervalMs: 36, // ~28 FPS worst-case floor
+    quality: simultaneous ? 0.78 : 0.8,
+    baseIntervalMs: simultaneous ? 22 : 16, // 45 FPS while broadcasting, full 60 FPS standalone
+    maxIntervalMs: 55,
     mimeType: 'image/jpeg',
-    targetFps: 60,
+    targetFps: simultaneous ? 45 : 60,
   };
 }
 
 export const DEFAULT_MINI_BLACK_FRAME_OPTIONS: Required<Omit<MiniBlackSchedulerOptions, 'now'>> = {
   baseIntervalMs: 16,
-  maxIntervalMs: 36,
-  maxWidth: 960,
+  maxIntervalMs: 55,
+  maxWidth: 800,
   minHeight: 360,
-  quality: 0.88,
+  quality: 0.8,
   mimeType: 'image/jpeg',
-  slowEncodeThresholdMs: 18,
-  fastEncodeThresholdMs: 9,
+  slowEncodeThresholdMs: 26,
+  fastEncodeThresholdMs: 12,
+  requireAck: false,
+  maxInFlight: 1,
+  ackTimeoutMs: 600,
 };
 
 export function computeMiniBlackFrameSize(
@@ -206,6 +226,9 @@ export class MiniBlackFrameScheduler<TFrame = string> {
   private opts: Required<Omit<MiniBlackSchedulerOptions, 'now'>>;
   private readonly defaultNowFn: () => number;
   private inFlight = false;
+  private awaitingAck = false;
+  private awaitingAckSince = 0;
+  private inFlightAcks: Array<{ seq: number; sentAt: number }> = [];
   private disposed = false;
   private currentIntervalMs: number;
   private lastVideoTime: number | null = null;
@@ -215,6 +238,8 @@ export class MiniBlackFrameScheduler<TFrame = string> {
   private framesSkipped = 0;
   private framesSkippedDuplicate = 0;
   private framesSkippedInFlight = 0;
+  private framesSkippedAwaitingAck = 0;
+  private ackTimeouts = 0;
   private droppedOverload = 0;
   private lastEncodeMs = 0;
   private lastWidth = 0;
@@ -228,18 +253,77 @@ export class MiniBlackFrameScheduler<TFrame = string> {
   constructor(options: MiniBlackSchedulerOptions = {}) {
     const { now, ...rest } = options;
     this.opts = { ...DEFAULT_MINI_BLACK_FRAME_OPTIONS, ...rest };
+    this.opts.maxInFlight = Math.max(1, Math.min(3, Math.round(this.opts.maxInFlight || 1)));
     this.defaultNowFn = now ?? (() => performance.now());
     this.currentIntervalMs = this.opts.baseIntervalMs;
   }
 
   updateOptions(patch: Partial<Omit<MiniBlackSchedulerOptions, 'now'>>): void {
     this.opts = { ...this.opts, ...patch };
+    this.opts.maxInFlight = Math.max(1, Math.min(3, Math.round(this.opts.maxInFlight || 1)));
     if (this.currentIntervalMs < this.opts.baseIntervalMs) {
       this.currentIntervalMs = this.opts.baseIntervalMs;
     }
     if (this.currentIntervalMs > this.opts.maxIntervalMs) {
       this.currentIntervalMs = this.opts.maxIntervalMs;
     }
+  }
+
+  private pruneExpiredAcks(currentNow: number): void {
+    if (!this.opts.requireAck || this.inFlightAcks.length === 0) return;
+    let expired = 0;
+    while (
+      this.inFlightAcks.length > 0 &&
+      currentNow - this.inFlightAcks[0].sentAt >= this.opts.ackTimeoutMs
+    ) {
+      this.inFlightAcks.shift();
+      expired += 1;
+    }
+    if (expired > 0) {
+      this.ackTimeouts += expired;
+    }
+    this.awaitingAck = this.inFlightAcks.length >= this.opts.maxInFlight;
+    this.awaitingAckSince = this.inFlightAcks[0]?.sentAt ?? 0;
+  }
+
+  ackFrame(sequence?: number): void {
+    if (typeof sequence === 'number') {
+      const beforeLen = this.inFlightAcks.length;
+      // Purge the acknowledged sequence AND any older superseded sequences
+      // so a skipped intermediate packet never wedges an in-flight slot for 600ms.
+      this.inFlightAcks = this.inFlightAcks.filter((item) => item.seq > sequence);
+      if (this.inFlightAcks.length === beforeLen && this.inFlightAcks.length > 0) {
+        this.inFlightAcks.shift();
+      }
+    } else if (this.inFlightAcks.length > 0) {
+      this.inFlightAcks.shift();
+    }
+    this.awaitingAck = this.inFlightAcks.length >= this.opts.maxInFlight;
+    this.awaitingAckSince = this.inFlightAcks[0]?.sentAt ?? 0;
+  }
+
+  isAwaitingAck(now?: number): boolean {
+    if (!this.opts.requireAck) return false;
+    const currentNow = now ?? this.defaultNowFn();
+    this.pruneExpiredAcks(currentNow);
+    return this.inFlightAcks.length >= this.opts.maxInFlight;
+  }
+
+  getLastSentAt(): number {
+    return this.lastSentAt;
+  }
+
+  resetDeliveryState(): void {
+    this.awaitingAck = false;
+    this.awaitingAckSince = 0;
+    this.inFlightAcks = [];
+    this.lastVideoTime = null;
+    this.lastPresentedFrames = null;
+    this.lastSentAt = 0;
+    this.fpsWindowStart = 0;
+    this.fpsWindowFrames = 0;
+    this.deliveredFps = 0;
+    this.currentIntervalMs = this.opts.baseIntervalMs;
   }
 
   getCurrentIntervalMs(): number {
@@ -268,6 +352,8 @@ export class MiniBlackFrameScheduler<TFrame = string> {
       framesSkipped: this.framesSkipped,
       framesSkippedDuplicate: this.framesSkippedDuplicate,
       framesSkippedInFlight: this.framesSkippedInFlight,
+      framesSkippedAwaitingAck: this.framesSkippedAwaitingAck,
+      ackTimeouts: this.ackTimeouts,
       droppedOverload: this.droppedOverload,
       lastEncodeMs: Math.round(this.lastEncodeMs * 10) / 10,
       lastWidth: this.lastWidth,
@@ -282,6 +368,8 @@ export class MiniBlackFrameScheduler<TFrame = string> {
 
   dispose(): void {
     this.disposed = true;
+    this.awaitingAck = false;
+    this.awaitingAckSince = 0;
   }
 
   async tick(params: {
@@ -332,6 +420,27 @@ export class MiniBlackFrameScheduler<TFrame = string> {
     const nowFn = params.nowFn ?? this.defaultNowFn;
     const now = params.now ?? nowFn();
 
+    // Bounded receiver ACK backpressure (with ackTimeoutMs watchdog recovery).
+    if (this.opts.requireAck) {
+      this.pruneExpiredAcks(now);
+      if (this.inFlightAcks.length >= this.opts.maxInFlight) {
+        this.framesSkipped += 1;
+        this.framesSkippedAwaitingAck += 1;
+        return false;
+      }
+    }
+
+    // When ACK-gated pacing is active (live Electron Mini Tela), enforce currentIntervalMs
+    // so 60-144Hz rVFC callbacks never bypass our GPU-safe target frame budget.
+    if (
+      this.opts.requireAck &&
+      this.lastSentAt > 0 &&
+      now - this.lastSentAt < this.currentIntervalMs * 0.85
+    ) {
+      this.framesSkipped += 1;
+      return false;
+    }
+
     if (localPaused || !video || video.readyState < 2) {
       this.framesSkipped += 1;
       return false;
@@ -352,7 +461,7 @@ export class MiniBlackFrameScheduler<TFrame = string> {
     // 1. If requestVideoFrameCallback reports a newer presentedFrames count, NEVER skip.
     // 2. On live WebRTC streams when mainWindow is hidden/occluded, video.currentTime can stop
     //    advancing even though decoded WebRTC frames keep arriving — cap duplicate hold to
-    //    currentIntervalMs (never 500ms!) so Mini Tela NEVER collapses to 1–2 FPS.
+    //    currentIntervalMs so Mini Tela NEVER collapses to 1–2 FPS.
     const hasFreshPresentedFrame =
       typeof presentedFrames === 'number' &&
       Number.isFinite(presentedFrames) &&
@@ -363,7 +472,7 @@ export class MiniBlackFrameScheduler<TFrame = string> {
         ? video.currentTime
         : null;
     const duplicateRefreshLimitMs = liveStream
-      ? Math.max(16, Math.min(33, this.currentIntervalMs))
+      ? Math.max(20, Math.min(45, this.currentIntervalMs))
       : 500;
 
     if (
@@ -394,7 +503,7 @@ export class MiniBlackFrameScheduler<TFrame = string> {
         return false;
       }
 
-      // Gentle adaptive pacing: back off +30ms under genuine encode pressure (capped at maxIntervalMs)
+      // Adaptive pacing: back off +30ms under genuine encode pressure (>26ms, capped at maxIntervalMs)
       // and recover -10ms promptly toward baseIntervalMs once headroom returns.
       if (elapsed > this.opts.slowEncodeThresholdMs) {
         this.currentIntervalMs = Math.min(
@@ -420,6 +529,11 @@ export class MiniBlackFrameScheduler<TFrame = string> {
         this.lastHeight = size.height;
         this.sourceWidth = video.videoWidth;
         this.sourceHeight = video.videoHeight;
+        if (this.opts.requireAck) {
+          this.inFlightAcks.push({ seq: this.framesSent, sentAt: sentNow });
+          this.awaitingAck = this.inFlightAcks.length >= this.opts.maxInFlight;
+          this.awaitingAckSince = this.inFlightAcks[0]?.sentAt ?? sentNow;
+        }
 
         if (this.fpsWindowStart === 0) {
           this.fpsWindowStart = sentNow;

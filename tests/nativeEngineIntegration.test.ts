@@ -207,13 +207,19 @@ test('Native Engine Integration: binary PCM audio pipe framing, mute/volume scal
       },
     });
 
-    // Must default OFF
+    // Must default ON in 1.0.7 as the official Desktop engine (with instant reversible fallback)
+    assert.equal(controller.getStatus().enabled, true);
+    assert.equal(controller.getStatus().defaultEnabled, true);
+    assert.equal(controller.getStatus().officialEngine, 'black-engine-native');
+
+    // Explicit fallback to Chromium/WebRTC cleanly blocks native startup without spawning
+    await controller.setEnabled(false);
     assert.equal(controller.getStatus().enabled, false);
     const blocked = await controller.startSession({ allowCustomBackendForTest: true });
     assert.equal(blocked.ok, false);
     assert.equal(blocked.fallbackToChromium, true);
 
-    // Enable opt-in & start
+    // Re-enable official engine & start
     await controller.setEnabled(true, 'dxgi');
     const started = await controller.startSession({
       allowCustomBackendForTest: true,

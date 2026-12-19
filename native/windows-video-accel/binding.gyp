@@ -2,8 +2,6 @@
   "targets": [
     {
       "target_name": "blackstream_video_accel",
-      "cflags!": ["-fno-exceptions"],
-      "cflags_cc!": ["-fno-exceptions"],
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")"
       ],
@@ -31,11 +29,23 @@
             "msvs_settings": {
               "VCCLCompilerTool": {
                 "ExceptionHandling": 1,
-                "AdditionalOptions": ["/std:c++17", "/utf-8", "/EHsc"]
+                "LanguageStandard": "stdcpp17",
+                "AdditionalOptions!": [
+                  "-flto=thin",
+                  "-flto",
+                  "-fprofile-use",
+                  "/std:c++20",
+                  "/std:c++latest",
+                  "/EHsc"
+                ],
+                "AdditionalOptions": ["/utf-8"]
               }
             }
           },
           {
+            "cflags!": ["-fno-exceptions"],
+            "cflags_cc!": ["-fno-exceptions"],
+            "cflags_cc": ["-std=c++17"],
             "sources": ["src/stub_non_windows.cpp"]
           }
         ]

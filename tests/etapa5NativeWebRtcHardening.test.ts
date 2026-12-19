@@ -466,7 +466,7 @@ test('Etapa 5: Chrome/YouTube analyzer, 28-metric honest diagnostics, Web/Mobile
   // Strict preservation: version 1.0.6, appId intact, zero unauthorized external deps added, Web bundle isolated
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const builderYml = fs.readFileSync(path.join(REPO_ROOT, 'electron-builder.yml'), 'utf8');
-  assert.equal(pkg.version, '1.0.6');
+  assert.equal(pkg.version, '1.0.7');
   assert.ok(/appId:\s*com\.blackstream\.desktop/.test(builderYml));
   assert.equal(Boolean(pkg.dependencies?.['node-datachannel']), false);
   assert.equal(Boolean(pkg.devDependencies?.['node-datachannel']), false);
@@ -840,7 +840,8 @@ test('Etapa 5 libdatachannel real: CMakeLists, C++17 WebRTC helper, dependency m
     { event: 'local_sdp', peerId: 'viewer-1', type: 'offer', sdp: 'v=0\r\n' },
   );
   assert.equal(offerEnv.kind, 'offer');
-  assert.equal(offerEnv.fromRole, 'broadcaster');
+  assert.equal(offerEnv.fromRole, 'host');
+  assert.equal(offerEnv.fromPublishing, true);
   assert.equal(offerEnv.toPeerId, 'viewer-1');
   assert.equal(offerEnv.sdp.sdp, 'v=0\r\n');
 
@@ -1195,7 +1196,8 @@ test('Etapa 5 Correção Consolidada WebRTC Real: D3D11 DEFAULT synthetic textur
       platform: 'linux',
     });
     const initStatus = ctrl.getStatus();
-    assert.equal(initStatus.enabled, false, 'Experimental native engine MUST be OFF by default');
+    assert.equal(initStatus.enabled, true, 'Official BLACK ENGINE Native MUST be enabled by default in 1.0.7');
+    assert.equal(initStatus.defaultEnabled, true);
     assert.equal(initStatus.running, false);
     assert.equal(initStatus.fallbackEngine, 'chromium-webrtc');
     assert.ok(
@@ -1203,7 +1205,8 @@ test('Etapa 5 Correção Consolidada WebRTC Real: D3D11 DEFAULT synthetic textur
       `Unexpected audioMode: ${initStatus.audioMode}`,
     );
 
-    // Starting when disabled cleanly returns fallbackToChromium without spawning anything
+    // Explicit disable cleanly returns fallbackToChromium without spawning anything
+    await ctrl.setEnabled(false);
     const startOff = await ctrl.startSession({ roomName: 'r1' });
     assert.equal(startOff.ok, false);
     assert.equal(startOff.fallbackToChromium, true);
@@ -1218,8 +1221,9 @@ test('Etapa 5 Correção Consolidada WebRTC Real: D3D11 DEFAULT synthetic textur
   } finally {
     fs.rmSync(ctrlDir, { recursive: true, force: true });
   }
-  assert.ok(panelSrc.includes('BLACK ENGINE NATIVE (Experimental — libdatachannel H.264)'));
-  assert.ok(panelSrc.includes('Reverter para Chromium/WebRTC'));
+  assert.ok(panelSrc.includes('BLACK ENGINE NATIVE (Oficial · Pronto)'));
+  assert.ok(panelSrc.includes('Verificando BLACK ENGINE NATIVE...'));
+  assert.ok(panelSrc.includes('Chromium/WebRTC'));
 
   // 10. Web & Mobile Web compatibility helper (browser-only, zero Electron/Node imports)
   const webCompatSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'lib', 'nativeEngineWebCompat.ts'), 'utf8');

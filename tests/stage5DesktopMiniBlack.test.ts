@@ -694,10 +694,11 @@ test('Stage 5 [10]: Watching a friend inside Mini Black while broadcasting keeps
   assert.equal(afterStopWatch.publish.roomName, 'bs-me');
   assert.equal(afterStopWatch.visibleSurface, 'broadcast');
 
-  // App.tsx keeps hidden Watch pane off-screen (never display:none) when Mini Black is active
+  // App.tsx keeps hidden Watch pane inside viewport bounds (never display:none or -left-[9999px] culled)
   const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
   assert.ok(appSource.includes('keepWatchOffscreenForMiniBlack'));
-  assert.ok(appSource.includes('-left-[9999px]'));
+  assert.ok(appSource.includes('opacity-[0.004]'));
+  assert.ok(appSource.includes('-z-50'));
 });
 
 // ── 11. Preservação integral da Etapa 4 (transmissões simultâneas) ────────────

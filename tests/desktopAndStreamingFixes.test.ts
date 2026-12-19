@@ -755,7 +755,7 @@ test('Structural verification: Electron shell preserves auto-updater, exposes Tr
   const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
     version: string;
   };
-  assert.equal(pkg.version, '1.0.6', 'App version must be 1.0.6');
+  assert.equal(pkg.version, '1.0.7', 'App dev version must be 1.0.7');
 
   const mainSrc = fs.readFileSync(path.resolve('electron/main.cjs'), 'utf8');
   assert.ok(mainSrc.includes('new Tray('), 'electron/main.cjs must instantiate real Electron Tray');

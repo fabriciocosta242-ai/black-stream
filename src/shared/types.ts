@@ -112,6 +112,8 @@ export interface BlackBoostTelemetry {
     | 'congestion';
   bottleneck: OriginBottleneck;
   statusLabel: string;
+  transport?: 'livekit' | 'p2p' | 'native';
+  advisoryWarning?: string | null;
 }
 
 export interface VideoRecoveryEvent {

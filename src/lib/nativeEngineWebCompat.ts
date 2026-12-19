@@ -76,12 +76,38 @@ export function normalizeNativeIceCandidateForBrowser(
   const candStr = typeof raw.candidate === 'string' ? raw.candidate.trim() : '';
   const cleaned = candStr.startsWith('a=') ? candStr.slice(2).trim() : candStr;
   if (!cleaned) return null;
-  return {
+
+  const hasExplicitMid = typeof raw.sdpMid === 'string' && raw.sdpMid.trim().length > 0;
+  const hasExplicitMLine =
+    typeof raw.sdpMLineIndex === 'number' &&
+    Number.isInteger(raw.sdpMLineIndex) &&
+    raw.sdpMLineIndex >= 0;
+
+  let resolvedMid: string | undefined = hasExplicitMid ? raw.sdpMid!.trim() : undefined;
+  let resolvedMLine: number | undefined = hasExplicitMLine ? raw.sdpMLineIndex! : undefined;
+
+  if (resolvedMid !== undefined && resolvedMLine === undefined) {
+    if (/^\d+$/.test(resolvedMid)) {
+      resolvedMLine = Number.parseInt(resolvedMid, 10);
+    }
+  } else if (resolvedMid === undefined && resolvedMLine === undefined) {
+    resolvedMid = '0';
+    resolvedMLine = 0;
+  }
+
+  const out: RTCIceCandidateInit = {
     candidate: cleaned,
-    sdpMid: raw.sdpMid ?? '0',
-    sdpMLineIndex: typeof raw.sdpMLineIndex === 'number' ? raw.sdpMLineIndex : 0,
-    usernameFragment: raw.usernameFragment,
   };
+  if (resolvedMid !== undefined) {
+    out.sdpMid = resolvedMid;
+  }
+  if (resolvedMLine !== undefined) {
+    out.sdpMLineIndex = resolvedMLine;
+  }
+  if (raw.usernameFragment !== undefined) {
+    out.usernameFragment = raw.usernameFragment;
+  }
+  return out;
 }
 
 /**

@@ -109,10 +109,12 @@ import {
 import {
   closePublishSession,
   closeWatchSession,
+  consumeBroadcastStartRequest,
   createInitialSimultaneousState,
   leavePublishWorkspace,
   openPublishWorkspace,
   openWatchSession,
+  resolveAuthSignedOutAction,
   setSimultaneousLayoutMode,
   shouldKeepLiveStreamsSubscriptionActive,
   showShellSurface,
@@ -128,6 +130,8 @@ import {
   useLiveStreams,
 } from './lib/streamDirectory';
 import {
+  ensureFreshSupabaseSession,
+  getSupabaseClient,
   hasStoredSupabaseSessionHint,
   isSupabaseKeepSignedIn,
   startSupabaseSessionKeepAlive,
@@ -776,6 +780,10 @@ function MainBlackStreamApp() {
     desktopMiniBlackOpenRef.current = false;
     setDesktopMiniBlackOpen(false);
     setDesktopMiniBlackNotice(null);
+    window.blackStreamDesktop?.toggleElectronMiniBlack?.({
+      active: false,
+      title: '',
+    });
     const current = simultaneousStateRef.current;
     if (current.watch) {
       const next = setSimultaneousLayoutMode(
@@ -784,6 +792,8 @@ function MainBlackStreamApp() {
       );
       simultaneousStateRef.current = next;
       setSimultaneousState(next);
+    } else if (!current.publish.mounted) {
+      setActiveShellTab('streams');
     }
     try {
       window.focus();
@@ -878,6 +888,12 @@ function MainBlackStreamApp() {
     processHint?: string | null;
     shareAudio?: boolean;
   } | null>(null);
+  // Acknowledge at the persistent parent; an old nonce must not clear a newer command.
+  const handleExternalBroadcastStartConsumed = useCallback((nonce: number) => {
+    setPendingBroadcastRequest((prev) =>
+      consumeBroadcastStartRequest(prev, nonce) === null ? null : prev,
+    );
+  }, []);
   const broadcastRequestSeqRef = useRef(0);
   const watchHandlersRef = useRef<Partial<Record<ShortcutActionId, () => void>>>(
     {},
@@ -896,6 +912,7 @@ function MainBlackStreamApp() {
   const pendingPrefsPayloadRef = useRef<UserPreferences | null>(null);
   const userRef = useRef<PublicUser | null>(user);
   userRef.current = user;
+  const explicitLogoutInFlightRef = useRef(false);
   const lastAppliedDocStyleSigRef = useRef<string>('');
 
   const showToast = useCallback((msg: string) => {
@@ -1249,39 +1266,87 @@ function MainBlackStreamApp() {
       onSignedOut: () => {
         if (!active) return;
         const previousId = userRef.current?.id ?? null;
-        if (previousId) {
-          const transitioned = transitionAccountSessions(
-            simultaneousStateRef.current,
-            previousId,
-            null,
-          );
-          if (transitioned.terminatedPublish) {
-            isBroadcastLiveRef.current = false;
-            setIsBroadcastLive(false);
-            window.blackStreamDesktop?.setDesktopLiveState?.(false);
+
+        const finalizeSignedOut = () => {
+          if (!active) return;
+          if (previousId) {
+            const transitioned = transitionAccountSessions(
+              simultaneousStateRef.current,
+              previousId,
+              null,
+            );
+            if (transitioned.terminatedPublish) {
+              isBroadcastLiveRef.current = false;
+              setIsBroadcastLive(false);
+              window.blackStreamDesktop?.setDesktopLiveState?.(false);
+            }
+            if (transitioned.terminatedPublish || transitioned.terminatedWatch) {
+              simultaneousStateRef.current = transitioned.state;
+              setSimultaneousState(transitioned.state);
+              setRoute({ view: 'home' });
+              setActiveShellTab('home');
+            }
           }
-          if (transitioned.terminatedPublish || transitioned.terminatedWatch) {
-            simultaneousStateRef.current = transitioned.state;
-            setSimultaneousState(transitioned.state);
-            setRoute({ view: 'home' });
-            setActiveShellTab('home');
-          }
+          void clearSupabaseBackendSession();
+          clearAccountThemeCache();
+          clearSignedUrlCache();
+          setIsVerifiedAdmin(false);
+          setUser(null);
+          setNotifications([]);
+          setUnreadNotificationsCount(0);
+          setFriendsForNotifications([]);
+          setPresenceUpdates({});
+          setAccountSectionRequest(null);
+          const guestPrefs = loadGuestPreferences();
+          preferencesRef.current = guestPrefs;
+          setPreferences(guestPrefs);
+          setSyncStatus('idle');
+          setSyncError(null);
+        };
+
+        const hasActiveMediaSession =
+          simultaneousStateRef.current.publish.isLive ||
+          simultaneousStateRef.current.publish.mounted ||
+          Boolean(simultaneousStateRef.current.watch);
+
+        // Guard against spurious SIGNED_OUT emitted during focus/visibility/multi-window
+        // token refresh races (e.g., clicking outside BLACK STREAM or Alt+Tab while watching).
+        if (!explicitLogoutInFlightRef.current && previousId && hasActiveMediaSession) {
+          void (async () => {
+            let verifiedUserId: string | null = null;
+            try {
+              const client = getSupabaseClient();
+              const sessionRes = await client?.auth.getSession();
+              verifiedUserId = sessionRes?.data?.session?.user?.id ?? null;
+              if (!verifiedUserId) {
+                const refreshed = await ensureFreshSupabaseSession(client, {
+                  forceRefresh: false,
+                });
+                verifiedUserId = refreshed?.user?.id ?? null;
+              }
+            } catch {
+              verifiedUserId = null;
+            }
+            if (!active) return;
+            const decision = resolveAuthSignedOutAction({
+              state: simultaneousStateRef.current,
+              previousUserId: previousId,
+              explicitLogout: explicitLogoutInFlightRef.current,
+              verifiedSessionUserId: verifiedUserId,
+              hasStoredSessionHint: hasStoredSupabaseSessionHint(),
+            });
+            if (decision.action === 'preserve-active-session') {
+              void syncSupabaseBackendSession(undefined, { forceRefresh: false }).catch(
+                () => false,
+              );
+              return;
+            }
+            finalizeSignedOut();
+          })();
+          return;
         }
-        void clearSupabaseBackendSession();
-        clearAccountThemeCache();
-        clearSignedUrlCache();
-        setIsVerifiedAdmin(false);
-        setUser(null);
-        setNotifications([]);
-        setUnreadNotificationsCount(0);
-        setFriendsForNotifications([]);
-        setPresenceUpdates({});
-        setAccountSectionRequest(null);
-        const guestPrefs = loadGuestPreferences();
-        preferencesRef.current = guestPrefs;
-        setPreferences(guestPrefs);
-        setSyncStatus('idle');
-        setSyncError(null);
+
+        finalizeSignedOut();
       },
       onTokenRefreshed: () => {
         if (!active) return;
@@ -2211,7 +2276,8 @@ function MainBlackStreamApp() {
         return;
       }
 
-      // Desktop-only: Mini Tela (F9) independent friends watch window
+      // Desktop-only: Mini Tela (F9) — prefers zero-re-encode Desktop PiP while watching a live stream,
+      // and opens the Electron Mini Tela friends launcher when no watch session is active.
       if (actionId === 'miniBlackToggle') {
         if (!getPlatformCapabilities().supportsMiniBlack) {
           return;
@@ -2221,10 +2287,10 @@ function MainBlackStreamApp() {
           return;
         }
         lastDesktopWindowShortcutAtRef.current.miniBlackToggle = now;
-        if (window.blackStreamDesktop?.toggleElectronMiniBlack) {
+        if (currentSim.watch && watchHandlersRef.current.miniBlackToggle) {
+          watchHandlersRef.current.miniBlackToggle();
+        } else if (window.blackStreamDesktop?.toggleElectronMiniBlack) {
           handleToggleDesktopMiniBlack();
-        } else if (currentSim.watch) {
-          watchHandlersRef.current.miniBlackToggle?.();
         }
         return;
       }
@@ -2457,7 +2523,7 @@ function MainBlackStreamApp() {
       quality: desktopOverlayQuality,
       supportedQualities: ['480p', '720p', '1080p', '1440p', '2160p'],
       fps: desktopOverlayFps,
-      supportedFps: [30, 60, 90, 120],
+      supportedFps: [30, 60, 90],
       manualBitrateMbps: desktopOverlayManualBitrateMbps,
       autoBitrateBps: getBitrateForPreset(
         desktopOverlayQuality,
@@ -2590,18 +2656,19 @@ function MainBlackStreamApp() {
         }
       } else if (cmd.type === 'set-fps') {
         const rawFps = Number(cmd.payload);
-        if (
-          rawFps === 30 ||
-          rawFps === 60 ||
-          rawFps === 90 ||
-          rawFps === 120
-        ) {
-          setDesktopOverlayFps(rawFps);
+        const sanitizedFps: StreamFps | null =
+          rawFps === 30 || rawFps === 60 || rawFps === 90
+            ? rawFps
+            : rawFps === 120
+              ? 90
+              : null;
+        if (sanitizedFps) {
+          setDesktopOverlayFps(sanitizedFps);
           if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
             const currentProf = loadDesktopPerformanceProfile();
             saveDesktopPerformanceProfile({
               ...currentProf,
-              fps: rawFps,
+              fps: sanitizedFps,
             });
           }
         }
@@ -2761,18 +2828,19 @@ function MainBlackStreamApp() {
         }
       } else if (cmd.type === 'broadcast-set-fps') {
         const rawFps = Number(cmd.payload);
-        if (
-          rawFps === 30 ||
-          rawFps === 60 ||
-          rawFps === 90 ||
-          rawFps === 120
-        ) {
-          setDesktopOverlayFps(rawFps);
+        const sanitizedFps: StreamFps | null =
+          rawFps === 30 || rawFps === 60 || rawFps === 90
+            ? rawFps
+            : rawFps === 120
+              ? 90
+              : null;
+        if (sanitizedFps) {
+          setDesktopOverlayFps(sanitizedFps);
           if (getPlatformCapabilities().supportsDesktopPerformanceEngine) {
             const currentProf = loadDesktopPerformanceProfile();
             saveDesktopPerformanceProfile({
               ...currentProf,
-              fps: rawFps,
+              fps: sanitizedFps,
             });
           }
         }
@@ -2931,7 +2999,7 @@ function MainBlackStreamApp() {
             quality: desktopOverlayQuality,
             supportedQualities: ['480p', '720p', '1080p', '1440p', '2160p'],
             fps: desktopOverlayFps,
-            supportedFps: [30, 60, 90, 120],
+            supportedFps: [30, 60, 90],
             manualBitrateMbps: desktopOverlayManualBitrateMbps,
             autoBitrateBps: getBitrateForPreset(
               desktopOverlayQuality,
@@ -2952,12 +3020,9 @@ function MainBlackStreamApp() {
               : '',
           };
 
-    const resolvedMiniTab: MiniBlackActiveTab =
-      desktopMiniBlackTab === 'broadcast'
-        ? 'broadcast'
-        : watchSession
-          ? desktopMiniBlackTab
-          : 'watch';
+    // Honor explicit user tab selection ('player' | 'watch' | 'broadcast') so clicking
+    // Player without an active stream never flickers and snaps back to Assistir.
+    const resolvedMiniTab: MiniBlackActiveTab = desktopMiniBlackTab;
 
     bridge.toggleElectronMiniBlack({
       active: true,
@@ -3195,34 +3260,39 @@ function MainBlackStreamApp() {
   }
 
   async function handleLogout() {
-    const prevUserId = userRef.current?.id ?? null;
-    // Tear down active broadcast & watch sessions BEFORE revoking backend auth session
-    // so /end and /leave cleanups execute cleanly for the outgoing account.
-    if (prevUserId) {
-      teardownSessionsForAccountChange(prevUserId, null);
-    }
-    setIsVerifiedAdmin(false);
+    explicitLogoutInFlightRef.current = true;
     try {
-      await logoutAccount();
-    } catch (err) {
-      console.error('[BLACK STREAM] Erro ao encerrar sessão no servidor:', err);
+      const prevUserId = userRef.current?.id ?? null;
+      // Tear down active broadcast & watch sessions BEFORE revoking backend auth session
+      // so /end and /leave cleanups execute cleanly for the outgoing account.
+      if (prevUserId) {
+        teardownSessionsForAccountChange(prevUserId, null);
+      }
+      setIsVerifiedAdmin(false);
+      try {
+        await logoutAccount();
+      } catch (err) {
+        console.error('[BLACK STREAM] Erro ao encerrar sessão no servidor:', err);
+      }
+      clearPendingAccountSyncState(prevUserId ?? undefined);
+      clearAccountThemeCache();
+      clearSignedUrlCache();
+      setUser(null);
+      setNotifications([]);
+      setUnreadNotificationsCount(0);
+      setFriendsForNotifications([]);
+      setPresenceUpdates({});
+      setAccountSectionRequest(null);
+      setActiveShellTab('home');
+      setRoute({ view: 'home' });
+      const guestPrefs = loadGuestPreferences();
+      preferencesRef.current = guestPrefs;
+      setPreferences(guestPrefs);
+      setSyncStatus('idle');
+      setSyncError(null);
+    } finally {
+      explicitLogoutInFlightRef.current = false;
     }
-    clearPendingAccountSyncState(prevUserId ?? undefined);
-    clearAccountThemeCache();
-    clearSignedUrlCache();
-    setUser(null);
-    setNotifications([]);
-    setUnreadNotificationsCount(0);
-    setFriendsForNotifications([]);
-    setPresenceUpdates({});
-    setAccountSectionRequest(null);
-    setActiveShellTab('home');
-    setRoute({ view: 'home' });
-    const guestPrefs = loadGuestPreferences();
-    preferencesRef.current = guestPrefs;
-    setPreferences(guestPrefs);
-    setSyncStatus('idle');
-    setSyncError(null);
   }
 
   function handleUserUpdated(updated: PublicUser) {
@@ -3368,7 +3438,10 @@ function MainBlackStreamApp() {
     [navigateTo],
   );
   const handleOpenBroadcast = useCallback(
-    () => navigateTo({ view: 'broadcast' }),
+    () => {
+      setPendingBroadcastRequest(null);
+      navigateTo({ view: 'broadcast' });
+    },
     [navigateTo],
   );
   const handleOpenAccount = useCallback(
@@ -3778,7 +3851,7 @@ function MainBlackStreamApp() {
           className={
             showShellSurfaceNow
               ? keepWatchOffscreenForMiniBlack
-                ? 'fixed -left-[9999px] top-0 w-[1280px] h-[720px] opacity-0 pointer-events-none overflow-hidden'
+                ? 'fixed left-0 top-0 w-[320px] h-[180px] opacity-[0.004] pointer-events-none -z-50 overflow-hidden'
                 : 'hidden'
               : `relative z-10 flex-1 ${
                   isSplitViewVisible
@@ -3811,6 +3884,7 @@ function MainBlackStreamApp() {
                   userName={user?.name}
                   initialBroadcastMode={desktopOverlayMode}
                   externalStartRequest={pendingBroadcastRequest}
+                  onExternalStartRequestConsumed={handleExternalBroadcastStartConsumed}
                   compactMode={isSplitViewVisible}
                   hasActiveWatchSession={hasWatchActive}
                   activeWatchRoomName={simultaneousState.watch?.roomName ?? null}
@@ -3845,7 +3919,7 @@ function MainBlackStreamApp() {
                     ? 'min-w-0 min-h-0 overflow-y-auto'
                     : 'flex-1 min-w-0'
                   : keepWatchOffscreenForMiniBlack
-                    ? 'fixed -left-[9999px] top-0 w-[1280px] h-[720px] opacity-0 pointer-events-none overflow-hidden'
+                    ? 'fixed left-0 top-0 w-[320px] h-[180px] opacity-[0.004] pointer-events-none -z-50 overflow-hidden'
                     : 'hidden'
               }
             >
@@ -3863,7 +3937,7 @@ function MainBlackStreamApp() {
                   isSimultaneousBroadcastActive={simultaneousState.publish.isLive}
                   externalMiniBlackActive={
                     getPlatformCapabilities().supportsMiniBlack
-                      ? desktopMiniBlackOpen
+                      ? desktopMiniBlackOpen && desktopMiniBlackTab === 'player'
                       : undefined
                   }
                   externalMiniBlackWindowMode={desktopMiniBlackWindowMode}

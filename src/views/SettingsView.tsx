@@ -366,135 +366,129 @@ export function SettingsView({
         )}
       </section>
 
-      {/* Hardware Acceleration Modes */}
-      <section className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bg-[#0D0A0B] p-5 sm:p-6 space-y-4">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-white">
-            Aceleração de hardware
-          </h2>
-          <span className="text-xs text-[#A1A1AA]">
-            Atual: {getHardwareModeLabel(mode)}
-          </span>
-        </div>
+      {/* Hardware Acceleration & Computer Info (Web / non-Windows — Desktop uses unified panel below) */}
+      {!getPlatformCapabilities().supportsDesktopPerformanceEngine && (
+        <>
+          <section className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bg-[#0D0A0B] p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white">
+                Aceleração de hardware
+              </h2>
+              <span className="text-xs text-[#A1A1AA]">
+                Atual: {getHardwareModeLabel(mode)}
+              </span>
+            </div>
 
-        <div className="space-y-2.5">
-          {modeOptions.map((opt) => {
-            const selected = mode === opt.value;
-            return (
+            <div className="space-y-2.5">
+              {modeOptions.map((opt) => {
+                const selected = mode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => onChangeMode(opt.value)}
+                    className={`w-full text-left rounded-xl border p-4 transition-all duration-150 cursor-pointer flex items-start gap-3 ${
+                      selected
+                        ? 'border-[#DC2626] bg-[#24090F]'
+                        : 'border-white/[0.08] bg-[#080607] hover:border-white/[0.18]'
+                    }`}
+                  >
+                    <span
+                      className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                        selected
+                          ? 'border-[#EF4444] bg-[#DC2626] text-white'
+                          : 'border-white/[0.25]'
+                      }`}
+                    >
+                      {selected && <Check className="w-2.5 h-2.5" />}
+                    </span>
+                    <div className="min-w-0">
+                      <span className="block text-sm font-semibold text-white">
+                        {opt.title}
+                      </span>
+                      <span className="mt-0.5 block text-xs text-[#A1A1AA] leading-relaxed">
+                        {opt.description}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bg-[#0D0A0B] p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                <Cpu className="w-4 h-4 text-[#EF4444]" />
+                Informações do computador e navegador
+              </div>
               <button
-                key={opt.value}
                 type="button"
-                onClick={() => onChangeMode(opt.value)}
-                className={`w-full text-left rounded-xl border p-4 transition-all duration-150 cursor-pointer flex items-start gap-3 ${
-                  selected
-                    ? 'border-[#DC2626] bg-[#24090F]'
-                    : 'border-white/[0.08] bg-[#080607] hover:border-white/[0.18]'
-                }`}
+                onClick={onRefreshDetection}
+                disabled={detecting}
+                className="bs-fx-btn min-h-[34px] px-3 rounded-lg border border-white/[0.1] bg-[#140E10] hover:bg-white/[0.06] text-xs text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
               >
-                <span
-                  className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
-                    selected
-                      ? 'border-[#EF4444] bg-[#DC2626] text-white'
-                      : 'border-white/[0.25]'
-                  }`}
-                >
-                  {selected && <Check className="w-2.5 h-2.5" />}
-                </span>
-                <div className="min-w-0">
-                  <span className="block text-sm font-semibold text-white">
-                    {opt.title}
-                  </span>
-                  <span className="mt-0.5 block text-xs text-[#A1A1AA] leading-relaxed">
-                    {opt.description}
-                  </span>
-                </div>
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-[#EF4444] ${detecting ? 'animate-spin' : ''}`}
+                />
+                Reverificar
               </button>
-            );
-          })}
-        </div>
-      </section>
+            </div>
 
-      {/* Detected Hardware & Runtime Capabilities */}
-      <section className="bs-fx-panel bs-fx-border rounded-2xl border border-white/[0.08] bg-[#0D0A0B] p-5 sm:p-6 space-y-4">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
-            <Cpu className="w-4 h-4 text-[#EF4444]" />
-            {isDesktopRuntime
-              ? 'Detecção de hardware do aplicativo Desktop'
-              : 'Detecção de hardware do navegador'}
-          </div>
-          <button
-            type="button"
-            onClick={onRefreshDetection}
-            disabled={detecting}
-            className="bs-fx-btn min-h-[34px] px-3 rounded-lg border border-white/[0.1] bg-[#140E10] hover:bg-white/[0.06] text-xs text-[#E4E4E7] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 text-[#EF4444] ${detecting ? 'animate-spin' : ''}`}
-            />
-            Reverificar
-          </button>
-        </div>
+            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div>
+                <dt className="text-[#71717A]">Tela / Monitor detectado</dt>
+                <dd className="mt-1 font-mono-tabular text-white">
+                  {typeof window !== 'undefined' && window.screen?.width && window.screen?.height
+                    ? `${Math.round(window.screen.width * (window.devicePixelRatio || 1))}×${Math.round(window.screen.height * (window.devicePixelRatio || 1))}`
+                    : 'Não disponível'}
+                </dd>
+              </div>
 
-        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-          <div className="sm:col-span-2">
-            <dt className="text-[#71717A]">GPU / Adaptador detectado</dt>
-            <dd className="mt-1 font-mono-tabular text-white break-words">
-              {detecting && !capabilities ? 'Verificando...' : gpuSummary}
-            </dd>
-          </div>
+              <div>
+                <dt className="text-[#71717A]">Codec HW preferencial (WebRTC)</dt>
+                <dd className="mt-1 font-mono-tabular text-white">
+                  {capabilities?.preferredHardwareCodec
+                    ? capabilities.preferredHardwareCodec.toUpperCase()
+                    : 'Não disponível'}
+                </dd>
+              </div>
 
-          <div>
-            <dt className="text-[#71717A]">Fabricante identificado</dt>
-            <dd className="mt-1 font-mono-tabular text-white">
-              {gpu?.vendor ?? 'Não disponível'}
-            </dd>
-          </div>
+              <div className="sm:col-span-2">
+                <dt className="text-[#71717A]">GPU / Adaptador detectado</dt>
+                <dd className="mt-1 font-mono-tabular text-white break-words">
+                  {detecting && !capabilities ? 'Verificando...' : gpuSummary}
+                </dd>
+              </div>
 
-          <div>
-            <dt className="text-[#71717A]">Codec HW preferencial (WebRTC)</dt>
-            <dd className="mt-1 font-mono-tabular text-white">
-              {capabilities?.preferredHardwareCodec
-                ? capabilities.preferredHardwareCodec.toUpperCase()
-                : 'Não disponível'}
-            </dd>
-          </div>
+              <div>
+                <dt className="text-[#71717A]">Codificação por hardware</dt>
+                <dd className="mt-1 font-mono-tabular text-white">
+                  {capabilities
+                    ? formatSupportBadge(capabilities.encodeHardwareSupported)
+                    : 'Não disponível'}
+                </dd>
+              </div>
 
-          <div>
-            <dt className="text-[#71717A]">Codificação por hardware</dt>
-            <dd className="mt-1 font-mono-tabular text-white">
-              {capabilities
-                ? formatSupportBadge(capabilities.encodeHardwareSupported)
-                : 'Não disponível'}
-            </dd>
-          </div>
+              <div>
+                <dt className="text-[#71717A]">Decodificação por hardware</dt>
+                <dd className="mt-1 font-mono-tabular text-white">
+                  {capabilities
+                    ? formatSupportBadge(capabilities.decodeHardwareSupported)
+                    : 'Não disponível'}
+                </dd>
+              </div>
+            </dl>
 
-          <div>
-            <dt className="text-[#71717A]">Decodificação por hardware</dt>
-            <dd className="mt-1 font-mono-tabular text-white">
-              {capabilities
-                ? formatSupportBadge(capabilities.decodeHardwareSupported)
-                : 'Não disponível'}
-            </dd>
-          </div>
-
-          <div className="sm:col-span-2">
-            <dt className="text-[#71717A]">Codecs WebRTC disponíveis (envio)</dt>
-            <dd className="mt-1 font-mono-tabular text-white">
-              {capabilities && capabilities.availableSenderCodecs.length > 0
-                ? capabilities.availableSenderCodecs.join(', ')
-                : 'Não disponível'}
-            </dd>
-          </div>
-        </dl>
-
-        <p className="text-[11px] text-[#71717A] leading-relaxed flex items-start gap-2 pt-3 border-t border-white/[0.06]">
-          <MonitorCheck className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#EF4444]" />
-          <span>
-            A confirmação definitiva de uso da GPU aparece em tempo real no painel de diagnóstico após iniciar a transmissão.
-          </span>
-        </p>
-      </section>
+            <p className="text-[11px] text-[#71717A] leading-relaxed flex items-start gap-2 pt-3 border-t border-white/[0.06]">
+              <MonitorCheck className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#EF4444]" />
+              <span>
+                A confirmação definitiva de uso da GPU aparece em tempo real no painel de diagnóstico após iniciar a transmissão.
+              </span>
+            </p>
+          </section>
+        </>
+      )}
 
       {/* Devices & Sessions Management */}
       {user && (

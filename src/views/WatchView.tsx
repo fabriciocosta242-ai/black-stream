@@ -69,7 +69,14 @@ import { identifyPipelineBottleneck } from '../lib/desktopSmartQualityEngine';
 import {
   computeDesktopEndToEndVideoMetrics,
   computeDesktopReceiverTargetBufferMs,
+  evaluatePipelineTrafficLight,
+  PipelineHealthStabilizer,
+  resolveWebRtcMediaPipelineStage,
 } from '../lib/desktopVideoPipeline';
+import {
+  buildViewerPlaybackOptimizationPlan,
+  tuneReceiverAndVideoForLowLatency60Fps,
+} from '../lib/webStreamOptimization';
 import {
   AdvancedViewerAdaptiveController,
   applyReceiverHardwareCodecPreference,
@@ -311,12 +318,12 @@ const QUALITY_OPTIONS: { value: ViewerQualityChoice; label: string }[] = [
   { value: '2160p', label: '4K' },
 ];
 
+// 120 FPS internal support is preserved for future work; Desktop max selectable FPS is 90.
 const FPS_OPTIONS: { value: ViewerFpsChoice; label: string }[] = [
   { value: 'auto', label: 'Automático' },
   { value: 30, label: '30 FPS' },
   { value: 60, label: '60 FPS' },
   { value: 90, label: '90 FPS' },
-  { value: 120, label: '120 FPS' },
 ];
 
 function getConnectionLabel(
@@ -518,6 +525,26 @@ export function WatchView({
   const p2pSessionRef = useRef<P2PRoomSession | null>(null);
   const p2pReconnectAttemptsRef = useRef<number>(0);
   const p2pReconnectTimerRef = useRef<number | null>(null);
+  const authUserIdRef = useRef<string | null>(authUserId);
+  const prevAuthUserIdRef = useRef<string | null>(authUserId);
+  authUserIdRef.current = authUserId;
+  const [latchedAuthReadyRoom, setLatchedAuthReadyRoom] = useState<string | null>(null);
+  const [watchAuthReconnectEpoch, setWatchAuthReconnectEpoch] = useState(0);
+  const needsInitialFriendsAuthGate =
+    resolvedStreamMode === 'friends' &&
+    authLoading &&
+    !(initialJoinRef.current && initialJoinRef.current.stream.roomName === roomName) &&
+    latchedAuthReadyRoom !== roomName;
+
+  useEffect(() => {
+    const prev = prevAuthUserIdRef.current;
+    prevAuthUserIdRef.current = authUserId;
+    const switchedAccount = Boolean(prev && authUserId && prev !== authUserId);
+    const loggedInAfterPrompt = Boolean(!prev && authUserId && requiresAuthNotice);
+    if (switchedAccount || loggedInAfterPrompt) {
+      setWatchAuthReconnectEpoch((n) => n + 1);
+    }
+  }, [authUserId, requiresAuthNotice]);
   const viewerIdentityRef = useRef<string | null>(null);
   const videoTrackRef = useRef<RemoteTrack | null>(null);
   const audioTrackRef = useRef<RemoteTrack | null>(null);
@@ -565,6 +592,18 @@ export function WatchView({
   const continuityGuardRef = useRef<VideoContinuityGuard>(
     new VideoContinuityGuard(),
   );
+  const watchHealthStabilizerRef = useRef<PipelineHealthStabilizer>(
+    new PipelineHealthStabilizer({
+      minConsecutiveHealthy: 3,
+      minConsecutiveDegraded: 2,
+      staleMs: 6500,
+    }),
+  );
+  const watchHealthRoomRef = useRef<string>(roomName);
+  if (watchHealthRoomRef.current !== roomName) {
+    watchHealthRoomRef.current = roomName;
+    watchHealthStabilizerRef.current.reset();
+  }
   const sourcePauseGraceTimerRef = useRef<number | null>(null);
   const [, setContinuityTick] = useState(0);
   const lastSentPubPrefsRef = useRef<PublicationPreferenceSnapshot>({
@@ -1072,13 +1111,10 @@ export function WatchView({
           .catch(() => null);
 
         const prejoined = initialJoinRef.current;
-        if (
-          resolvedStreamMode === 'friends' &&
-          authLoading &&
-          !(prejoined && prejoined.stream.roomName === roomName)
-        ) {
+        if (needsInitialFriendsAuthGate) {
           return;
         }
+        setLatchedAuthReadyRoom(roomName);
         initialJoinRef.current = undefined;
         let joinRes: JoinStreamResponse;
         if (prejoined && prejoined.stream.roomName === roomName) {
@@ -1093,7 +1129,7 @@ export function WatchView({
           } catch (firstErr) {
             if (
               resolvedStreamMode === 'friends' &&
-              Boolean(authUserId) &&
+              Boolean(authUserIdRef.current) &&
               firstErr instanceof JoinStreamError &&
               firstErr.requiresAuth
             ) {
@@ -1152,6 +1188,10 @@ export function WatchView({
             ) {
               return;
             }
+            // Guard against overlapping error bursts cancelling/looping the reconnect backoff timer
+            if (p2pReconnectTimerRef.current !== null) {
+              return;
+            }
             if (p2pReconnectAttemptsRef.current < MAX_P2P_AUTO_RECONNECTS) {
               p2pReconnectAttemptsRef.current += 1;
               const attempt = p2pReconnectAttemptsRef.current;
@@ -1191,6 +1231,12 @@ export function WatchView({
                   setConnectionState(ConnectionState.Connected);
                   return;
                 }
+                // Clear stale dead tracks before rebuilding session so incoming remote tracks
+                // always bind cleanly to <video>/<audio> and resume playout without black screen.
+                videoTrackRef.current = null;
+                audioTrackRef.current = null;
+                setVideoTrack(null);
+                setAudioTrack(null);
                 setReconnectNonce((n) => n + 1);
               };
               onlineReconnectHandler = () => {
@@ -2071,8 +2117,8 @@ export function WatchView({
   }, [
     roomName,
     resolvedStreamMode,
-    authLoading,
-    authUserId,
+    needsInitialFriendsAuthGate,
+    watchAuthReconnectEpoch,
     submittedAccessCode,
     reconnectNonce,
     applyPreferencesToPublication,
@@ -2506,6 +2552,7 @@ export function WatchView({
     const updatedProfile = computeMiniBlackFrameProfile(
       externalMiniBlackWindowMode,
       externalMiniBlackViewport,
+      { simultaneousBroadcastActive: isSimultaneousBroadcastActive },
     );
     scheduler.updateOptions({
       baseIntervalMs: updatedProfile.baseIntervalMs,
@@ -2520,7 +2567,15 @@ export function WatchView({
     externalMiniBlackViewport?.width,
     externalMiniBlackViewport?.height,
     externalMiniBlackViewport?.scaleFactor,
+    isSimultaneousBroadcastActive,
   ]);
+
+  // Immediately clear stale delivery state when connection restores or room changes
+  useEffect(() => {
+    if (connectionState === ConnectionState.Connected) {
+      miniBlackSchedulerRef.current?.resetDeliveryState();
+    }
+  }, [connectionState, roomName]);
 
   useEffect(() => {
     if (!isElectronMiniBlackActive) {
@@ -2548,17 +2603,32 @@ export function WatchView({
       );
     }
 
+    const useOffscreen =
+      useBinaryTransport && typeof OffscreenCanvas === 'function';
+    const offscreenCanvas = useOffscreen ? new OffscreenCanvas(2, 2) : null;
+    const offscreenCtx = offscreenCanvas
+      ? offscreenCanvas.getContext('2d', { alpha: false })
+      : null;
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-    if (!ctx) return undefined;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
+    if (!ctx && !offscreenCtx) return undefined;
+    if (ctx) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
+    }
+    if (offscreenCtx) {
+      offscreenCtx.imageSmoothingEnabled = true;
+      offscreenCtx.imageSmoothingQuality =
+        externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
+    }
 
     const frameProfile = computeMiniBlackFrameProfile(
       externalMiniBlackWindowMode,
       externalMiniBlackViewportRef.current,
+      { simultaneousBroadcastActive: isSimultaneousBroadcastActive },
     );
 
+    const hasAckBridge = Boolean(useBinaryTransport && bridge?.onElectronMiniBlackFrameAck);
     const scheduler = new MiniBlackFrameScheduler<Uint8Array | string>({
       baseIntervalMs: frameProfile.baseIntervalMs,
       maxIntervalMs: frameProfile.maxIntervalMs,
@@ -2566,8 +2636,11 @@ export function WatchView({
       minHeight: frameProfile.minHeight,
       quality: frameProfile.quality,
       mimeType: frameProfile.mimeType,
-      slowEncodeThresholdMs: 18,
-      fastEncodeThresholdMs: 9,
+      slowEncodeThresholdMs: 26,
+      fastEncodeThresholdMs: 12,
+      requireAck: hasAckBridge,
+      maxInFlight: hasAckBridge ? 2 : 1,
+      ackTimeoutMs: 600,
     });
     miniBlackSchedulerRef.current = scheduler;
 
@@ -2575,6 +2648,7 @@ export function WatchView({
     let lastStatsPublishAt = 0;
     let lastRvfcAt = 0;
     let latestPresentedFrames: number | null = null;
+    let pendingFrameWhileAwaitingAck = false;
     let rvfcHandle: number | null = null;
     const presentedTimingTracker = new PresentedFrameTimingTracker(180);
     let rvfcVideoRef: (HTMLVideoElement & {
@@ -2584,17 +2658,114 @@ export function WatchView({
       cancelVideoFrameCallback?: (handle: number) => void;
     }) | null = null;
 
-    // Watchdog Web Worker ticker: yields completely while rVFC is delivering frames smoothly
-    // (eliminating concurrent render loops & IPC contention) and immediately takes over at
-    // full target FPS whenever Chromium pauses rVFC (mainWindow hidden/minimized behind a game).
+    // WebCodecs MediaStreamTrackProcessor direct WebRTC decoder tap:
+    // Bypasses Windows DWM / Blink <video> compositor suspension when mainWindow is minimized
+    // (which otherwise drops HTMLVideoElement drawImage & rVFC to 1 FPS). Holds at most 1 latest
+    // VideoFrame (closing replaced/drawn frames immediately for O(1) GPU memory).
+    type CloseableVideoFrame = CanvasImageSource & {
+      displayWidth?: number;
+      displayHeight?: number;
+      codedWidth?: number;
+      codedHeight?: number;
+      close: () => void;
+    };
+    let latestTrackFrame: CloseableVideoFrame | null = null;
+    let trackFrameSeq = 0;
+    let processorTrackId: string | null = null;
+    let processorReader: ReadableStreamDefaultReader<CloseableVideoFrame> | null = null;
+
+    const releaseLatestTrackFrame = () => {
+      if (latestTrackFrame) {
+        try {
+          latestTrackFrame.close();
+        } catch {
+          // ignore
+        }
+        latestTrackFrame = null;
+      }
+    };
+
+    const detachTrackProcessor = () => {
+      const reader = processorReader;
+      processorReader = null;
+      processorTrackId = null;
+      if (reader) {
+        void reader.cancel().catch(() => {});
+      }
+      releaseLatestTrackFrame();
+    };
+
+    const ensureTrackProcessorAttached = (video: HTMLVideoElement | null) => {
+      if (!active || !video) return;
+      const ProcessorCtor = (
+        window as unknown as {
+          MediaStreamTrackProcessor?: new (init: {
+            track: MediaStreamTrack;
+          }) => { readable: ReadableStream<CloseableVideoFrame> };
+        }
+      ).MediaStreamTrackProcessor;
+      if (typeof ProcessorCtor !== 'function') return;
+      const srcObj = video.srcObject;
+      if (!(srcObj instanceof MediaStream)) return;
+      const vTrack = srcObj.getVideoTracks().find((t) => t.readyState === 'live') ?? null;
+      if (!vTrack) return;
+      if (processorTrackId === vTrack.id && processorReader) return;
+
+      detachTrackProcessor();
+      try {
+        const processor = new ProcessorCtor({ track: vTrack });
+        const reader = processor.readable.getReader();
+        processorTrackId = vTrack.id;
+        processorReader = reader;
+        void (async () => {
+          try {
+            while (active && processorReader === reader) {
+              const { value, done } = await reader.read();
+              if (done || !active || processorReader !== reader) {
+                if (value) {
+                  try {
+                    value.close();
+                  } catch {
+                    // ignore
+                  }
+                }
+                break;
+              }
+              if (!value) continue;
+              releaseLatestTrackFrame();
+              latestTrackFrame = value;
+              trackFrameSeq += 1;
+              latestPresentedFrames = trackFrameSeq;
+              lastRvfcAt = performance.now();
+              presentedTimingTracker.recordPresentation(lastRvfcAt, trackFrameSeq);
+              if (scheduler.isAwaitingAck() || scheduler.isInFlight()) {
+                pendingFrameWhileAwaitingAck = true;
+              } else {
+                void pumpFrame(true);
+              }
+            }
+          } catch {
+            // Stream ended or track replaced; fallback to video element continues seamlessly
+          } finally {
+            if (processorReader === reader) {
+              processorReader = null;
+              processorTrackId = null;
+            }
+          }
+        })();
+      } catch {
+        // Browser/Electron rejected processor for this track; standard rVFC + ticker remains active
+      }
+    };
+
+    // Watchdog Web Worker ticker: yields while rVFC / MediaStreamTrackProcessor delivers smoothly
+    // and immediately takes over at real target FPS whenever Chromium pauses rVFC.
     const ticker = createUnthrottledMiniTelaTicker(() => {
       if (!active) return;
       const rvfcIsHealthy =
-        rvfcHandle !== null &&
-        lastRvfcAt > 0 &&
-        performance.now() - lastRvfcAt < 48;
+        lastRvfcAt > 0 && performance.now() - lastRvfcAt < 120;
       if (rvfcIsHealthy) {
-        ticker.scheduleNext(Math.max(32, scheduler.getCurrentIntervalMs()));
+        ticker.scheduleNext(Math.max(24, scheduler.getCurrentIntervalMs()));
         return;
       }
       void pumpFrame(false);
@@ -2630,12 +2801,19 @@ export function WatchView({
       ) => {
         if (!active) return;
         rvfcHandle = null;
-        lastRvfcAt = performance.now();
-        if (typeof metadata?.presentedFrames === 'number') {
-          latestPresentedFrames = metadata.presentedFrames;
+        // If MediaStreamTrackProcessor is actively pumping frames, let it drive delivery
+        if (!processorReader) {
+          lastRvfcAt = performance.now();
+          if (typeof metadata?.presentedFrames === 'number') {
+            latestPresentedFrames = metadata.presentedFrames;
+          }
+          presentedTimingTracker.recordPresentation(now, metadata?.presentedFrames);
+          if (scheduler.isAwaitingAck() || scheduler.isInFlight()) {
+            pendingFrameWhileAwaitingAck = true;
+          } else {
+            void pumpFrame(true);
+          }
         }
-        presentedTimingTracker.recordPresentation(now, metadata?.presentedFrames);
-        void pumpFrame(true);
         if (active && rvfcVideoRef === extVideo) {
           try {
             rvfcHandle = extVideo.requestVideoFrameCallback!(onVideoFrame);
@@ -2657,26 +2835,111 @@ export function WatchView({
       if (video && video.paused && !localPausedRef.current && video.readyState >= 2) {
         void video.play().catch(() => {});
       }
+      ensureTrackProcessorAttached(video);
+      // Frozen-frame watchdog recovery for Mini Tela F9: if video is live & unpaused
+      // but no frame has been sent for >= 1500ms, reset delivery state and re-attach cleanly.
+      const lastSentAt = scheduler.getLastSentAt();
+      if (
+        video &&
+        !localPausedRef.current &&
+        video.readyState >= 2 &&
+        lastSentAt > 0 &&
+        performance.now() - lastSentAt >= 1500
+      ) {
+        pendingFrameWhileAwaitingAck = false;
+        scheduler.resetDeliveryState();
+        detachRvfc();
+        if (video.paused) {
+          void video.play().catch(() => {});
+        }
+      }
       ensureRvfcAttached(video);
+      if (scheduler.isAwaitingAck()) {
+        pendingFrameWhileAwaitingAck = true;
+        if (!fromRvfc) {
+          ticker.scheduleNext(Math.max(6, Math.round(scheduler.getCurrentIntervalMs() * 0.5)));
+        }
+        return;
+      }
+      pendingFrameWhileAwaitingAck = false;
+
+      // Build lightweight source descriptor so scheduler still runs when video element
+      // dimensions are momentarily stale while mainWindow is minimized
+      const activeFrame = latestTrackFrame;
+      const effectiveVideo =
+        activeFrame &&
+        ((activeFrame.displayWidth ?? activeFrame.codedWidth ?? 0) > 0)
+          ? {
+              readyState: 4,
+              videoWidth:
+                activeFrame.displayWidth ??
+                activeFrame.codedWidth ??
+                video?.videoWidth ??
+                0,
+              videoHeight:
+                activeFrame.displayHeight ??
+                activeFrame.codedHeight ??
+                video?.videoHeight ??
+                0,
+              paused: localPausedRef.current,
+              currentTime: trackFrameSeq * 0.016,
+            }
+          : video;
+
       await scheduler.tick({
-        video,
+        video: effectiveVideo,
         localPaused: localPausedRef.current,
         presentedFrames: latestPresentedFrames,
         liveStream: true,
         encodeFrame: async ({ width, height, quality, mimeType }) => {
-          if (!active || !video) return null;
-          if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width;
-            canvas.height = height;
-            ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality =
-              externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
+          if (!active) return null;
+          // Take ownership of the newest VideoFrame if available (avoids minimized <video> stall)
+          const takenFrame = latestTrackFrame;
+          if (takenFrame) {
+            latestTrackFrame = null;
           }
-          ctx.drawImage(video, 0, 0, width, height);
-          if (useBinaryTransport) {
-            return encodeCanvasToBinaryAsync(canvas, mimeType, quality);
+          const drawSource: CanvasImageSource | null = takenFrame ?? video;
+          if (!drawSource) return null;
+          try {
+            if (offscreenCanvas && offscreenCtx && useBinaryTransport) {
+              if (offscreenCanvas.width !== width || offscreenCanvas.height !== height) {
+                offscreenCanvas.width = width;
+                offscreenCanvas.height = height;
+                offscreenCtx.imageSmoothingEnabled = true;
+                offscreenCtx.imageSmoothingQuality =
+                  externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
+              }
+              offscreenCtx.drawImage(drawSource, 0, 0, width, height);
+              const blob = await offscreenCanvas.convertToBlob({
+                type: mimeType,
+                quality,
+              });
+              if (!blob) return null;
+              const buf = await blob.arrayBuffer();
+              return new Uint8Array(buf);
+            }
+            if (!ctx) return null;
+            if (canvas.width !== width || canvas.height !== height) {
+              canvas.width = width;
+              canvas.height = height;
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality =
+                externalMiniBlackWindowMode === 'compact' ? 'medium' : 'high';
+            }
+            ctx.drawImage(drawSource, 0, 0, width, height);
+            if (useBinaryTransport) {
+              return encodeCanvasToBinaryAsync(canvas, mimeType, quality);
+            }
+            return encodeCanvasToDataUrlAsync(canvas, mimeType, quality);
+          } finally {
+            if (takenFrame) {
+              try {
+                takenFrame.close();
+              } catch {
+                // ignore
+              }
+            }
           }
-          return encodeCanvasToDataUrlAsync(canvas, mimeType, quality);
         },
         onFrame: (frame, meta) => {
           if (!active) return;
@@ -2708,16 +2971,39 @@ export function WatchView({
       });
       if (!active) return;
       if (!fromRvfc) {
-        // Keep unthrottled Web Worker watchdog armed so if mainWindow becomes hidden/occluded
-        // and Chromium pauses rVFC, Mini Tela continues smoothly at full target FPS without
-        // competing with rVFC while mainWindow is visible.
-        ticker.scheduleNext(scheduler.getCurrentIntervalMs());
+        // Subtract encode duration from target interval so ticker sustains full 45–60 FPS
+        const remainingMs = Math.max(
+          4,
+          Math.round(scheduler.getCurrentIntervalMs() - scheduler.getLastEncodeMs()),
+        );
+        ticker.scheduleNext(remainingMs);
       }
     };
+
+    const disposeAck = bridge?.onElectronMiniBlackFrameAck?.((seq) => {
+      if (!active) return;
+      scheduler.ackFrame(seq);
+      // Immediately drain the newest decoded frame if one arrived while awaiting ACK,
+      // eliminating timer-bubble stalls and sustaining full fluid 60 FPS with bounded safety.
+      if (pendingFrameWhileAwaitingAck) {
+        pendingFrameWhileAwaitingAck = false;
+        void pumpFrame(true);
+      }
+    });
+    const disposeReady = bridge?.onElectronMiniBlackReady?.(() => {
+      if (!active) return;
+      pendingFrameWhileAwaitingAck = false;
+      scheduler.resetDeliveryState();
+      void pumpFrame(false);
+    });
 
     void pumpFrame(false);
     return () => {
       active = false;
+      pendingFrameWhileAwaitingAck = false;
+      detachTrackProcessor();
+      disposeAck?.();
+      disposeReady?.();
       detachRvfc();
       ticker.stop();
       scheduler.dispose();
@@ -2862,10 +3148,18 @@ export function WatchView({
             telemetry.decodedFps ??
             telemetry.receivedFps;
 
-          // P2P synchronized A/V adaptive jitter buffer (Desktop Windows ultra-low-latency,
-          // Web & Mobile adaptive to Wi-Fi/cellular jitter without unnecessary frame drops or A/V drift).
+          // Synchronized A/V adaptive jitter buffer:
+          // - Desktop Windows: ultra-low-latency (~18-26 ms on clean network)
+          // - Desktop Web: low-latency (~28-45 ms)
+          // - Mobile Web: smooth mobile floor (~55-85 ms) absorbing MediaCodec pipelined
+          //   decode latency + Wi-Fi/cellular jitter without frame starvation or A/V drift.
+          const isDesktopRuntime = isDesktopWindowsAudioEnhancedRuntime();
+          const viewerPlaybackPlan = buildViewerPlaybackOptimizationPlan({
+            userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+            isElectron: isDesktopRuntime,
+          });
+          const isMobileWebViewer = viewerPlaybackPlan.deviceClass === 'mobile-web';
           if (p2pSessionRef.current) {
-            const isDesktopRuntime = isDesktopWindowsAudioEnhancedRuntime();
             const bufferDecision = computeDesktopReceiverTargetBufferMs({
               jitterMs: telemetry.jitterMs,
               lossRate: telemetry.lossRate,
@@ -2873,6 +3167,7 @@ export function WatchView({
               fps: effectiveFps ?? getSourceMaxFps(streamInfoRef.current),
               previousTargetMs: desktopTargetBufferMsRef.current,
               preferUltraLowLatency: isDesktopRuntime,
+              isMobileWeb: isMobileWebViewer,
             });
             desktopTargetBufferMsRef.current = bufferDecision.targetMs;
             applySyncPlayoutDelay(
@@ -2880,6 +3175,12 @@ export function WatchView({
               aTrack,
               bufferDecision.playoutDelaySeconds,
             );
+          } else if (isMobileWebViewer) {
+            // Apply safe mobile <video> attributes & receiver playout hints on SFU playback too
+            tuneReceiverAndVideoForLowLatency60Fps({
+              videoEl: videoElRef.current,
+              plan: viewerPlaybackPlan,
+            });
           }
 
           const currentSourceMaxH = getSourceMaxHeight(
@@ -3238,25 +3539,32 @@ export function WatchView({
   }, [applyPreferencesToPublication]);
 
   const handleToggleMiniPlayer = useCallback(
-    async (options?: { preferElectronOverlay?: boolean }) => {
+    async (_options?: { preferElectronOverlay?: boolean }) => {
+      // STRICT DESKTOP ISOLATION: Mini Tela (F9) is exclusively for Desktop Windows.
       if (!getPlatformCapabilities().supportsMiniBlack) {
         return;
       }
-      if (onRequestToggleDesktopMiniBlack) {
-        if (miniPlayerModeRef.current !== 'none') {
-          await handleCloseMiniPlayer();
-        }
-        onRequestToggleDesktopMiniBlack();
-        return;
-      }
+
       if (miniPlayerModeRef.current !== 'none') {
         await handleCloseMiniPlayer();
         return;
       }
 
+      // If legacy Electron Mini Tela window is currently open externally, close it via host callback.
+      if (externalMiniBlackActiveRef.current && onRequestToggleDesktopMiniBlack) {
+        onRequestToggleDesktopMiniBlack();
+        return;
+      }
+
       const track = videoTrackRef.current;
       const videoEl = videoElRef.current;
-      if (!track && !videoEl) return;
+      if (!track && !videoEl) {
+        // No active video track yet — fall back to Electron launcher/friends Mini Tela if available
+        if (onRequestToggleDesktopMiniBlack) {
+          onRequestToggleDesktopMiniBlack();
+        }
+        return;
+      }
 
       const currentlyFullscreen = Boolean(
         document.fullscreenElement ||
@@ -3268,54 +3576,28 @@ export function WatchView({
       const canElectronMiniBlack = Boolean(
         window.blackStreamDesktop?.toggleElectronMiniBlack,
       );
-      // Desktop Electron single-window rule: NEVER spawn in-app MiniPlayerOverlay,
-      // Document PiP, or Video PiP duplicates when Electron's external Mini Tela exists.
-      if (canElectronMiniBlack) {
-        if (currentlyFullscreen && document.exitFullscreen) {
-          try {
-            await document.exitFullscreen();
-          } catch {
-            // Ignore fullscreen exit refusal
-          }
-        }
-        window.blackStreamDesktop?.toggleElectronMiniBlack?.({
-          active: true,
-          title: streamInfoRef.current?.title || 'BLACK STREAM',
-          hotkeyLabel: shortcutMapRef.current?.miniBlackToggle?.label || 'F9',
-          muted: mutedRef.current,
-          volume: volumeRef.current,
-        });
-        setMiniPlayerMode('electron-overlay');
-        return;
-      }
+      const hasUserActivation =
+        typeof navigator !== 'undefined' &&
+        Boolean(
+          (navigator as Navigator & { userActivation?: { isActive?: boolean } })
+            .userActivation?.isActive,
+        );
 
-      const isHiddenOrBackground =
-        typeof document !== 'undefined' && document.visibilityState === 'hidden';
-      const shouldUseElectron =
-        canElectronMiniBlack &&
-        (options?.preferElectronOverlay || isHiddenOrBackground);
-
-      const docPipApi = !shouldUseElectron ? getDocumentPiPApi() : null;
-
-      // Tier 1 (Desktop Document PiP): Call Document Picture-in-Picture synchronously BEFORE any await
-      // so Chromium preserves navigator.userActivation!
-      if (docPipApi && track) {
-        let pipWin: DocumentPiPWindowLike | null = null;
+      // Helper to mount the zero-re-encode floating PiP React portal into either
+      // Chrome Document Picture-in-Picture OR Electron's native frameless child window
+      // (both share the exact same live WebRTC MediaStreamTrack with ZERO JPEG/IPC copying).
+      const attachZeroCopyPipWindow = (pipWin: DocumentPiPWindowLike): boolean => {
         try {
-          const pipPromise = docPipApi.requestWindow({ width: 460, height: 310 });
-          if (currentlyFullscreen && document.exitFullscreen) {
-            void document.exitFullscreen().catch(() => {});
-          }
-          pipWin = await pipPromise;
           docPipWindowRef.current = pipWin;
           const doc = pipWin.document;
-          doc.title = `${streamInfoRef.current?.title || 'BLACK STREAM'} — Mini Tela`;
+          doc.title = 'BLACK STREAM — Mini Tela';
           copyStylesIntoPiPWindow(doc);
           doc.body.className =
             'bg-[#060608] text-[#F7F7F8] antialiased m-0 overflow-hidden select-none';
 
           const mount = doc.createElement('div');
           mount.className = 'h-screen w-screen overflow-hidden';
+          doc.body.innerHTML = '';
           doc.body.appendChild(mount);
 
           doc.addEventListener('keydown', (ev: KeyboardEvent) => {
@@ -3325,7 +3607,7 @@ export function WatchView({
             const muteBinding = shortcutMapRef.current?.playerMuteToggle;
 
             const matchesReturnOrClose =
-              toggleBinding ? matchesShortcutBinding(ev, toggleBinding) : false;
+              toggleBinding ? matchesShortcutBinding(ev, toggleBinding) : ev.key === 'F9';
 
             if (matchesReturnOrClose) {
               ev.preventDefault();
@@ -3350,27 +3632,79 @@ export function WatchView({
             }
           });
 
-          pipWin.addEventListener('pagehide', () => {
+          const onPipClosed = () => {
+            if (docPipWindowRef.current !== pipWin) return;
             docPipWindowRef.current = null;
             docPipVideoElRef.current = null;
             setDocPipContainer(null);
+            setMiniBlackPresentedTiming(null);
             setMiniPlayerMode('none');
-          });
+          };
+          pipWin.addEventListener('pagehide', onPipClosed);
+          pipWin.addEventListener('beforeunload', onPipClosed);
 
           setDocPipContainer(mount);
           setMiniPlayerMode('document-pip');
-          return;
+          return true;
         } catch {
-          if (pipWin && !pipWin.closed) {
-            try {
-              pipWin.close();
-            } catch {
-              // ignore
-            }
+          try {
+            if (!pipWin.closed) pipWin.close();
+          } catch {
+            // ignore
           }
           docPipWindowRef.current = null;
           docPipVideoElRef.current = null;
           setDocPipContainer(null);
+          return false;
+        }
+      };
+
+      // Tier 1 (Desktop Windows Real Zero-Re-Encode Picture-in-Picture):
+      // 1a. Try Electron's native always-on-top zero-throttling child PiP window first when running
+      //     in Electron Desktop (works both on button click AND global F9 hotkey while in-game!).
+      // 1b. Try Chrome Document Picture-in-Picture API when available and user-activated.
+      if (track) {
+        if (currentlyFullscreen && document.exitFullscreen) {
+          void document.exitFullscreen().catch(() => {});
+        }
+
+        if (canElectronMiniBlack && typeof window.open === 'function') {
+          try {
+            const electronPipWin = window.open(
+              'about:blank',
+              'blackstream-mini-tela',
+              'width=480,height=310,resizable=yes',
+            ) as unknown as DocumentPiPWindowLike | null;
+            if (electronPipWin && !electronPipWin.closed && electronPipWin.document) {
+              if (attachZeroCopyPipWindow(electronPipWin)) {
+                return;
+              }
+            }
+          } catch {
+            // Fall through to Document PiP / Electron overlay fallback
+          }
+        }
+
+        const docPipApi = hasUserActivation ? getDocumentPiPApi() : null;
+        if (docPipApi) {
+          let pipWin: DocumentPiPWindowLike | null = null;
+          try {
+            pipWin = await docPipApi.requestWindow({ width: 480, height: 310 });
+            if (pipWin && attachZeroCopyPipWindow(pipWin)) {
+              return;
+            }
+          } catch {
+            if (pipWin && !pipWin.closed) {
+              try {
+                pipWin.close();
+              } catch {
+                // ignore
+              }
+            }
+            docPipWindowRef.current = null;
+            docPipVideoElRef.current = null;
+            setDocPipContainer(null);
+          }
         }
       }
 
@@ -3382,7 +3716,11 @@ export function WatchView({
         }
       }
 
-      // Tier 2: Electron Mini Tela fallback
+      // Tier 2 (Fallback ONLY if zero-copy PiP window could not be created): Electron IPC overlay
+      if (onRequestToggleDesktopMiniBlack) {
+        onRequestToggleDesktopMiniBlack();
+        return;
+      }
       if (canElectronMiniBlack) {
         window.blackStreamDesktop?.toggleElectronMiniBlack?.({
           active: true,
@@ -3671,7 +4009,7 @@ export function WatchView({
   ).map((opt) => opt.label);
   const hasUnavailableQuality = unavailableQualities.length > 0;
   const hasUnavailableFps =
-    !isFpsAvailable(60) || !isFpsAvailable(90) || !isFpsAvailable(120);
+    !isFpsAvailable(60) || !isFpsAvailable(90);
 
   const connStatus = getConnectionLabel(connectionState, connectionQuality);
   const selectedQualityLabel =
@@ -4002,7 +4340,11 @@ export function WatchView({
           ) : (
             <>
               <StableVideoStage
-                videoTrack={miniPlayerMode === 'in-app' ? null : videoTrack}
+                videoTrack={
+                  miniPlayerMode === 'in-app' || miniPlayerMode === 'document-pip'
+                    ? null
+                    : videoTrack
+                }
                 audioTrack={audioTrack}
                 volume={volume}
                 muted={muted || localPaused}
@@ -4414,7 +4756,7 @@ export function WatchView({
                   </span>
                 )}
               </div>
-              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
                 {FPS_OPTIONS.map((opt) => {
                   const available = isFpsAvailable(opt.value);
                   const isRequested = selectedFps === opt.value;
@@ -4522,13 +4864,41 @@ export function WatchView({
                 <span className="text-[#52525B]">·</span>
                 <span>
                   ICE: {p2pTelemetry?.dominantCandidateType ?? 'aguardando'}
+                  {p2pTelemetry?.iceState &&
+                  p2pTelemetry.iceState !== 'none'
+                    ? ` (${p2pTelemetry.iceState})`
+                    : ''}
                 </span>
+                <span className="text-[#52525B]">·</span>
+                <span>
+                  DTLS: {p2pTelemetry?.dtlsState ?? 'aguardando'}
+                </span>
+                {p2pTelemetry?.selectedCandidatePair && (
+                  <>
+                    <span className="text-[#52525B]">·</span>
+                    <span>
+                      Par:{' '}
+                      {p2pTelemetry.selectedCandidatePair.localCandidateType ?? '?'}→
+                      {p2pTelemetry.selectedCandidatePair.remoteCandidateType ?? '?'}
+                      {p2pTelemetry.selectedCandidatePair.protocol
+                        ? ` (${p2pTelemetry.selectedCandidatePair.protocol})`
+                        : ''}
+                    </span>
+                  </>
+                )}
                 <span className="text-[#52525B]">·</span>
                 <span>
                   Sinalização:{' '}
                   {p2pTelemetry?.signalingConnected === false
                     ? 'Reconectando'
-                    : 'Ativa'}
+                    : p2pTelemetry?.signalingConnected === true
+                      ? 'Ativa'
+                      : 'Aguardando'}
+                </span>
+                <span className="text-[#52525B]">·</span>
+                <span>
+                  Faixas: V{p2pTelemetry?.videoTracksReceived ?? (videoTrack ? 1 : 0)}/A
+                  {p2pTelemetry?.audioTracksReceived ?? (audioTrack ? 1 : 0)}
                 </span>
                 <span className="text-[#52525B]">·</span>
                 <span>
@@ -4740,8 +5110,13 @@ export function WatchView({
             </div>
           </div>
 
-          {/* Desktop-only real pipeline bottleneck, 6-stage FPS & end-to-end latency telemetry */}
-          {Boolean(window.blackStreamDesktop) && (() => {
+          {/* Real pipeline bottleneck, 6-stage FPS & end-to-end latency telemetry (Web & Desktop) */}
+          {(() => {
+            const isDesktopClient = Boolean(window.blackStreamDesktop);
+            const isMobileWebClient =
+              !isDesktopClient &&
+              typeof navigator !== 'undefined' &&
+              /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent);
             const requestedFpsVal =
               typeof selectedFps === 'number' ? selectedFps : sourceMaxFps;
             const e2eMetrics = computeDesktopEndToEndVideoMetrics({
@@ -4750,6 +5125,7 @@ export function WatchView({
               encodedFps: streamInfo?.originDiagnostics?.encodeFps ?? null,
               sentFps: streamInfo?.originDiagnostics?.sentFps ?? null,
               receivedFps: receivedStats.receivedFps ?? null,
+              decodedFps: receivedStats.decodedFps ?? null,
               displayedFps: receivedStats.renderedFps ?? receivedStats.fps ?? null,
               encodeTimeMs: streamInfo?.originDiagnostics?.encodeTimeMs ?? null,
               rttMs: p2pTelemetry?.rttMs ?? null,
@@ -4764,7 +5140,40 @@ export function WatchView({
               encoderMode: streamInfo?.originDiagnostics?.encoderMode ?? 'unknown',
               decoderMode: receivedStats.decoderMode,
               droppedFrames: receivedStats.framesDroppedTotal ?? null,
+              isMobileWeb: isMobileWebClient,
             });
+            const isP2pActive = activeTransport === 'p2p';
+            const iceStateValue = isP2pActive
+              ? (p2pTelemetry?.iceState && p2pTelemetry.iceState !== 'none'
+                  ? p2pTelemetry.iceState
+                  : 'unknown')
+              : connectionState === ConnectionState.Connected
+                ? 'connected'
+                : connectionState === ConnectionState.Reconnecting
+                  ? 'disconnected'
+                  : 'checking';
+            const dtlsStateValue = isP2pActive
+              ? (p2pTelemetry?.dtlsState ?? 'unknown')
+              : connectionState === ConnectionState.Connected
+                ? 'connected'
+                : 'new';
+            const iceConnectedNow =
+              iceStateValue === 'connected' || iceStateValue === 'completed';
+            const dtlsConnectedNow = dtlsStateValue === 'connected';
+            const tracksReceivedNow = isP2pActive
+              ? Math.max(
+                  p2pTelemetry?.tracksReceivedCount ?? 0,
+                  (videoTrack ? 1 : 0) + (audioTrack ? 1 : 0),
+                )
+              : (videoTrack ? 1 : 0) + (audioTrack ? 1 : 0);
+            const presentedFramesNow = rvfcFramesRef.current;
+            const isReconnectingNow =
+              connectionState === ConnectionState.Reconnecting ||
+              Boolean(p2pReconnectNotice) ||
+              (isP2pActive && p2pTelemetry?.signalingConnected === false) ||
+              iceStateValue === 'disconnected';
+            const isFailedNow = Boolean(endedReason);
+
             const bottleneck = identifyPipelineBottleneck({
               configuredFps: requestedFpsVal,
               sourceHeight:
@@ -4783,42 +5192,211 @@ export function WatchView({
               decodedFps: receivedStats.decodedFps ?? null,
               renderedFps: receivedStats.renderedFps ?? null,
               decodeTimeMs: receivedStats.decodeTimeMs ?? null,
-              miniBlackStats: miniBlackPipelineStats,
+              miniBlackStats: isDesktopClient ? miniBlackPipelineStats : null,
+              signalingConnected: isP2pActive
+                ? (p2pTelemetry?.signalingConnected ?? null)
+                : connectionState === ConnectionState.Connected,
+              iceConnected: iceConnectedNow,
+              dtlsConnected: dtlsConnectedNow,
+              isReconnecting: isReconnectingNow,
+              isFailed: isFailedNow,
             });
+            const miniTelaCurrentlyActive =
+              isDesktopClient &&
+              (miniPlayerMode === 'document-pip' ||
+                miniPlayerMode === 'electron-overlay' ||
+                Boolean(externalMiniBlackActive));
+            const miniTelaStalledNow =
+              miniTelaCurrentlyActive &&
+              miniBlackPresentedTiming !== null &&
+              miniBlackPresentedTiming.presentedFps !== null &&
+              miniBlackPresentedTiming.presentedFps === 0;
+            const viewerTrafficLight = evaluatePipelineTrafficLight({
+              role: 'viewer',
+              requestedFps: requestedFpsVal,
+              capturedFps: e2eMetrics.capturedFps,
+              encodedFps: e2eMetrics.encodedFps,
+              sentFps: e2eMetrics.sentFps,
+              receivedFps: e2eMetrics.receivedFps,
+              decodedFps: e2eMetrics.decodedFps,
+              presentedFps: e2eMetrics.displayedFps,
+              miniTelaActive: miniTelaCurrentlyActive,
+              miniTelaPresentedFps: miniBlackPresentedTiming?.presentedFps ?? null,
+              encodeTimeMs: e2eMetrics.encodeTimeMs,
+              decodeTimeMs: e2eMetrics.decodeTimeMs,
+              rttMs: p2pTelemetry?.rttMs ?? null,
+              jitterMs: receivedStats.jitterMs ?? p2pTelemetry?.jitterMs ?? null,
+              packetLossRate: receivedStats.lossRate ?? p2pTelemetry?.packetLossRate ?? null,
+              droppedFramesDelta: receivedStats.framesDroppedTotal ?? null,
+              isReconnecting: isReconnectingNow,
+              isFailed: isFailedNow,
+              isMobileWeb: isMobileWebClient,
+            });
+            const pipelineStage = resolveWebRtcMediaPipelineStage({
+              signalingConnected: isP2pActive
+                ? (p2pTelemetry?.signalingConnected ?? null)
+                : connectionState === ConnectionState.Connected,
+              signalingState: isReconnectingNow
+                ? 'reconnecting'
+                : p2pTelemetry?.signalingConnected
+                  ? 'connected'
+                  : 'connecting',
+              iceConnectionState: iceStateValue,
+              dtlsState: dtlsStateValue,
+              connectionStateLabel: connStatus.label,
+              isReconnecting: isReconnectingNow,
+              isFailed: isFailedNow,
+              tracksReceived: tracksReceivedNow,
+              framesReceived: p2pTelemetry?.inboundFramesReceivedTotal ?? null,
+              framesDecoded: p2pTelemetry?.inboundFramesDecodedTotal ?? null,
+              framesPresented: presentedFramesNow,
+              receivedFps: receivedStats.receivedFps ?? null,
+              decodedFps: receivedStats.decodedFps ?? null,
+              displayedFps: receivedStats.renderedFps ?? receivedStats.fps ?? null,
+              targetFps: requestedFpsVal,
+              bottleneckStage:
+                e2eMetrics.bottleneckStage !== 'optimal'
+                  ? e2eMetrics.bottleneckStage
+                  : bottleneck.stage,
+              overallStatus:
+                e2eMetrics.bottleneckStage !== 'optimal'
+                  ? 'degraded'
+                  : bottleneck.stage !== 'none'
+                    ? 'warning'
+                    : 'optimal',
+              miniTelaStalled: miniTelaStalledNow,
+            });
+            const structuredDiag = isP2pActive
+              ? p2pSessionRef.current?.getStructuredDiagnostics(presentedFramesNow) ?? null
+              : null;
+            const hasMeasuredStage =
+              pipelineStage.hasRealMedia &&
+              ((typeof receivedStats.receivedFps === 'number' &&
+                receivedStats.receivedFps > 0) ||
+                (typeof receivedStats.decodedFps === 'number' &&
+                  receivedStats.decodedFps > 0) ||
+                (typeof receivedStats.renderedFps === 'number' &&
+                  receivedStats.renderedFps > 0) ||
+                presentedFramesNow > 0);
+            const rawStageKey = !pipelineStage.allowGreen
+              ? pipelineStage.stage
+              : e2eMetrics.localVsyncLimited
+                ? 'vsync'
+                : e2eMetrics.bottleneckStage !== 'optimal'
+                  ? e2eMetrics.bottleneckStage
+                  : bottleneck.stage !== 'none'
+                    ? bottleneck.stage
+                    : 'optimal';
+            const rawTone: 'healthy' | 'warning' | 'degraded' = !pipelineStage.allowGreen
+              ? pipelineStage.tone === 'degraded'
+                ? 'degraded'
+                : 'warning'
+              : e2eMetrics.localVsyncLimited
+                ? 'warning'
+                : e2eMetrics.bottleneckStage === 'optimal' &&
+                    bottleneck.stage === 'none'
+                  ? 'healthy'
+                  : 'degraded';
+            const rawLabel = !pipelineStage.allowGreen
+              ? pipelineStage.label
+              : e2eMetrics.bottleneckStage !== 'optimal'
+                ? e2eMetrics.bottleneckLabel
+                : bottleneck.label;
+            const rawDetail = !pipelineStage.allowGreen
+              ? pipelineStage.reason
+              : e2eMetrics.bottleneckStage !== 'optimal'
+                ? e2eMetrics.bottleneckDetail
+                : bottleneck.detail;
+            const stabilizedPipeline = watchHealthStabilizerRef.current.push({
+              stageKey: rawStageKey,
+              tone: rawTone,
+              label: rawLabel,
+              detail: rawDetail,
+              hasMeasuredData: hasMeasuredStage,
+            });
+            const effectiveTone =
+              !pipelineStage.allowGreen && stabilizedPipeline.tone === 'healthy'
+                ? pipelineStage.tone
+                : !pipelineStage.allowGreen && !hasMeasuredStage
+                  ? pipelineStage.tone
+                  : stabilizedPipeline.tone;
+            const effectiveLabel = !pipelineStage.allowGreen
+              ? pipelineStage.label
+              : stabilizedPipeline.label;
+            const effectiveDetail = !pipelineStage.allowGreen
+              ? pipelineStage.reason
+              : stabilizedPipeline.detail;
             return (
               <div className="pt-3 border-t border-white/[0.06] space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold uppercase tracking-wider text-[#A1A1AA]">
-                    Diagnóstico de Pipeline & Latência (Desktop real)
+                    Diagnóstico de Pipeline & Latência ({isDesktopClient ? 'Desktop real' : 'Web real'}{isMobileWebClient ? ' · Mobile' : ''})
                   </span>
                   <span
                     className={`font-mono-tabular text-[11px] font-semibold ${
-                      e2eMetrics.bottleneckStage === 'optimal' &&
-                      bottleneck.stage === 'none'
-                        ? 'text-emerald-400'
-                        : 'text-[#FCA5A5]'
+                      effectiveTone === 'warning'
+                        ? 'text-amber-300'
+                        : effectiveTone === 'warming'
+                          ? 'text-[#A1A1AA]'
+                          : effectiveTone === 'healthy'
+                            ? 'text-emerald-400'
+                            : 'text-[#FCA5A5]'
                     }`}
                   >
-                    {e2eMetrics.bottleneckStage !== 'optimal'
-                      ? e2eMetrics.bottleneckLabel
-                      : bottleneck.label}
+                    {effectiveLabel}
                   </span>
                 </div>
                 <p className="text-[11px] text-[#A1A1AA]">
-                  {e2eMetrics.bottleneckStage !== 'optimal'
-                    ? e2eMetrics.bottleneckDetail
-                    : bottleneck.detail}
+                  {effectiveDetail}
                 </p>
+                {structuredDiag && (
+                  <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono-tabular text-[10px] text-[#A1A1AA]">
+                    <span>
+                      Sessão {structuredDiag.sessionId} · {structuredDiag.localPlatform} ← {structuredDiag.remotePlatform} · Estágio: {pipelineStage.label}
+                    </span>
+                    <span>
+                      Quadros rec/dec/exib: {structuredDiag.framesReceived ?? 0}/{structuredDiag.framesDecoded ?? 0}/{structuredDiag.framesPresented ?? 0}
+                      {structuredDiag.lastDisconnectReason
+                        ? ` · Último evento: ${structuredDiag.lastDisconnectReason}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono-tabular text-[11px]">
                   <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-2.5 py-2 space-y-0.5">
                     <span className="text-[10px] text-[#71717A] block">
-                      Cadeia de FPS (Alvo → Cap → Enc → Env → Rec → Exib)
+                      Cadeia de FPS (Alvo → Cap → Enc → Env → Rec → Dec → Exib)
                     </span>
                     <span className="text-[#E4E4E7] font-semibold">
                       {e2eMetrics.requestedFps} → {e2eMetrics.capturedFps ?? '—'} →{' '}
                       {e2eMetrics.encodedFps ?? '—'} → {e2eMetrics.sentFps ?? '—'} →{' '}
-                      {e2eMetrics.receivedFps ?? '—'} → {e2eMetrics.displayedFps ?? '—'}
+                      {e2eMetrics.receivedFps ?? '—'} → {e2eMetrics.decodedFps ?? '—'} →{' '}
+                      {e2eMetrics.displayedFps ?? '—'}
                     </span>
+                    <span
+                      data-testid="viewer-diagnostics-traffic-light"
+                      className={`text-[10px] font-semibold block truncate ${
+                        viewerTrafficLight.color === 'green'
+                          ? 'text-emerald-400'
+                          : viewerTrafficLight.color === 'yellow'
+                            ? 'text-amber-300'
+                            : 'text-[#FCA5A5]'
+                      }`}
+                      title={viewerTrafficLight.explanation}
+                    >
+                      Semáforo {viewerTrafficLight.badgeLabel}: {viewerTrafficLight.headline}
+                    </span>
+                    {miniTelaCurrentlyActive && miniBlackPresentedTiming && (
+                      <span className="text-[10px] text-[#A1A1AA] block truncate">
+                        Mini Tela (F9) Exib:{' '}
+                        {miniBlackPresentedTiming.presentedFps !== null
+                          ? `${Math.round(miniBlackPresentedTiming.presentedFps)} FPS`
+                          : '—'}
+                        {miniBlackPresentedTiming.frameTimeP50Ms !== null
+                          ? ` · p50/p95/p99: ${miniBlackPresentedTiming.frameTimeP50Ms.toFixed(1)}/${miniBlackPresentedTiming.frameTimeP95Ms?.toFixed(1) ?? '—'}/${miniBlackPresentedTiming.frameTimeP99Ms?.toFixed(1) ?? '—'} ms`
+                          : ''}
+                      </span>
+                    )}
                   </div>
                   <div className="rounded-lg border border-white/[0.06] bg-[#070506] px-2.5 py-2 space-y-0.5">
                     <span className="text-[10px] text-[#71717A] block">
@@ -5066,7 +5644,6 @@ export function WatchView({
       )}
 
       {canUseMiniBlack &&
-        !window.blackStreamDesktop?.toggleElectronMiniBlack &&
         miniPlayerMode === 'document-pip' &&
         docPipContainer &&
         !endedReason &&
@@ -5116,6 +5693,9 @@ export function WatchView({
             onClose={() => void handleCloseMiniPlayer()}
             onVideoElement={(pipEl) => {
               docPipVideoElRef.current = pipEl;
+            }}
+            onPresentedTiming={(snap) => {
+              setMiniBlackPresentedTiming(snap);
             }}
           />,
           docPipContainer,

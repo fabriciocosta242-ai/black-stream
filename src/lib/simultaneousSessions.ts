@@ -448,3 +448,117 @@ export function shouldKeepLiveStreamsSubscriptionActive(
     Boolean(state.watch)
   );
 }
+
+export type WindowLifecycleEventKind =
+  | 'blur'
+  | 'focus'
+  | 'visibility-hidden'
+  | 'visibility-visible'
+  | 'minimize'
+  | 'restore'
+  | 'alt-tab';
+
+export interface WindowSessionPreservationDecision {
+  preservePublish: boolean;
+  preserveWatch: boolean;
+  preserveVisibleSurface: boolean;
+  shouldNavigateHome: boolean;
+  event: WindowLifecycleEventKind;
+}
+
+/**
+ * Window focus, blur, Alt+Tab, minimize, restore, or visibility changes must NEVER
+ * terminate an active broadcast/watch session or force navigation back to the Home screen.
+ */
+export function shouldPreserveSessionOnWindowEvent(
+  state: SimultaneousSessionsState,
+  event: WindowLifecycleEventKind,
+): WindowSessionPreservationDecision {
+  const hasActivePublish = state.publish.isLive || state.publish.mounted;
+  const hasActiveWatch = Boolean(state.watch);
+  return {
+    preservePublish: hasActivePublish,
+    preserveWatch: hasActiveWatch,
+    preserveVisibleSurface: hasActivePublish || hasActiveWatch || state.visibleSurface !== 'shell',
+    shouldNavigateHome: false,
+    event,
+  };
+}
+
+export type AuthSignedOutResolution =
+  | 'preserve-active-session'
+  | 'account-switch'
+  | 'teardown-and-home';
+
+/**
+ * Guards against spurious SIGNED_OUT events triggered by multi-window token refresh races
+ * (e.g., main window + Mini Tela/Overlay or focus/visibility resync) so clicking outside
+ * BLACK STREAM or pressing Alt+Tab never kicks an active Watch/Broadcast session to Home.
+ */
+export function resolveAuthSignedOutAction(params: {
+  state: SimultaneousSessionsState;
+  previousUserId: string | null;
+  explicitLogout: boolean;
+  verifiedSessionUserId: string | null;
+  hasStoredSessionHint?: boolean;
+}): {
+  action: AuthSignedOutResolution;
+  reason: string;
+} {
+  if (params.explicitLogout) {
+    return {
+      action: 'teardown-and-home',
+      reason: 'explicit-user-logout',
+    };
+  }
+
+  const hasActiveSession =
+    params.state.publish.isLive ||
+    params.state.publish.mounted ||
+    Boolean(params.state.watch);
+
+  if (
+    params.previousUserId &&
+    params.verifiedSessionUserId &&
+    params.verifiedSessionUserId === params.previousUserId
+  ) {
+    return {
+      action: 'preserve-active-session',
+      reason: 'spurious-signed-out-valid-session-confirmed',
+    };
+  }
+
+  if (
+    params.previousUserId &&
+    params.verifiedSessionUserId &&
+    params.verifiedSessionUserId !== params.previousUserId
+  ) {
+    return {
+      action: 'account-switch',
+      reason: 'verified-different-account',
+    };
+  }
+
+  if (hasActiveSession && params.hasStoredSessionHint && params.previousUserId) {
+    return {
+      action: 'preserve-active-session',
+      reason: 'active-session-with-stored-auth-hint',
+    };
+  }
+
+  return {
+    action: 'teardown-and-home',
+    reason: 'confirmed-no-valid-session',
+  };
+}
+
+
+
+/** External start commands are one-shot; a late acknowledgement must not erase
+ * a more recent deliberate start request. Keep ownership at the persistent parent. */
+export function consumeBroadcastStartRequest<T extends { nonce: number }>(
+  pending: T | null,
+  consumedNonce: number,
+): T | null {
+  return pending?.nonce === consumedNonce ? null : pending;
+}

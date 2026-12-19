@@ -200,6 +200,8 @@ export class NativeP2PBroadcastSession {
   private tlsLibraryVersion: string | null = null;
   private audioActive = false;
   private audioMode = 'video-only';
+  private pendingPreStartSignals: P2PSignalEnvelope[] = [];
+  private signalingConnected = false;
 
   constructor(config: NativeP2PBroadcastSessionConfig) {
     this.config = config;
@@ -209,7 +211,11 @@ export class NativeP2PBroadcastSession {
         ? ((window as unknown as { blackStreamDesktop?: NativeDesktopEngineBridge })
             .blackStreamDesktop ?? null)
         : null);
-    this.signalingFactory = config.signalingFactory ?? connectP2PSignalingTransport;
+    this.signalingFactory = config.signalingFactory ?? ((params) => connectP2PSignalingTransport({
+      ...params,
+      onIncoming: (env) => { void this.handleIncomingSignal(env); },
+      onIngress: (kind, decision) => console.debug('[BLACK ENGINE Native] WS', kind, decision),
+    }));
   }
 
   getConnectedPeerCount(): number {
@@ -250,6 +256,7 @@ export class NativeP2PBroadcastSession {
       fromPeerId: this.config.bootstrap.peerId,
       fromRole: 'host',
       fromPublishing: true,
+      fromPlatform: 'desktop-windows',
       toPeerId: targetPeerId,
       msgId: this.nextMsgId(),
       sentAt: Date.now(),
@@ -259,6 +266,34 @@ export class NativeP2PBroadcastSession {
     } catch {
       // Transport queues outgoing messages during transient disconnects
     }
+  }
+
+  refreshIceServers(
+    nextIceServers: RTCIceServer[],
+    nextSignalingToken?: string,
+  ): void {
+    if (this.disconnected) return;
+    if (typeof nextSignalingToken === 'string' && nextSignalingToken.trim()) {
+      this.config.bootstrap.signalingToken = nextSignalingToken.trim();
+      this.transport?.updateSignalingToken?.(nextSignalingToken.trim());
+    }
+    if (Array.isArray(nextIceServers) && nextIceServers.length > 0) {
+      this.config.bootstrap.iceServers =
+        nextIceServers as P2PSignalingBootstrap['iceServers'];
+    }
+  }
+
+  getSignalingDiagnostics(): {
+    connected: boolean;
+    reconnectCount: number;
+    lastDisconnectReason: string | null;
+  } {
+    const diag = this.transport?.getDiagnostics?.();
+    return {
+      connected: diag ? diag.connected : this.signalingConnected,
+      reconnectCount: diag?.reconnectCount ?? 0,
+      lastDisconnectReason: diag?.lastDisconnectReason ?? null,
+    };
   }
 
   private handleNativeBridgeEvent(payload: Record<string, unknown>): void {
@@ -278,6 +313,7 @@ export class NativeP2PBroadcastSession {
         fromPeerId: this.config.bootstrap.peerId,
         fromRole: 'host',
         fromPublishing: true,
+        fromPlatform: 'desktop-windows',
         toPeerId: typeof raw.toPeerId === 'string' ? raw.toPeerId : undefined,
         msgId: typeof raw.msgId === 'string' ? raw.msgId : this.nextMsgId(),
         sdp: raw.sdp as RTCSessionDescriptionInit | undefined,
@@ -336,6 +372,7 @@ export class NativeP2PBroadcastSession {
     }
 
     if (eventType === 'exit' || eventType === 'session-stopped') {
+      this.started = false;
       const evt =
         payload.event && typeof payload.event === 'object'
           ? (payload.event as Record<string, unknown>)
@@ -396,14 +433,25 @@ export class NativeP2PBroadcastSession {
         this.knownPeers.add(envelope.fromPeerId);
       }
 
-      await this.bridge
-        .sendExperimentalNativeEngineSignal(envelope as unknown as Record<string, unknown>)
-        .catch((err) => {
-          this.config.callbacks?.onHelperError?.(
-            err instanceof Error ? err.message : String(err),
-            false,
-          );
-        });
+      if (!this.started) {
+        this.pendingPreStartSignals.push(envelope);
+        if (this.pendingPreStartSignals.length > 32) {
+          this.pendingPreStartSignals.shift();
+        }
+        return;
+      }
+
+      try {
+        const result = await this.bridge.sendExperimentalNativeEngineSignal(
+          envelope as unknown as Record<string, unknown>,
+        );
+        console.debug('[BLACK ENGINE Native] IPC', envelope.kind, result?.ok ? 'accepted' : 'rejected');
+        if (!result?.ok) {
+          this.config.callbacks?.onHelperError?.('Falha ao encaminhar sinal ao motor nativo.', false);
+        }
+      } catch {
+        this.config.callbacks?.onHelperError?.('Falha de comunicação IPC com o motor nativo.', false);
+      }
     }
   }
 
@@ -457,16 +505,29 @@ export class NativeP2PBroadcastSession {
         bootstrap: this.config.bootstrap,
       });
 
-      this.unsubSignalingMsg = this.transport.onMessage((env) => {
-        void this.handleIncomingSignal(env);
-      });
+      if (this.disconnected) {
+        await this.transport.disconnect();
+        throw new Error('Sessão nativa encerrada durante a sinalização.');
+      }
 
+      // The real factory registers before connect. Injected/custom transports
+      // retain their original subscription contract.
+      if (this.config.signalingFactory) {
+        this.unsubSignalingMsg = this.transport.onMessage((env) => {
+          void this.handleIncomingSignal(env);
+        });
+      }
+
+      this.signalingConnected = true;
       if (this.transport.onStatusChange) {
         this.unsubSignalingStatus = this.transport.onStatusChange((connected) => {
           if (this.disconnected) return;
+          this.signalingConnected = connected;
           if (connected) {
             this.config.callbacks?.onConnectionStateChange?.('connected');
-            void this.announceHostHello();
+            if (this.started) {
+              void this.announceHostHello();
+            }
           } else {
             this.config.callbacks?.onConnectionStateChange?.('reconnecting');
           }
@@ -517,6 +578,12 @@ export class NativeP2PBroadcastSession {
         startRes.audioMode ||
         (this.audioActive ? 'native-opus-wasapi' : 'video-only');
 
+      const queuedPreStart = this.pendingPreStartSignals.splice(0);
+      for (const queuedEnv of queuedPreStart) {
+        await this.handleIncomingSignal(queuedEnv);
+      }
+
+      if (!this.started || this.disconnected) throw new Error('Motor nativo encerrou durante a negociação.');
       this.config.callbacks?.onConnectionStateChange?.('connected');
       await this.announceHostHello();
 
@@ -570,7 +637,7 @@ export class NativeP2PBroadcastSession {
     if (!this.bridge?.getExperimentalNativeEngineStats) return null;
     try {
       const res = await this.bridge.getExperimentalNativeEngineStats();
-      return res?.stats ?? null;
+      return res?.ok && res.running ? res.stats ?? null : null;
     } catch {
       return null;
     }

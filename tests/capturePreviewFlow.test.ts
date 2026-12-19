@@ -240,7 +240,7 @@ test('Browser tab capture uses standard getDisplayMedia without CaptureControlle
     assert.equal('controller' in receivedOptions[0], false);
     assert.equal(env.controllersCreated.length, 0);
     assert.deepEqual(receivedOptions[0].video, {
-      frameRate: { ideal: 60 },
+      frameRate: { ideal: 60, max: 64 },
       displaySurface: 'browser',
     });
     assert.equal(receivedOptions[0].monitorTypeSurfaces, 'include');
@@ -288,7 +288,7 @@ test('External game window outside Chrome captures video and isolated game audio
     assert.equal('controller' in receivedOptions[0], false);
     assert.equal(env.controllersCreated.length, 0);
     assert.deepEqual(receivedOptions[0].video, {
-      frameRate: { ideal: 120 },
+      frameRate: { ideal: 120, max: 124 },
       displaySurface: 'window',
     });
     assert.equal(receivedOptions[0].windowAudio, 'window');
@@ -371,7 +371,7 @@ test('Entire screen (monitor) capture succeeds cleanly without CaptureController
     assert.equal('controller' in receivedOptions[0], false);
     assert.equal(env.controllersCreated.length, 0);
     assert.deepEqual(receivedOptions[0].video, {
-      frameRate: { ideal: 60 },
+      frameRate: { ideal: 60, max: 64 },
       displaySurface: 'monitor',
     });
     assert.equal(result.displaySurface, 'monitor');

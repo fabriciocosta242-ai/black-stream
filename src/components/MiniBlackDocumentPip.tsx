@@ -11,6 +11,10 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  PresentedFrameTimingTracker,
+  type PresentedFrameTimingSnapshot,
+} from '../lib/webStreamOptimization';
 
 export type MiniBlackQualityValue = 'auto' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
 
@@ -38,6 +42,7 @@ interface MiniBlackDocumentPipProps {
   onReturnToNormal: () => void;
   onClose: () => void;
   onVideoElement?: (el: HTMLVideoElement | null) => void;
+  onPresentedTiming?: (snapshot: PresentedFrameTimingSnapshot | null) => void;
 }
 
 export function MiniBlackDocumentPip({
@@ -64,9 +69,15 @@ export function MiniBlackDocumentPip({
   onReturnToNormal,
   onClose,
   onVideoElement,
+  onPresentedTiming,
 }: MiniBlackDocumentPipProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [independentPresentedFps, setIndependentPresentedFps] = useState<number | null>(
+    null,
+  );
+  const onPresentedTimingRef = useRef(onPresentedTiming);
+  onPresentedTimingRef.current = onPresentedTiming;
   const videoSid = videoTrack?.sid ?? null;
 
   useEffect(() => {
@@ -102,6 +113,79 @@ export function MiniBlackDocumentPip({
     };
   }, [videoTrack, videoSid, localPaused]);
 
+  // Independent real presented FPS measurement directly on the Mini Tela <video> element
+  // (zero re-capture, zero JPEG, never reuses main player FPS or received FPS).
+  useEffect(() => {
+    const el = videoRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (
+            cb: (now: number, metadata: { presentedFrames?: number }) => void,
+          ) => number;
+          cancelVideoFrameCallback?: (handle: number) => void;
+        })
+      | null;
+    if (!el || !videoTrack || localPaused) {
+      setIndependentPresentedFps(null);
+      onPresentedTimingRef.current?.(null);
+      return undefined;
+    }
+
+    const tracker = new PresentedFrameTimingTracker(180);
+    let active = true;
+    let rvfcHandle: number | null = null;
+    let lastEmitAt = 0;
+
+    const scheduleRvfc = () => {
+      if (!active || typeof el.requestVideoFrameCallback !== 'function') return;
+      rvfcHandle = el.requestVideoFrameCallback((now, metadata) => {
+        if (!active) return;
+        tracker.recordPresentation(now, metadata?.presentedFrames);
+        const wallNow = Date.now();
+        if (wallNow - lastEmitAt >= 500) {
+          lastEmitAt = wallNow;
+          const snap = tracker.getSnapshot();
+          setIndependentPresentedFps(
+            snap.presentedFps !== null ? Math.round(snap.presentedFps) : null,
+          );
+          onPresentedTimingRef.current?.(snap.sampleCount > 0 ? snap : null);
+        }
+        scheduleRvfc();
+      });
+    };
+
+    scheduleRvfc();
+
+    // Stall detector: if no frame is presented for >2s while unpaused, publish 0 FPS honestly
+    const watchdog = window.setInterval(() => {
+      if (!active) return;
+      const wallNow = Date.now();
+      if (lastEmitAt > 0 && wallNow - lastEmitAt > 2000) {
+        setIndependentPresentedFps(0);
+        onPresentedTimingRef.current?.({
+          presentedFps: 0,
+          frameTimeP50Ms: null,
+          frameTimeP95Ms: null,
+          frameTimeP99Ms: null,
+          sampleCount: 0,
+        });
+      }
+    }, 1000);
+
+    return () => {
+      active = false;
+      window.clearInterval(watchdog);
+      if (rvfcHandle !== null && typeof el.cancelVideoFrameCallback === 'function') {
+        try {
+          el.cancelVideoFrameCallback(rvfcHandle);
+        } catch {
+          // ignore
+        }
+      }
+      tracker.reset();
+      onPresentedTimingRef.current?.(null);
+    };
+  }, [videoTrack, videoSid, localPaused]);
+
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
@@ -116,29 +200,34 @@ export function MiniBlackDocumentPip({
     }
   }, [localPaused]);
 
+  const effectiveFpsLabel =
+    independentPresentedFps !== null
+      ? `${independentPresentedFps} FPS (Mini Tela)`
+      : fpsText;
+
   return (
     <div className="h-screen w-screen bg-[#060608] text-[#F7F7F8] flex flex-col overflow-hidden select-none">
-      {/* Top Bar */}
+      {/* Top Bar (frameless Electron drag strip, buttons stay clickable via .bs-window-drag) */}
       {controlsVisible && (
-        <header className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#12080B] border-b border-white/[0.1]">
+        <header className="bs-window-drag shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#12080B] border-b border-white/[0.1]">
           <div className="min-w-0 flex items-center gap-1.5">
             <span className="px-1.5 py-0.5 rounded bg-[#DC2626]/20 border border-[#DC2626]/45 text-[9px] font-bold uppercase tracking-wider text-[#FCA5A5] shrink-0">
-              Mini Black
+              Mini Tela
             </span>
             <span className="text-[11px] font-semibold text-white truncate">
               {title}
             </span>
             <span className="hidden sm:inline text-[10px] font-mono-tabular text-[#A1A1AA] shrink-0">
-              {resolutionText} · {fpsText}
+              {resolutionText} · {effectiveFpsLabel}
             </span>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="bs-no-drag flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => setControlsVisible(false)}
               title="Ocultar controles"
-              aria-label="Ocultar controles do Mini Black"
+              aria-label="Ocultar controles da Mini Tela"
               className="w-7 h-7 rounded-md bg-white/[0.05] hover:bg-white/[0.12] text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
             >
               <EyeOff className="w-3.5 h-3.5" />
@@ -161,8 +250,8 @@ export function MiniBlackDocumentPip({
             <button
               type="button"
               onClick={onClose}
-              title="Fechar Mini Black"
-              aria-label="Fechar Mini Black"
+              title="Fechar Mini Tela"
+              aria-label="Fechar Mini Tela"
               className="w-7 h-7 rounded-md bg-white/[0.05] hover:bg-[#DC2626]/30 text-[#D4D4D8] hover:text-white inline-flex items-center justify-center cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />

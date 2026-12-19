@@ -37,7 +37,7 @@ describe('Desktop Optimization — 1. Zero F9 (Mini Tela) & F10 (Mini Black) Dup
     );
   });
 
-  it('WatchView NEVER mounts in-app MiniPlayerOverlay or MiniBlackDocumentPip when Electron external Mini Tela is available', () => {
+  it('WatchView NEVER mounts in-app MiniPlayerOverlay in Electron and gates native zero-re-encode MiniBlackDocumentPip exclusively to Desktop Windows', () => {
     const src = readSource('src/views/WatchView.tsx');
     assert.match(
       src,
@@ -46,8 +46,13 @@ describe('Desktop Optimization — 1. Zero F9 (Mini Tela) & F10 (Mini Black) Dup
     );
     assert.match(
       src,
-      /!window\.blackStreamDesktop\?\.toggleElectronMiniBlack[\s\S]{0,260}<MiniBlackDocumentPip/,
-      'MiniBlackDocumentPip must not mount in Electron Desktop',
+      /const canUseMiniBlack = getPlatformCapabilities\(\)\.supportsMiniBlack/,
+      'canUseMiniBlack must derive strictly from getPlatformCapabilities().supportsMiniBlack',
+    );
+    assert.match(
+      src,
+      /canUseMiniBlack\s*&&[\s\S]{0,180}<MiniBlackDocumentPip/,
+      'MiniBlackDocumentPip must be strictly gated by canUseMiniBlack (Desktop Windows only)',
     );
   });
 
@@ -96,13 +101,13 @@ describe('Desktop Optimization — 2. High-Quality Binary Mini Tela Pipeline & 4
     const fullscreen = computeMiniBlackFrameProfile('fullscreen');
 
     assert.equal(compact.mimeType, 'image/jpeg');
-    assert.ok(compact.maxWidth >= 960, `Expected compact >= 960px, got ${compact.maxWidth}`);
-    assert.ok(compactHiDpi.maxWidth >= 960 && compactHiDpi.maxWidth <= 1280);
+    assert.ok(compact.maxWidth >= 720 && compact.maxWidth <= 960, `Expected crisp compact width 720-960px, got ${compact.maxWidth}`);
+    assert.ok(compactHiDpi.maxWidth >= 720 && compactHiDpi.maxWidth <= 960);
     assert.ok(compact.maxWidth < expanded.maxWidth);
     assert.ok(expanded.maxWidth < fullscreen.maxWidth);
-    assert.ok(fullscreen.maxWidth >= 1920);
-    assert.ok(fullscreen.baseIntervalMs <= 18, `Expected fullscreen <= 18ms (~60 FPS), got ${fullscreen.baseIntervalMs}`);
-    assert.ok(compact.quality >= 0.85, `Expected crisp quality >= 0.85, got ${compact.quality}`);
+    assert.ok(fullscreen.maxWidth >= 1280 && fullscreen.maxWidth <= 1920);
+    assert.ok(fullscreen.baseIntervalMs <= 16, `Expected fullscreen <= 16ms (60 FPS), got ${fullscreen.baseIntervalMs}`);
+    assert.ok(compact.quality >= 0.8, `Expected crisp quality >= 0.80, got ${compact.quality}`);
   });
 
   it('MiniBlackFrameScheduler emits binary Uint8Array packets, supports live updateOptions, and reports real stats', async () => {
@@ -459,7 +464,7 @@ describe('Desktop Optimization — 4. Smart Quality Engine & Real Diagnostics', 
 describe('Desktop Optimization — 5. Platform Isolation & Preservation of v1.0.3 / WASAPI / Web', () => {
   it('preserves package.json version 1.0.3, Stage 6 WASAPI addon, and Site v1.0.5 download URL', () => {
     const pkg = JSON.parse(readSource('package.json'));
-    assert.equal(pkg.version, '1.0.6');
+    assert.equal(pkg.version, '1.0.7');
 
     const wasapiAddon = readSource('native/windows-wasapi-loopback/src/addon.cpp');
     assert.match(wasapiAddon, /PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE/);
@@ -468,7 +473,7 @@ describe('Desktop Optimization — 5. Platform Isolation & Preservation of v1.0.
     const sidebar = readSource('src/components/Sidebar.tsx');
     assert.match(
       sidebar,
-      /https:\/\/github\.com\/fabriciocosta242-ai\/black-stream\/releases\/download\/v1\.0\.5\/BLACK-STREAM-Setup-1\.0\.5-x64\.exe/,
+      /https:\/\/github\.com\/fabriciocosta242-ai\/black-stream\/releases\/download\/v1\.0\.6\/BLACK-STREAM-Setup-1\.0\.6-x64\.exe/,
     );
   });
 });

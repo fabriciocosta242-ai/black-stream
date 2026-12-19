@@ -82,7 +82,14 @@ import {
   type StatsPrevSnapshot,
 } from '../lib/hardwareAcceleration';
 import { identifyPipelineBottleneck } from '../lib/desktopSmartQualityEngine';
-import { evaluateDesktopAdaptiveNetworkPlan } from '../lib/desktopVideoPipeline';
+import {
+  evaluateDesktopAdaptiveNetworkPlan,
+  resolveDesktopSimulcastLayerCap,
+} from '../lib/desktopVideoPipeline';
+import {
+  resolveWebSimulcastLayerCap,
+  WebBroadcastPerformanceGuard,
+} from '../lib/webStreamOptimization';
 import {
   NativeP2PBroadcastSession,
   resolveNativeCaptureTargetFromDesktopSource,
@@ -122,6 +129,7 @@ import type { TrackPublishOptions } from 'livekit-client';
 import {
   AdaptiveAudioBitrateController,
   buildDisplayAudioPublishOptions,
+  DESKTOP_AUDIO_BITRATE_OPTIONS,
   enforceAudioSenderEncoding,
   loadDesktopAudioBitrateKbps,
   readLiveAudioDiagnostics,
@@ -189,6 +197,7 @@ import {
   type ScreenCaptureResult,
 } from '../lib/streamClient';
 import {
+  computePerPeerBitrateBps,
   P2PRoomSession,
   type P2PSessionTelemetry,
 } from '../lib/p2pStreamEngine';
@@ -266,6 +275,7 @@ interface BroadcastViewProps {
     processHint?: string | null;
     shareAudio?: boolean;
   } | null;
+  onExternalStartRequestConsumed?: (nonce: number) => void;
   compactMode?: boolean;
   hasActiveWatchSession?: boolean;
   activeWatchRoomName?: string | null;
@@ -299,7 +309,8 @@ interface BroadcastViewProps {
 type BroadcastPhase = 'setup' | 'connecting' | 'live' | 'ended';
 
 const QUALITIES: StreamQuality[] = ['480p', '720p', '1080p', '1440p'];
-const FPS_OPTIONS: StreamFps[] = [30, 60, 90, 120];
+// 120 FPS internal pipeline support is preserved for future work; Desktop max selectable FPS is 90.
+const FPS_OPTIONS: StreamFps[] = [30, 60, 90];
 
 const EMPTY_DIAGNOSTICS: LiveEncoderDiagnostics = {
   encoderMode: 'unknown',
@@ -529,6 +540,7 @@ export function BroadcastView({
   userName,
   initialBroadcastMode,
   externalStartRequest = null,
+  onExternalStartRequestConsumed,
   compactMode = false,
   hasActiveWatchSession = false,
   activeWatchRoomName = null,
@@ -658,6 +670,10 @@ export function BroadcastView({
   const [floatingPanelOpen, setFloatingPanelOpen] = useState(false);
   const [liveControlsVisible, setLiveControlsVisible] = useState(true);
   const [confirmStopModalOpen, setConfirmStopModalOpen] = useState(false);
+  const [pendingNativeVideoSettings, setPendingNativeVideoSettings] = useState<{
+    quality: StreamQuality;
+    fps: StreamFps;
+  } | null>(null);
   const [shortcutConflictNotice, setShortcutConflictNotice] = useState<
     string | null
   >(null);
@@ -838,6 +854,7 @@ export function BroadcastView({
     encodedBytesTotal: number;
     framesSent: number;
     wgcFramesCaptured: number;
+    dxgiFramesCaptured: number;
   } | null>(null);
   const p2pAudioTrackRef = useRef<MediaStreamTrack | null>(null);
   const p2pTelemetryRef = useRef<P2PSessionTelemetry | null>(null);
@@ -850,6 +867,11 @@ export function BroadcastView({
     useState<StreamStabilitySummary | null>(null);
   const [gameCaptureDiagnosis, setGameCaptureDiagnosis] =
     useState<GameCaptureDiagnosis | null>(null);
+  const webPerfGuardRef = useRef<WebBroadcastPerformanceGuard>(
+    new WebBroadcastPerformanceGuard(),
+  );
+  const previewDisabledRef = useRef<boolean>(previewDisabled);
+  const lastGameDiagnosisKeyRef = useRef<string | null>(null);
   const heartbeat404RecoveryCountRef = useRef<number>(0);
   const selectedBroadcastModeRef = useRef<StreamMode>(selectedBroadcastMode);
   const activeStreamModeRef = useRef<StreamMode>(activeStreamMode);
@@ -865,6 +887,7 @@ export function BroadcastView({
   outgoingAudioMutedRef.current = outgoingAudioMuted;
   outgoingAudioVolumeRef.current = outgoingAudioVolume;
   diagnosticsExpandedRef.current = diagnosticsExpanded;
+  previewDisabledRef.current = previewDisabled;
   activeCapsRef.current = activeCaps;
   blackBoostConfigRef.current = blackBoostConfig;
   selectedBroadcastModeRef.current = selectedBroadcastMode;
@@ -982,6 +1005,47 @@ export function BroadcastView({
             }
           : null,
     });
+  }
+
+  function resolveEffectiveMaxExtraSimulcastLayers(
+    targetQuality: StreamQuality,
+    targetFps: StreamFps,
+    nvencPolicy: ReturnType<typeof getTargetedNvencPolicy>,
+    capsOverride?: HardwareCapabilitiesReport | null,
+  ): number | undefined {
+    const caps = capsOverride ?? activeCapsRef.current;
+    const gpu = caps?.gpu ?? null;
+    if (desktopPerfSupported) {
+      const effectiveGpu = resolveDesktopEffectiveGpuInfo(
+        gpu,
+        desktopSysTelemetryRef.current,
+        desktopGpuPreferenceRef.current,
+      );
+      const desktopCap = resolveDesktopSimulcastLayerCap({
+        gpuVendor: effectiveGpu?.vendor ?? gpu?.vendor ?? null,
+        isSoftwareRenderer: effectiveGpu?.isSoftwareRenderer ?? gpu?.isSoftwareRenderer,
+        hasHardwareEncode: caps?.encodeHardwareSupported ?? null,
+        hardwareMode: resolveEffectiveDesktopHardwareMode(
+          desktopGpuPreferenceRef.current,
+          hwMode,
+        ),
+        fps: targetFps,
+        quality: targetQuality,
+      });
+      return typeof nvencPolicy.maxExtraSimulcastLayers === 'number'
+        ? Math.min(nvencPolicy.maxExtraSimulcastLayers, desktopCap)
+        : desktopCap;
+    }
+    const webCap = resolveWebSimulcastLayerCap({
+      gpuVendor: gpu?.vendor ?? null,
+      isSoftwareRenderer: gpu?.isSoftwareRenderer,
+      hasHardwareEncode: caps?.encodeHardwareSupported ?? null,
+      fps: targetFps,
+      quality: targetQuality,
+    });
+    return typeof nvencPolicy.maxExtraSimulcastLayers === 'number'
+      ? Math.min(nvencPolicy.maxExtraSimulcastLayers, webCap)
+      : webCap;
   }
 
   function resolveCurrentP2pConnectionPath(): P2PConnectionPath {
@@ -1134,7 +1198,16 @@ export function BroadcastView({
     ) {
       return;
     }
+    // Do not acknowledge an auto-start while its setup prerequisites are blocked.
+    if (
+      externalStartRequest.autoStart &&
+      phase === 'setup' &&
+      (captureTestPhase === 'running' || (!isAuthenticated && authLoading))
+    ) {
+      return;
+    }
     lastHandledExternalStartNonceRef.current = externalStartRequest.nonce;
+    onExternalStartRequestConsumed?.(externalStartRequest.nonce);
     setSelectedBroadcastMode(externalStartRequest.mode);
     selectedBroadcastModeRef.current = externalStartRequest.mode;
     if (externalStartRequest.sourceId && externalStartRequest.sourceName) {
@@ -1154,20 +1227,23 @@ export function BroadcastView({
       desktopShareAudioRef.current = externalStartRequest.shareAudio;
     }
     if (externalStartRequest.autoStart && phase === 'setup') {
-      const reqSnapshot = externalStartRequest;
-      const timer = window.setTimeout(() => {
-        if (reqSnapshot.silentDesktopStart) {
-          latestShortcutActionsRef.current.startSilentDesktopBroadcast(
-            reqSnapshot,
-          );
-        } else {
-          latestShortcutActionsRef.current.startBroadcast();
-        }
-      }, 60);
-      return () => window.clearTimeout(timer);
+      // All source, mode and audio refs above are already updated synchronously.
+      if (externalStartRequest.silentDesktopStart) {
+        latestShortcutActionsRef.current.startSilentDesktopBroadcast(
+          externalStartRequest,
+        );
+      } else {
+        latestShortcutActionsRef.current.startBroadcast();
+      }
     }
-    return undefined;
-  }, [externalStartRequest, phase]);
+  }, [
+    externalStartRequest,
+    phase,
+    captureTestPhase,
+    isAuthenticated,
+    authLoading,
+    onExternalStartRequestConsumed,
+  ]);
 
   // Listen to Electron Mini Black (F10) AND Mini Tela (F9) broadcast commands across ALL phases (setup, connecting, live)
   useEffect(() => {
@@ -1220,7 +1296,8 @@ export function BroadcastView({
 
     const parseFpsPayload = (raw: unknown): StreamFps | null => {
       const n = Number(raw);
-      if (n === 30 || n === 60 || n === 90 || n === 120) return n;
+      if (n === 30 || n === 60 || n === 90) return n;
+      if (n === 120) return 90;
       return null;
     };
 
@@ -1366,7 +1443,7 @@ export function BroadcastView({
         ? ['480p', '720p', '1080p', '1440p', '2160p']
         : QUALITIES;
       const supportedFps: StreamFps[] = desktopPerfSupported
-        ? [30, 60, 90, 120]
+        ? [30, 60, 90]
         : [30, 60];
       const overlayHotkeyLabel =
         shortcutMap?.floatingPanelToggle?.enabled
@@ -1467,7 +1544,7 @@ export function BroadcastView({
       return true;
     });
     const supportedFps: StreamFps[] = desktopPerfSupported
-      ? [30, 60, 90, 120]
+      ? [30, 60, 90]
       : [30, 60];
 
     const compactRes =
@@ -1797,6 +1874,7 @@ export function BroadcastView({
   async function cleanupBroadcast(notifyServer: boolean) {
     if (endingRef.current) return;
     endingRef.current = true;
+    setPendingNativeVideoSettings(null);
     reconnectingLoopActiveRef.current = false;
     setIsNetworkReconnecting(false);
     setReconnectAttempt(0);
@@ -2214,6 +2292,12 @@ export function BroadcastView({
                     rejoined.p2p.signalingToken,
                   );
                 }
+                if (rejoined.p2p && nativeP2pSessionRef.current) {
+                  nativeP2pSessionRef.current.refreshIceServers(
+                    rejoined.p2p.iceServers as RTCIceServer[],
+                    rejoined.p2p.signalingToken,
+                  );
+                }
               })
               .catch(() => {
                 if (!cancelled) {
@@ -2260,18 +2344,27 @@ export function BroadcastView({
       if (cancelled) return;
       const session = sessionRef.current;
       const p2p = p2pSessionRef.current;
-      if (!session || !p2p || roomRef.current) return;
+      const nativeP2p = nativeP2pSessionRef.current;
+      if (!session || (!p2p && !nativeP2p) || roomRef.current) return;
       void refreshStreamIceCredentials({
         roomName: session.roomName,
         streamMode: activeStreamModeRef.current,
         hostSecret: session.hostSecret,
       })
         .then((res) => {
-          if (cancelled || !res || !p2pSessionRef.current) return;
-          p2pSessionRef.current.refreshIceServers(
-            res.iceServers as RTCIceServer[],
-            res.signalingToken,
-          );
+          if (cancelled || !res) return;
+          if (p2pSessionRef.current) {
+            p2pSessionRef.current.refreshIceServers(
+              res.iceServers as RTCIceServer[],
+              res.signalingToken,
+            );
+          }
+          if (nativeP2pSessionRef.current) {
+            nativeP2pSessionRef.current.refreshIceServers(
+              res.iceServers as RTCIceServer[],
+              res.signalingToken,
+            );
+          }
         })
         .catch(() => {
           // Non-fatal: active media stays alive and next cycle/ICE restart will retry
@@ -2293,6 +2386,8 @@ export function BroadcastView({
       statsSnapshotRef.current = null;
       audioStatsSnapshotRef.current = null;
       stabilityTrackerRef.current.reset();
+      webPerfGuardRef.current.reset();
+      lastGameDiagnosisKeyRef.current = null;
       setStabilitySummary(null);
       setGameCaptureDiagnosis(null);
       setP2pLiveTelemetry(null);
@@ -2586,6 +2681,14 @@ export function BroadcastView({
             typeof stats.encodedBytesTotal === 'number' ? stats.encodedBytesTotal : 0;
           const wgcFramesCaptured =
             typeof stats.wgcFramesCaptured === 'number' ? stats.wgcFramesCaptured : 0;
+          const dxgiFramesCaptured =
+            typeof stats.dxgiFramesCaptured === 'number' ? stats.dxgiFramesCaptured : 0;
+          const realAvgEncodeMs =
+            typeof stats.avgEncodeMs === 'number' &&
+            Number.isFinite(stats.avgEncodeMs) &&
+            stats.avgEncodeMs > 0
+              ? Number(stats.avgEncodeMs.toFixed(1))
+              : null;
           const poolDrops =
             typeof stats.poolBackpressureDrops === 'number'
               ? stats.poolBackpressureDrops
@@ -2635,8 +2738,11 @@ export function BroadcastView({
               instantBitrateBps = Math.round((dBytes * 8) / dtSec);
             }
             const dWgc = wgcFramesCaptured - prev.wgcFramesCaptured;
+            const dDxgi = dxgiFramesCaptured - prev.dxgiFramesCaptured;
             if (wgcFramesCaptured > 0 && dWgc >= 0) {
               instantCaptureFps = Math.round(dWgc / dtSec);
+            } else if (dxgiFramesCaptured > 0 && dDxgi >= 0) {
+              instantCaptureFps = Math.round(dDxgi / dtSec);
             } else {
               instantCaptureFps = instantEncodeFps;
             }
@@ -2648,6 +2754,7 @@ export function BroadcastView({
             encodedBytesTotal,
             framesSent: maxPeerFramesSent,
             wgcFramesCaptured,
+            dxgiFramesCaptured,
           };
 
           const capW =
@@ -2690,8 +2797,8 @@ export function BroadcastView({
             encodeFps: instantEncodeFps,
             sentFps: connectedPeers > 0 ? instantSentFps : instantEncodeFps,
             framesEncoded: encodedFrames,
-            encodeTimeMs: null,
-            encoderMode: 'hardware',
+            encodeTimeMs: realAvgEncodeMs,
+            encoderMode: encodedFrames > 0 ? 'hardware' : 'unknown',
             qualityLimitationReason: poolDrops > 0 ? 'cpu' : 'none',
             qualityLimitationDurationsDelta: null,
             packetLossRate: null,
@@ -2701,7 +2808,7 @@ export function BroadcastView({
 
           const nativeDiag: LiveEncoderDiagnostics = {
             ...EMPTY_DIAGNOSTICS,
-            encoderMode: 'hardware',
+            encoderMode: encodedFrames > 0 ? 'hardware' : 'unknown',
             codec: 'H.264',
             sourceWidth: capW,
             sourceHeight: capH,
@@ -2714,8 +2821,10 @@ export function BroadcastView({
             txHeight: outH,
             bitrateBps: instantBitrateBps,
             senderMaxBitrateBps: nativeTargetBps,
+            framesEncoded: encodedFrames,
+            encodeTimeMs: realAvgEncodeMs,
             encoderImplementation: encoderImpl,
-            powerEfficientEncoder: true,
+            powerEfficientEncoder: encodedFrames > 0,
             qualityLimitationReason: poolDrops > 0 ? 'cpu' : 'none',
             framesDropped: poolDrops + totalPeerDrops,
             keyFramesEncoded: totalKeyFramesSent,
@@ -2726,6 +2835,51 @@ export function BroadcastView({
 
           liveDiagRef.current = nativeDiag;
           setLiveDiag(nativeDiag);
+
+          // Unified BLACK BOOST control for BLACK ENGINE Native (applies real bitrate
+          // directly to Windows Media Foundation H.264 hardware encoder: AMD AMF / NVIDIA NVENC).
+          const nativeBaseBps = resolveTargetBitrateBps(
+            qualityRef.current,
+            fpsRef.current,
+            manualBitrateMbpsRef.current,
+            effectiveMaxManualBitrateMbps,
+          );
+          if (!bitrateControllerRef.current) {
+            bitrateControllerRef.current = new BroadcasterBitrateController(
+              nativeBaseBps,
+              {
+                quality: qualityRef.current,
+                fps: fpsRef.current,
+                manualBitrateMbps: manualBitrateMbpsRef.current,
+                blackBoostConfig: blackBoostConfigRef.current,
+                maxCustomBitrateMbps: effectiveMaxManualBitrateMbps,
+              },
+            );
+          }
+          const nativeBoostEval = bitrateControllerRef.current.evaluateExternalTransport({
+            transport: 'native',
+            actualBitrateBps: instantBitrateBps,
+            availableOutgoingBitrateBps: null,
+            rttMs: null,
+            jitterMs: null,
+            lossRate: totalPeerDrops > 0 ? 0.02 : 0,
+            bandwidthLimited: false,
+            encodeTimeMs: realAvgEncodeMs,
+            targetFps: fpsRef.current,
+            bottleneck: nativeBottleneck,
+            now,
+          });
+          blackBoostTelemetryRef.current = nativeBoostEval.telemetry;
+          setBlackBoostTelemetry(nativeBoostEval.telemetry);
+          if (
+            manualBitrateMbpsRef.current === null &&
+            !reconfiguringRef.current &&
+            (nativeBoostEval.changed ||
+              (targetMbps !== null &&
+                Math.abs(nativeBoostEval.effectiveTargetMbps - targetMbps) >= 0.5))
+          ) {
+            void nativeP2p.setBitrateMbps(nativeBoostEval.effectiveTargetMbps);
+          }
 
           if (meta?.hasAudio && stats.audioActive === true) {
             const audioDiag: LiveAudioDiagnostics = {
@@ -2807,6 +2961,15 @@ export function BroadcastView({
             sourceHeight: srcH,
             txHeight: txH,
           });
+          const perPeerTargetBps = computePerPeerBitrateBps(
+            {
+              quality: qualityRef.current,
+              fps: fpsRef.current,
+              manualBitrateMbps: manualBitrateMbpsRef.current,
+              maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+            },
+            Math.max(1, telemetry.connectedPeers),
+          );
           const p2pDiag: LiveEncoderDiagnostics = {
             ...EMPTY_DIAGNOSTICS,
             encoderMode: p2pEncoderMode,
@@ -2820,7 +2983,11 @@ export function BroadcastView({
             sentFps: realSentFps,
             txWidth: txW,
             txHeight: txH,
-            bitrateBps: telemetry.aggregateOutboundBitrateBps,
+            bitrateBps:
+              telemetry.perPeerOutboundBitrateBps ??
+              telemetry.aggregateOutboundBitrateBps,
+            senderMaxBitrateBps:
+              telemetry.appliedSenderMaxBitrateBps ?? perPeerTargetBps,
             framesEncoded: telemetry.framesEncoded ?? null,
             framesDropped: telemetry.framesDropped ?? null,
             encodeTimeMs: telemetry.encodeTimeMs ?? null,
@@ -2845,38 +3012,43 @@ export function BroadcastView({
           liveDiagRef.current = p2pDiag;
           setLiveDiag(p2pDiag);
           setP2pLiveTelemetry(telemetry);
-          setStabilitySummary(
-            stabilityTrackerRef.current.record({
-              timestamp: now,
-              targetFps: fpsRef.current,
-              capturedFps: p2pDiag.captureFps,
-              encodedFps: p2pDiag.encodeFps,
-              sentFps: p2pDiag.sentFps,
-              bitrateBps: p2pDiag.bitrateBps,
-              rttMs: p2pDiag.rttMs,
-              jitterMs: p2pDiag.jitterMs,
-              packetLossRate: p2pDiag.packetLossRate,
-              encodeTimeMs: p2pDiag.encodeTimeMs,
-            }),
-          );
-          setGameCaptureDiagnosis(
-            classifyGameCaptureDiagnosis({
-              targetFps: fpsRef.current,
-              capturedFps: p2pDiag.captureFps,
-              encodedFps: p2pDiag.encodeFps,
-              encodeTimeMs: p2pDiag.encodeTimeMs,
-              encoderMode: p2pDiag.encoderMode,
-              displaySurface: captureRef.current?.displaySurface ?? 'unknown',
-              sourceWidth: p2pDiag.sourceWidth,
-              sourceHeight: p2pDiag.sourceHeight,
-              encodedWidth: p2pDiag.txWidth,
-              encodedHeight: p2pDiag.txHeight,
-              crossAdapterCopyLikely:
-                (desktopSysTelemetryRef.current?.gpu?.gpuCount ?? 0) > 1 &&
-                desktopGpuPreferenceRef.current !== 'auto',
-              isDesktop: desktopPerfSupported,
-            }),
-          );
+          const nextP2pStability = stabilityTrackerRef.current.record({
+            timestamp: now,
+            targetFps: fpsRef.current,
+            capturedFps: p2pDiag.captureFps,
+            encodedFps: p2pDiag.encodeFps,
+            sentFps: p2pDiag.sentFps,
+            bitrateBps: p2pDiag.bitrateBps,
+            rttMs: p2pDiag.rttMs,
+            jitterMs: p2pDiag.jitterMs,
+            packetLossRate: p2pDiag.packetLossRate,
+            encodeTimeMs: p2pDiag.encodeTimeMs,
+          });
+          const nextP2pGameDiag = classifyGameCaptureDiagnosis({
+            targetFps: fpsRef.current,
+            capturedFps: p2pDiag.captureFps,
+            encodedFps: p2pDiag.encodeFps,
+            encodeTimeMs: p2pDiag.encodeTimeMs,
+            encoderMode: p2pDiag.encoderMode,
+            displaySurface: captureRef.current?.displaySurface ?? 'unknown',
+            sourceWidth: p2pDiag.sourceWidth,
+            sourceHeight: p2pDiag.sourceHeight,
+            encodedWidth: p2pDiag.txWidth,
+            encodedHeight: p2pDiag.txHeight,
+            crossAdapterCopyLikely:
+              (desktopSysTelemetryRef.current?.gpu?.gpuCount ?? 0) > 1 &&
+              desktopGpuPreferenceRef.current !== 'auto',
+            isDesktop: desktopPerfSupported,
+          });
+          const nextP2pDiagKey = `${nextP2pGameDiag.category}|${nextP2pGameDiag.title}`;
+          if (
+            diagnosticsExpandedRef.current ||
+            lastGameDiagnosisKeyRef.current !== nextP2pDiagKey
+          ) {
+            lastGameDiagnosisKeyRef.current = nextP2pDiagKey;
+            setStabilitySummary(nextP2pStability);
+            setGameCaptureDiagnosis(nextP2pGameDiag);
+          }
           diagnosticHistoryRef.current.push(
             createBroadcasterDiagnosticSample(p2pDiag, now),
           );
@@ -2955,16 +3127,82 @@ export function BroadcastView({
             manualFpsLocked: desktopManualLockRef.current,
             previousBitrateScale: p2pNetEval.recommendedBitrateScale,
           });
+          if (!bitrateControllerRef.current) {
+            bitrateControllerRef.current = new BroadcasterBitrateController(
+              targetP2pBitrateBps,
+              {
+                quality: qualityRef.current,
+                fps: fpsRef.current,
+                manualBitrateMbps: manualBitrateMbpsRef.current,
+                blackBoostConfig: blackBoostConfigRef.current,
+                maxCustomBitrateMbps: effectiveMaxManualBitrateMbps,
+              },
+            );
+          }
+          const p2pBoostEval = bitrateControllerRef.current.evaluateExternalTransport({
+            transport: 'p2p',
+            actualBitrateBps:
+              telemetry.perPeerOutboundBitrateBps ??
+              telemetry.aggregateOutboundBitrateBps,
+            availableOutgoingBitrateBps: telemetry.availableOutgoingBitrateBps ?? null,
+            rttMs: telemetry.rttMs,
+            jitterMs: telemetry.jitterMs,
+            lossRate: telemetry.packetLossRate,
+            bandwidthLimited: telemetry.qualityLimitationReason === 'bandwidth',
+            encodeTimeMs: telemetry.encodeTimeMs ?? null,
+            targetFps: fpsRef.current,
+            bottleneck: p2pBottleneck,
+            now,
+          });
+          blackBoostTelemetryRef.current = p2pBoostEval.telemetry;
+          setBlackBoostTelemetry(p2pBoostEval.telemetry);
+
           if (
             manualBitrateMbpsRef.current === null &&
             !reconfiguringRef.current &&
             telemetry.connectedPeers > 0
           ) {
-            const effectiveScale = Math.min(
+            const networkCapScale = Math.min(
               p2pNetEval.recommendedBitrateScale,
               desktopNetPlan.effectiveBitrateScale,
             );
+            // When network is under pressure (< 1.0), honor congestion cap immediately to protect FPS;
+            // when network is clean (=== 1.0), allow Black Boost scale (balanced/high/custom) to apply.
+            const effectiveScale =
+              networkCapScale < 0.99
+                ? Math.min(networkCapScale, p2pBoostEval.scale)
+                : p2pBoostEval.scale;
             void p2p.applyAdaptiveBitrateScale(effectiveScale);
+          }
+
+          // Adaptive CPU/GPU freeze guard for P2P broadcasts (critical on Site/Web
+          // browsers & non-locked hosts where unguarded software/iGPU encode freezes the PC).
+          if (
+            !reconfiguringRef.current &&
+            telemetry.connectedPeers > 0 &&
+            (!desktopPerfSupported ||
+              (!desktopManualLockRef.current &&
+                p2pDiag.qualityLimitationReason === 'cpu'))
+          ) {
+            const guardEval = webPerfGuardRef.current.evaluate({
+              targetFps: fpsRef.current,
+              encodeFps: p2pDiag.encodeFps,
+              captureFps: p2pDiag.captureFps,
+              encodeTimeMs: p2pDiag.encodeTimeMs,
+              encoderMode: p2pDiag.encoderMode,
+              qualityLimitationReason: p2pDiag.qualityLimitationReason,
+              now,
+            });
+            if (guardEval.changed) {
+              if (guardEval.state.disableLocalPreview && !previewDisabledRef.current) {
+                setPreviewDisabled(true);
+              }
+              void p2p.applyAdaptivePerformanceGuard({
+                scaleStep: guardEval.state.scaleStep,
+                maxFpsCap: guardEval.state.maxFpsCap,
+              });
+              setHardwareNotice(guardEval.state.notice);
+            }
           }
 
           const hwProfile =
@@ -3017,6 +3255,13 @@ export function BroadcastView({
             audioDiagnostics: captureRef.current?.hasTabAudio
               ? liveAudioDiagRef.current
               : null,
+            originDiagnostics: buildOriginDiagnostics(
+              p2pDiag,
+              captureRef.current,
+              liveAudioDiagRef.current,
+              null,
+              null,
+            ),
             blackEngine: p2pEngineSnap,
           });
         } catch {
@@ -3066,38 +3311,43 @@ export function BroadcastView({
         ) {
           setLiveDiag(diagnostics);
         }
-        setStabilitySummary(
-          stabilityTrackerRef.current.record({
-            timestamp: Date.now(),
-            targetFps: fpsRef.current,
-            capturedFps: diagnostics.captureFps,
-            encodedFps: diagnostics.encodeFps,
-            sentFps: diagnostics.sentFps,
-            bitrateBps: diagnostics.bitrateBps,
-            rttMs: diagnostics.rttMs,
-            jitterMs: diagnostics.jitterMs,
-            packetLossRate: diagnostics.packetLossRate,
-            encodeTimeMs: diagnostics.encodeTimeMs,
-          }),
-        );
-        setGameCaptureDiagnosis(
-          classifyGameCaptureDiagnosis({
-            targetFps: fpsRef.current,
-            capturedFps: diagnostics.captureFps,
-            encodedFps: diagnostics.encodeFps,
-            encodeTimeMs: diagnostics.encodeTimeMs,
-            encoderMode: diagnostics.encoderMode,
-            displaySurface: captureRef.current?.displaySurface ?? 'unknown',
-            sourceWidth: diagnostics.sourceWidth,
-            sourceHeight: diagnostics.sourceHeight,
-            encodedWidth: diagnostics.txWidth,
-            encodedHeight: diagnostics.txHeight,
-            crossAdapterCopyLikely:
-              (desktopSysTelemetryRef.current?.gpu?.gpuCount ?? 0) > 1 &&
-              desktopGpuPreferenceRef.current !== 'auto',
-            isDesktop: desktopPerfSupported,
-          }),
-        );
+        const nextLkStability = stabilityTrackerRef.current.record({
+          timestamp: Date.now(),
+          targetFps: fpsRef.current,
+          capturedFps: diagnostics.captureFps,
+          encodedFps: diagnostics.encodeFps,
+          sentFps: diagnostics.sentFps,
+          bitrateBps: diagnostics.bitrateBps,
+          rttMs: diagnostics.rttMs,
+          jitterMs: diagnostics.jitterMs,
+          packetLossRate: diagnostics.packetLossRate,
+          encodeTimeMs: diagnostics.encodeTimeMs,
+        });
+        const nextLkGameDiag = classifyGameCaptureDiagnosis({
+          targetFps: fpsRef.current,
+          capturedFps: diagnostics.captureFps,
+          encodedFps: diagnostics.encodeFps,
+          encodeTimeMs: diagnostics.encodeTimeMs,
+          encoderMode: diagnostics.encoderMode,
+          displaySurface: captureRef.current?.displaySurface ?? 'unknown',
+          sourceWidth: diagnostics.sourceWidth,
+          sourceHeight: diagnostics.sourceHeight,
+          encodedWidth: diagnostics.txWidth,
+          encodedHeight: diagnostics.txHeight,
+          crossAdapterCopyLikely:
+            (desktopSysTelemetryRef.current?.gpu?.gpuCount ?? 0) > 1 &&
+            desktopGpuPreferenceRef.current !== 'auto',
+          isDesktop: desktopPerfSupported,
+        });
+        const nextLkDiagKey = `${nextLkGameDiag.category}|${nextLkGameDiag.title}`;
+        if (
+          diagnosticsExpandedRef.current ||
+          lastGameDiagnosisKeyRef.current !== nextLkDiagKey
+        ) {
+          lastGameDiagnosisKeyRef.current = nextLkDiagKey;
+          setStabilitySummary(nextLkStability);
+          setGameCaptureDiagnosis(nextLkGameDiag);
+        }
 
         audioStatsSnapshotRef.current = audioRes.nextSnapshot;
         const prevAudioDiag = liveAudioDiagRef.current;
@@ -3273,6 +3523,28 @@ export function BroadcastView({
           (!hasSimulcastLayers ||
             perfEval.state.extraLayersDisabled ||
             !hasActiveExtraLayers);
+
+        // On Site/Web LiveKit broadcasts, also protect the host PC from CPU freeze
+        // by pausing local preview and capping excessive FPS under sustained overload.
+        if (!desktopPerfSupported && !reconfiguringRef.current) {
+          const webGuardEval = webPerfGuardRef.current.evaluate({
+            targetFps: fpsRef.current,
+            encodeFps: diagnostics.encodeFps,
+            captureFps: diagnostics.captureFps,
+            encodeTimeMs: diagnostics.encodeTimeMs,
+            encoderMode: diagnostics.encoderMode,
+            qualityLimitationReason: diagnostics.qualityLimitationReason,
+            now,
+          });
+          if (webGuardEval.changed) {
+            if (webGuardEval.state.disableLocalPreview && !previewDisabledRef.current) {
+              setPreviewDisabled(true);
+            }
+            if (webGuardEval.state.notice) {
+              setHardwareNotice(webGuardEval.state.notice);
+            }
+          }
+        }
 
         if (
           (perfEval.needsSenderUpdate || shouldReassertExtraLayerDisable) &&
@@ -3662,7 +3934,12 @@ export function BroadcastView({
       nativeHeight: capture.actualHeight,
       manualBitrateMbps: manualBitrateMbpsRef.current,
       maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
-      maxExtraSimulcastLayers: nvencPolicy.maxExtraSimulcastLayers,
+      maxExtraSimulcastLayers: resolveEffectiveMaxExtraSimulcastLayers(
+        targetQuality,
+        targetFps,
+        nvencPolicy,
+        resolvedCaps,
+      ),
     });
 
     const serverVersion = (
@@ -4334,6 +4611,7 @@ export function BroadcastView({
               nativeWidth: cap?.actualWidth ?? null,
               nativeHeight: cap?.actualHeight ?? null,
               manualBitrateMbps: manualBitrateMbpsRef.current,
+              maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
               scalabilityMode: target.scalabilityMode,
               preserveResolutionAt60Fps:
                 microNvencPolicy.preserveResolutionAt60Fps,
@@ -4415,6 +4693,7 @@ export function BroadcastView({
           nativeWidth: cap.actualWidth,
           nativeHeight: cap.actualHeight,
           manualBitrateMbps: manualBitrateMbpsRef.current,
+          maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
           preserveResolutionAt60Fps:
             reconnectNvencPolicy.preserveResolutionAt60Fps,
         });
@@ -4516,7 +4795,13 @@ export function BroadcastView({
       nativeWidth: capture.actualWidth,
       nativeHeight: capture.actualHeight,
       manualBitrateMbps: manualBitrateMbpsRef.current,
-      maxExtraSimulcastLayers: initialNvencPolicy.maxExtraSimulcastLayers,
+      maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+      maxExtraSimulcastLayers: resolveEffectiveMaxExtraSimulcastLayers(
+        targetQuality,
+        targetFps,
+        initialNvencPolicy,
+        resolvedCaps,
+      ),
     });
     let sessionManager: AdaptiveEncoderSessionManager | null =
       encoderSessionRef.current;
@@ -4723,6 +5008,12 @@ export function BroadcastView({
     requestedCodecRef.current = resolvedP2pPrimaryCodec;
     requestedHwModeRef.current = effectiveP2pHwMode;
 
+    // BLACK BOOST only applies to LiveKit adaptive automatic bitrate sessions;
+    // clear any previous LiveKit controller/telemetry when starting P2P.
+    bitrateControllerRef.current = null;
+    blackBoostTelemetryRef.current = null;
+    setBlackBoostTelemetry(null);
+
     const p2p = new P2PRoomSession({
       roomName,
       bootstrap,
@@ -4836,6 +5127,8 @@ export function BroadcastView({
       quality: targetQuality,
       fps: targetFps,
       manualBitrateMbps: manualBitrateMbpsRef.current,
+      maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+      manualResolutionLock: desktopManualLockRef.current,
       nativeWidth: capture.actualWidth,
       nativeHeight: capture.actualHeight,
       preferredCodec: resolvedP2pPrimaryCodec,
@@ -5488,6 +5781,8 @@ export function BroadcastView({
             quality: curQuality,
             fps: curFps,
             manualBitrateMbps: manualBitrateMbpsRef.current,
+            maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+            manualResolutionLock: desktopManualLockRef.current,
             nativeWidth: newCapture.actualWidth,
             nativeHeight: newCapture.actualHeight,
           },
@@ -5599,6 +5894,7 @@ export function BroadcastView({
         quality: curQuality,
         fps: curFps,
         manualBitrateMbps: manualBitrateMbpsRef.current,
+        maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
         scalabilityMode: publishPlanRef.current?.scalabilityMode,
         performanceScaleStep: 1,
         disableExtraSimulcastLayers: false,
@@ -6784,10 +7080,11 @@ export function BroadcastView({
     const cap = captureRef.current;
     const session = sessionRef.current;
     if (nativeP2p && !cap) {
+      if (!session || endingRef.current || reconfiguringRef.current || isSwitchingSourceRef.current) return;
       if (nextQuality !== qualityRef.current || nextFps !== fpsRef.current) {
-        setSwitchSourceNotice(
-          'Alterar resolução ou FPS no BLACK ENGINE NATIVE exige reiniciar a transmissão. O bitrate pode ser ajustado ao vivo.',
-        );
+        setConfirmStopModalOpen(false);
+        setPendingNativeVideoSettings({ quality: nextQuality, fps: nextFps });
+        setSwitchSourceNotice(null);
       }
       return;
     }
@@ -6865,7 +7162,12 @@ export function BroadcastView({
           nativeWidth: nextCapture.actualWidth,
           nativeHeight: nextCapture.actualHeight,
           manualBitrateMbps: manualBitrateMbpsRef.current,
-          maxExtraSimulcastLayers: nextNvencPolicy.maxExtraSimulcastLayers,
+          maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
+          maxExtraSimulcastLayers: resolveEffectiveMaxExtraSimulcastLayers(
+            nextQuality,
+            nextFps,
+            nextNvencPolicy,
+          ),
         });
         const currentExtraLayerCount =
           publishConfigRef.current?.simulcastLayers.length ?? -1;
@@ -6947,6 +7249,7 @@ export function BroadcastView({
               nativeWidth: nextCapture.actualWidth,
               nativeHeight: nextCapture.actualHeight,
               manualBitrateMbps: manualBitrateMbpsRef.current,
+              maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
               scalabilityMode: publishPlanRef.current?.scalabilityMode,
               performanceScaleStep: perfCtrl.getScaleStep(),
               disableExtraSimulcastLayers: perfCtrl.areExtraLayersDisabled(),
@@ -7100,7 +7403,11 @@ export function BroadcastView({
       nativeHeight: cap.actualHeight,
       manualBitrateMbps: normalizedManual,
       maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
-      maxExtraSimulcastLayers: bitrateNvencPolicy.maxExtraSimulcastLayers,
+      maxExtraSimulcastLayers: resolveEffectiveMaxExtraSimulcastLayers(
+        curQuality,
+        curFps,
+        bitrateNvencPolicy,
+      ),
     });
 
     if (publishConfigRef.current) {
@@ -7241,6 +7548,7 @@ export function BroadcastView({
         nativeHeight: cap.actualHeight,
         bitrateScale: bitrateControllerRef.current?.getCurrentScale() ?? 1,
         manualBitrateMbps: manualBitrateMbpsRef.current,
+        maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
         scalabilityMode: publishPlanRef.current?.scalabilityMode,
         performanceScaleStep: evalRes.state.scaleStep,
         disableExtraSimulcastLayers: evalRes.state.extraLayersDisabled,
@@ -7298,7 +7606,57 @@ export function BroadcastView({
     }, 2500);
   }
 
+  async function confirmNativeVideoSettings() {
+    const requested = pendingNativeVideoSettings;
+    if (!requested || !nativeP2pSessionRef.current || !sessionRef.current ||
+        endingRef.current || reconfiguringRef.current || isSwitchingSourceRef.current) return;
+    setPendingNativeVideoSettings(null);
+    setConfirmStopModalOpen(false);
+    setDesktopPickerPurpose(null);
+    setSimultaneousWatchPickerOpen(false);
+    isUserEndingRef.current = true;
+    reconfiguringRef.current = true;
+    setIsUpdatingSettings(true);
+    try {
+      await cleanupBroadcast(true);
+      setPreviewDisabled(true);
+      setDiagnosticsExpanded(false);
+      setCaptureResult(null);
+      setActiveStream(null);
+      setPrivateAccessCode(null);
+      setGuestInviteExpiresAt(null);
+      setGuestInviteRevoked(false);
+      setErrorMessage(null);
+      setErrorDetail(null);
+      setQuality(requested.quality);
+      setFps(requested.fps);
+      qualityRef.current = requested.quality;
+      fpsRef.current = requested.fps;
+      if (desktopPerfSupported) {
+        desktopManualLockRef.current = true;
+        setDesktopPerfProfile((prev) =>
+          saveDesktopPerformanceProfile({
+            ...prev,
+            mode: 'manual',
+            quality: requested.quality,
+            fps: requested.fps,
+          }),
+        );
+      }
+      setPhase('setup');
+    } catch {
+      // The local session is already invalidated by cleanupBroadcast; do not auto-start.
+      setErrorMessage('Não foi possível confirmar o encerramento da sala. Verifique a conexão e tente novamente.');
+      setPhase('ended');
+    } finally {
+      reconfiguringRef.current = false;
+      setIsUpdatingSettings(false);
+    }
+  }
+
   async function handleStopBroadcast() {
+    if (endingRef.current) return;
+    setPendingNativeVideoSettings(null);
     isUserEndingRef.current = true;
     reconnectingLoopActiveRef.current = false;
     setIsNetworkReconnecting(false);
@@ -8351,7 +8709,7 @@ export function BroadcastView({
               <span className="block text-xs font-medium text-[#A1A1AA] mb-2">
                 FPS da transmissão
               </span>
-              <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#070506] border border-white/[0.08]">
                 {FPS_OPTIONS.map((f) => {
                   const selected = fps === f;
                   return (
@@ -8519,6 +8877,32 @@ export function BroadcastView({
                   aria-label="Volume do áudio enviado aos espectadores"
                   className="w-full accent-[#DC2626] cursor-pointer disabled:opacity-45"
                 />
+                {getPlatformCapabilities().isWindowsDesktop && (
+                  <div className="pt-1.5 border-t border-white/[0.06] space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-[#71717A]">
+                      <span>Qualidade Opus (Desktop)</span>
+                      <span className="font-mono-tabular text-[#D4D4D8]">
+                        {desktopAudioBitrateKbps} kbps
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {DESKTOP_AUDIO_BITRATE_OPTIONS.map((kbps) => (
+                        <button
+                          key={kbps}
+                          type="button"
+                          onClick={() => void applyDesktopAudioBitrateSetting(kbps)}
+                          className={`min-h-[26px] rounded-md text-[10px] font-mono-tabular font-semibold transition-colors cursor-pointer ${
+                            desktopAudioBitrateKbps === kbps
+                              ? 'bg-[#DC2626] text-white'
+                              : 'bg-[#140E10] text-[#A1A1AA] hover:text-white border border-white/[0.08]'
+                          }`}
+                        >
+                          {kbps}k
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </section>
@@ -8626,6 +9010,12 @@ export function BroadcastView({
               gameCaptureDiagnosis={gameCaptureDiagnosis}
               connectionPathLabel={p2pLiveTelemetry?.connectionPathLabel ?? null}
               signalingConnected={p2pLiveTelemetry?.signalingConnected ?? null}
+              dtlsState={p2pLiveTelemetry?.dtlsState ?? null}
+              selectedCandidatePairLabel={
+                p2pLiveTelemetry?.selectedCandidatePair
+                  ? `${p2pLiveTelemetry.selectedCandidatePair.localCandidateType ?? '?'}→${p2pLiveTelemetry.selectedCandidatePair.remoteCandidateType ?? '?'}${p2pLiveTelemetry.selectedCandidatePair.protocol ? ` (${p2pLiveTelemetry.selectedCandidatePair.protocol})` : ''}`
+                  : null
+              }
               recoveryAttempts={p2pLiveTelemetry?.recoveryAttempts ?? null}
               lastDisconnectReason={p2pLiveTelemetry?.lastDisconnectReason ?? null}
             />
@@ -8818,20 +9208,34 @@ export function BroadcastView({
               <div className="col-span-2 grid grid-cols-2 gap-4">
                 <div>
                   <span className="block text-[#71717A]">
-                    maxBitrate aplicado (sender)
+                    Bitrate solicitado / sender
                   </span>
                   <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
                     {formatBitrate(liveDiag.senderMaxBitrateBps)}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                    Solicitado:{' '}
+                    {manualBitrateMbps !== null
+                      ? `${manualBitrateMbps} Mbps (manual)`
+                      : `${formatBitrate(getBitrateForPreset(quality, fps))} (auto)`}
                   </span>
                 </div>
 
                 <div>
                   <span className="block text-[#71717A]">
-                    Bitrate real (em uso)
+                    Bitrate real (enviado)
                   </span>
                   <span className="mt-0.5 block font-mono-tabular text-sm font-medium text-white">
                     {formatBitrate(liveDiag.bitrateBps)}
                   </span>
+                  {p2pLiveTelemetry &&
+                    p2pLiveTelemetry.connectedPeers > 1 &&
+                    p2pLiveTelemetry.aggregateOutboundBitrateBps !== null && (
+                      <span className="mt-0.5 block text-[11px] font-mono-tabular text-[#71717A]">
+                        Upload total ({p2pLiveTelemetry.connectedPeers} peers):{' '}
+                        {formatBitrate(p2pLiveTelemetry.aggregateOutboundBitrateBps)}
+                      </span>
+                    )}
                 </div>
               </div>
 
@@ -9239,6 +9643,42 @@ export function BroadcastView({
           />
         )}
 
+        {pendingNativeVideoSettings && !confirmStopModalOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bs-confirm-native-video-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          >
+            <div className="bs-fx-panel bs-fx-border w-full max-w-sm rounded-2xl border border-[#DC2626]/45 bg-[#0B080A] p-6 space-y-4 shadow-2xl">
+              <h2 id="bs-confirm-native-video-title" className="font-display text-lg font-bold text-white">
+                Alterar qualidade ou FPS?
+              </h2>
+              <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                Para usar {formatStreamQualityLabel(pendingNativeVideoSettings.quality)} a {pendingNativeVideoSettings.fps} FPS,
+                a transmissão atual será encerrada e os espectadores serão desconectados.
+                Você voltará às configurações, sem iniciar outra transmissão automaticamente.
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setPendingNativeVideoSettings(null)}
+                  className="min-h-[42px] px-4 rounded-xl border border-white/[0.12] bg-[#150E11] hover:bg-white/[0.08] text-xs font-semibold text-[#E4E4E7] cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void confirmNativeVideoSettings()}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#EF4444] text-xs font-semibold text-white cursor-pointer"
+                >
+                  Confirmar alteração
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {confirmStopModalOpen && (
           <div
             role="dialog"
@@ -9612,7 +10052,18 @@ export function BroadcastView({
                     <button
                       key={q}
                       type="button"
-                      onClick={() => setQuality(q)}
+                      onClick={() => {
+                        setQuality(q);
+                        if (desktopPerfSupported) {
+                          setDesktopPerfProfile((prev) =>
+                            saveDesktopPerformanceProfile({
+                              ...prev,
+                              mode: 'manual',
+                              quality: q,
+                            }),
+                          );
+                        }
+                      }}
                       className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-semibold font-mono-tabular transition-all cursor-pointer whitespace-nowrap ${
                         selected
                           ? 'bg-[#DC2626] text-white'
@@ -9646,18 +10097,29 @@ export function BroadcastView({
                     'FPS indica quantas imagens por segundo são enviadas na transmissão. Quanto maior o valor, mais suave e fluido fica o movimento do jogo.',
                     '• 30 FPS: leve e econômico, ideal para telas estáticas ou internet mais limitada.',
                     '• 60 FPS: padrão recomendado para jogos — excelente fluidez com bom equilíbrio de desempenho.',
-                    '• 90 / 120 FPS: movimento ultra suave para monitores de alta taxa de atualização, exigindo PC e upload mais fortes.',
+                    '• 90 FPS: movimento mais fluido para monitores de alta taxa de atualização, exigindo PC e upload mais fortes.',
                   ]}
                 />
               </div>
-              <div className="grid grid-cols-4 gap-2 p-1.5 rounded-xl bg-[#070506] border border-white/[0.08]">
+              <div className="grid grid-cols-3 gap-2 p-1.5 rounded-xl bg-[#070506] border border-white/[0.08]">
                 {FPS_OPTIONS.map((f) => {
                   const selected = fps === f;
                   return (
                     <button
                       key={f}
                       type="button"
-                      onClick={() => setFps(f)}
+                      onClick={() => {
+                        setFps(f);
+                        if (desktopPerfSupported) {
+                          setDesktopPerfProfile((prev) =>
+                            saveDesktopPerformanceProfile({
+                              ...prev,
+                              mode: 'manual',
+                              fps: f,
+                            }),
+                          );
+                        }
+                      }}
                       className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-semibold font-mono-tabular transition-all cursor-pointer whitespace-nowrap ${
                         selected
                           ? 'bg-[#DC2626] text-white'
@@ -9671,7 +10133,9 @@ export function BroadcastView({
               </div>
               {fps >= 90 && (
                 <p className="mt-2 text-xs text-[#71717A] leading-relaxed">
-                  90 e 120 FPS dependem da taxa do monitor e suporte {isElectronDesktopEnvironment() ? 'da GPU e do sistema' : 'do navegador'}.
+                  {isElectronDesktopEnvironment()
+                    ? '90 FPS depende da taxa do monitor, da GPU e da API de captura do sistema.'
+                    : '90 FPS no navegador depende da taxa real do monitor, da captura getDisplayMedia e do codificador — se o navegador limitar a 60 FPS, a telemetria mostrará a taxa real entregue.'}
                 </p>
               )}
             </div>

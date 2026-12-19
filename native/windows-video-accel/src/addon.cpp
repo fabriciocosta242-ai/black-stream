@@ -47,6 +47,16 @@ static const GUID kBlackStreamMFVideoFormatAV1 = {
     {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71},
 };
 
+// Official Media Foundation GUID for VP9 video subtype (MFVideoFormat_VP90 / FOURCC 'VP90',
+// {30395056-0000-0010-8000-00AA00389B71}) matching mfapi.h across Windows 10/11 SDK versions
+// without relying on undeclared MFVideoFormat_VP9 or NTDDI_VERSION header gates.
+static const GUID kBlackStreamMFVideoFormatVP90 = {
+    0x30395056,
+    0x0000,
+    0x0010,
+    {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71},
+};
+
 struct ScopedComInitializer {
   HRESULT hr = E_FAIL;
   bool shouldUninitialize = false;
@@ -142,33 +152,26 @@ std::string FeatureLevelToString(D3D_FEATURE_LEVEL level) {
   }
 }
 
+// MFT_ENUM_ADAPTER_LUID = {1d39518c-e220-4da8-a07f-ba172552d6b1}
+static const GUID kBlackStreamMftEnumAdapterLuid = {
+    0x1d39518c,
+    0xe220,
+    0x4da8,
+    {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1},
+};
+
 struct MftProbeResult {
   bool available = false;
   uint32_t count = 0;
   std::vector<std::string> names;
   std::vector<std::string> vendors;
+  bool luidScoped = false;
 };
 
-MftProbeResult ProbeHardwareMfts(const GUID& category, const GUID& videoSubtype, bool isEncoder) {
+MftProbeResult CollectMftActivates(IMFActivate** activates, UINT32 count, bool luidScoped) {
   MftProbeResult result;
-
-  MFT_REGISTER_TYPE_INFO mediaType = {};
-  mediaType.guidMajorType = MFMediaType_Video;
-  mediaType.guidSubtype = videoSubtype;
-
-  IMFActivate** activates = nullptr;
-  UINT32 count = 0;
-  const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-
-  HRESULT hr = MFTEnumEx(
-      category,
-      flags,
-      isEncoder ? nullptr : &mediaType,
-      isEncoder ? &mediaType : nullptr,
-      &activates,
-      &count);
-
-  if (FAILED(hr) || !activates || count == 0) {
+  result.luidScoped = luidScoped;
+  if (!activates || count == 0) {
     if (activates) {
       CoTaskMemFree(activates);
     }
@@ -214,6 +217,88 @@ MftProbeResult ProbeHardwareMfts(const GUID& category, const GUID& videoSubtype,
   }
   CoTaskMemFree(activates);
   return result;
+}
+
+MftProbeResult ProbeHardwareMftsForAdapterLuid(
+    const GUID& category,
+    const GUID& videoSubtype,
+    bool isEncoder,
+    const LUID& adapterLuid) {
+  MftProbeResult result;
+  if (adapterLuid.LowPart == 0 && adapterLuid.HighPart == 0) {
+    return result;
+  }
+  HMODULE mfplat = GetModuleHandleW(L"mfplat.dll");
+  if (!mfplat) {
+    mfplat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
+  if (!mfplat) return result;
+
+  using MftEnum2Fn = HRESULT(STDAPICALLTYPE*)(
+      GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*,
+      IMFAttributes*, IMFActivate***, UINT32*);
+  auto pMFTEnum2 = reinterpret_cast<MftEnum2Fn>(GetProcAddress(mfplat, "MFTEnum2"));
+  if (!pMFTEnum2) return result;
+
+  ComPtr<IMFAttributes> enumAttrs;
+  if (FAILED(MFCreateAttributes(&enumAttrs, 1)) || !enumAttrs) {
+    return result;
+  }
+  const UINT64 luidVal =
+      (static_cast<UINT64>(static_cast<uint32_t>(adapterLuid.HighPart)) << 32) |
+      static_cast<UINT64>(adapterLuid.LowPart);
+  enumAttrs->SetUINT64(kBlackStreamMftEnumAdapterLuid, luidVal);
+
+  MFT_REGISTER_TYPE_INFO mediaType = {};
+  mediaType.guidMajorType = MFMediaType_Video;
+  mediaType.guidSubtype = videoSubtype;
+
+  IMFActivate** activates = nullptr;
+  UINT32 count = 0;
+  const UINT32 flags =
+      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+
+  HRESULT hr = pMFTEnum2(
+      category,
+      flags,
+      isEncoder ? nullptr : &mediaType,
+      isEncoder ? &mediaType : nullptr,
+      enumAttrs.Get(),
+      &activates,
+      &count);
+  if (FAILED(hr)) {
+    if (activates) CoTaskMemFree(activates);
+    return result;
+  }
+  return CollectMftActivates(activates, count, true);
+}
+
+MftProbeResult ProbeHardwareMfts(const GUID& category, const GUID& videoSubtype, bool isEncoder) {
+  MftProbeResult result;
+
+  MFT_REGISTER_TYPE_INFO mediaType = {};
+  mediaType.guidMajorType = MFMediaType_Video;
+  mediaType.guidSubtype = videoSubtype;
+
+  IMFActivate** activates = nullptr;
+  UINT32 count = 0;
+  const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+
+  HRESULT hr = MFTEnumEx(
+      category,
+      flags,
+      isEncoder ? nullptr : &mediaType,
+      isEncoder ? &mediaType : nullptr,
+      &activates,
+      &count);
+
+  if (FAILED(hr) || !activates || count == 0) {
+    if (activates) {
+      CoTaskMemFree(activates);
+    }
+    return result;
+  }
+  return CollectMftActivates(activates, count, false);
 }
 
 Napi::Object MftProbeToJs(Napi::Env env, const MftProbeResult& probe) {
@@ -384,6 +469,34 @@ Napi::Value ProbeHardwareVideoCapabilities(const Napi::CallbackInfo& info) {
       }
 
       aObj.Set("attachedDisplayCount", Napi::Number::New(env, attachedDisplayCount));
+      if (!isSoftware && mfInit.started) {
+        Napi::Object perAdapterEnc = Napi::Object::New(env);
+        perAdapterEnc.Set(
+            "h264",
+            MftProbeToJs(
+                env,
+                ProbeHardwareMftsForAdapterLuid(
+                    MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_H264, true, desc.AdapterLuid)));
+        perAdapterEnc.Set(
+            "hevc",
+            MftProbeToJs(
+                env,
+                ProbeHardwareMftsForAdapterLuid(
+                    MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_HEVC, true, desc.AdapterLuid)));
+        perAdapterEnc.Set(
+            "av1",
+            MftProbeToJs(
+                env,
+                ProbeHardwareMftsForAdapterLuid(
+                    MFT_CATEGORY_VIDEO_ENCODER, kBlackStreamMFVideoFormatAV1, true, desc.AdapterLuid)));
+        perAdapterEnc.Set(
+            "vp9",
+            MftProbeToJs(
+                env,
+                ProbeHardwareMftsForAdapterLuid(
+                    MFT_CATEGORY_VIDEO_ENCODER, kBlackStreamMFVideoFormatVP90, true, desc.AdapterLuid)));
+        aObj.Set("luidHardwareEncoders", perAdapterEnc);
+      }
       adaptersArr.Set(adapterOutIdx++, aObj);
     }
   }
@@ -401,12 +514,12 @@ Napi::Value ProbeHardwareVideoCapabilities(const Napi::CallbackInfo& info) {
     encodersObj.Set("h264", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_H264, true)));
     encodersObj.Set("hevc", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_HEVC, true)));
     encodersObj.Set("av1", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_ENCODER, kBlackStreamMFVideoFormatAV1, true)));
-    encodersObj.Set("vp9", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_VP9, true)));
+    encodersObj.Set("vp9", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_ENCODER, kBlackStreamMFVideoFormatVP90, true)));
 
     decodersObj.Set("h264", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264, false)));
     decodersObj.Set("hevc", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_HEVC, false)));
     decodersObj.Set("av1", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_DECODER, kBlackStreamMFVideoFormatAV1, false)));
-    decodersObj.Set("vp9", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_VP9, false)));
+    decodersObj.Set("vp9", MftProbeToJs(env, ProbeHardwareMfts(MFT_CATEGORY_VIDEO_DECODER, kBlackStreamMFVideoFormatVP90, false)));
   }
 
   root.Set("hardwareEncoders", encodersObj);

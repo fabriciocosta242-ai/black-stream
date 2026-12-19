@@ -1,13 +1,15 @@
 'use strict';
 
 /**
- * BLACK STREAM 1.0.6 — Lazy Desktop Native Engine Controller
+ * BLACK STREAM 1.0.7 — Official Desktop BLACK ENGINE Native Controller
  *
- * Strictly opt-in (OFF by default), zero startup cost, zero resident process when idle,
- * synchronized WASAPI Opus audio bridge, and instant reversible fallback to the existing
- * Chromium/WebRTC production engine.
+ * Consolidates BLACK ENGINE NATIVE (libdatachannel 0.24.7 + OpenSSL 3.5.10 + H.264 HW + Opus 1.5.2)
+ * as the official Windows Desktop broadcast engine (enabled by default), with zero resident process
+ * when idle, synchronized WASAPI Opus audio bridge, and automatic transparent fallback to
+ * Chromium/WebRTC whenever the native binary is unavailable, GPU hardware encoding is disabled,
+ * or initialization/runtime fails.
  *
- * Preserves GPU selection, Mini Tela F9, shortcuts, login, WASAPI audio modules,
+ * Preserves GPU selection, Mini Black (F10), Mini Tela (F9), shortcuts, login, WASAPI audio modules,
  * updater, themes, and Windows startup behavior untouched.
  */
 
@@ -17,6 +19,7 @@ const { LibDataChannelHelperBackend } = require('./libdatachannelBackend.cjs');
 const { probeNativeWebRtcHelper, BLACK_ENGINE_WEBRTC_META } = require('../native/black-engine-webrtc/index.cjs');
 
 const CONFIG_FILENAME = 'desktop-native-engine-experimental.json';
+const OFFICIAL_ENGINE_SCHEMA_VERSION = 2;
 
 function resolveConfigPath(userDataDir) {
   return path.join(String(userDataDir || '.'), CONFIG_FILENAME);
@@ -26,24 +29,36 @@ function loadExperimentalConfig(configPath) {
   try {
     if (configPath && fs.existsSync(configPath)) {
       const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const preferredCaptureApi =
+        parsed && parsed.preferredCaptureApi === 'wgc-window' ? 'wgc-window' : 'dxgi';
+      // 1.0.7 migration: legacy 1.0.6 configs lacked schemaVersion >= 2 and defaulted enabled=false.
+      // Promote them to the consolidated official BLACK ENGINE Native (enabled=true) unless the
+      // user explicitly opted out under schemaVersion >= 2.
+      const hasExplicitV2Choice =
+        parsed &&
+        Number(parsed.schemaVersion) >= OFFICIAL_ENGINE_SCHEMA_VERSION &&
+        typeof parsed.enabled === 'boolean';
       return {
-        enabled: Boolean(parsed && parsed.enabled === true),
-        preferredCaptureApi: parsed && parsed.preferredCaptureApi === 'wgc-window' ? 'wgc-window' : 'dxgi',
+        enabled: hasExplicitV2Choice ? Boolean(parsed.enabled) : true,
+        preferredCaptureApi,
+        schemaVersion: OFFICIAL_ENGINE_SCHEMA_VERSION,
       };
     }
   } catch {
-    // Fall back safely to disabled
+    // Fall back safely to official default (enabled: true with automatic Chromium fallback)
   }
   return {
-    enabled: false,
+    enabled: true,
     preferredCaptureApi: 'dxgi',
+    schemaVersion: OFFICIAL_ENGINE_SCHEMA_VERSION,
   };
 }
 
 function saveExperimentalConfig(configPath, next) {
   const sanitized = {
-    enabled: Boolean(next && next.enabled === true),
+    enabled: next && typeof next.enabled === 'boolean' ? next.enabled : true,
     preferredCaptureApi: next && next.preferredCaptureApi === 'wgc-window' ? 'wgc-window' : 'dxgi',
+    schemaVersion: OFFICIAL_ENGINE_SCHEMA_VERSION,
   };
   if (configPath) {
     try {
@@ -67,6 +82,7 @@ class NativeEngineDesktopController {
     this.config = loadExperimentalConfig(this.configPath);
     this.backend = null;
     this.activeSessionInfo = null;
+    this.lastFailureDiagnostics = null;
   }
 
   _emitToRenderer(payload) {
@@ -87,11 +103,15 @@ class NativeEngineDesktopController {
     const probe = probeNativeWebRtcHelper({ rootDir: this.rootDir });
     const running = this.isSessionRunning();
     const effectiveMeta = probe.meta || BLACK_ENGINE_WEBRTC_META;
+    const confirmedReady = Boolean(this.config.enabled && probe.available);
     return {
       ok: true,
+      officialEngine: 'black-engine-native',
       enabled: this.config.enabled,
-      defaultEnabled: false,
+      defaultEnabled: true,
       running,
+      confirmedReady,
+      confirmedActive: running,
       fallbackEngine: 'chromium-webrtc',
       tlsBackend: this.activeSessionInfo?.tlsBackend || effectiveMeta.tlsBackend || 'openssl',
       tlsStack: effectiveMeta.tlsStack,
@@ -101,7 +121,7 @@ class NativeEngineDesktopController {
       preferredCaptureApi: this.config.preferredCaptureApi,
       probe,
       activeSession: running ? this.activeSessionInfo : null,
-      diagnostics: this.backend ? this.backend.getDiagnostics() : null,
+      diagnostics: this.backend ? this.backend.getDiagnostics() : this.lastFailureDiagnostics,
     };
   }
 
@@ -130,7 +150,7 @@ class NativeEngineDesktopController {
       return {
         ok: false,
         fallbackToChromium: true,
-        error: 'Motor nativo experimental está desativado. Usando Chromium/WebRTC padrão.',
+        error: 'BLACK ENGINE NATIVE em modo fallback manual. Usando Chromium/WebRTC.',
       };
     }
 
@@ -139,11 +159,12 @@ class NativeEngineDesktopController {
       return {
         ok: false,
         fallbackToChromium: true,
-        error: `Binário nativo black_engine_webrtc.exe indisponível (${probe.reason}). Mantendo Chromium/WebRTC.`,
+        error: `Binário nativo black_engine_webrtc.exe indisponível (${probe.reason}). Fallback automático para Chromium/WebRTC.`,
       };
     }
 
     await this.stopSession();
+    this.lastFailureDiagnostics = null;
 
     const backend = this.backendFactory({
       rootDir: this.rootDir,
@@ -161,6 +182,7 @@ class NativeEngineDesktopController {
       backend.on('audio_diag', (evt) => this._emitToRenderer({ type: 'audio_diag', event: evt }));
       backend.on('helper-error', (evt) => this._emitToRenderer({ type: 'error', event: evt }));
       backend.on('exit', (evt) => {
+        this.lastFailureDiagnostics = backend.getDiagnostics();
         this.activeSessionInfo = null;
         this._emitToRenderer({ type: 'exit', event: evt });
       });
@@ -258,23 +280,40 @@ class NativeEngineDesktopController {
 
   async handleSignal(envelope) {
     if (!this.backend || !this.backend.isRunning()) {
-      return { ok: false, error: 'Sessão nativa experimental não está ativa.' };
+      return { ok: false, error: 'Sessão nativa não está ativa.' };
     }
-    await this.backend.handleSignal(envelope);
-    return { ok: true };
+    try {
+      await this.backend.handleSignal(envelope);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async requestStats() {
     if (!this.backend || !this.backend.isRunning()) {
-      return { ok: true, running: false, stats: null, diagnostics: null };
+      return { ok: true, running: false, stats: null, diagnostics: this.backend?.getDiagnostics() ?? this.lastFailureDiagnostics };
     }
-    const stats = await this.backend.requestStats(1500);
-    return {
-      ok: true,
-      running: true,
-      stats,
-      diagnostics: this.backend.getDiagnostics(),
-    };
+    try {
+      const stats = await this.backend.requestStats(1500);
+      return {
+        ok: true,
+        running: this.isSessionRunning(),
+        stats,
+        diagnostics: this.backend ? this.backend.getDiagnostics() : null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        running: this.isSessionRunning(),
+        stats: null,
+        diagnostics: this.backend ? this.backend.getDiagnostics() : null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async stopSession() {
@@ -294,6 +333,7 @@ class NativeEngineDesktopController {
 
 module.exports = {
   CONFIG_FILENAME,
+  OFFICIAL_ENGINE_SCHEMA_VERSION,
   resolveConfigPath,
   loadExperimentalConfig,
   saveExperimentalConfig,

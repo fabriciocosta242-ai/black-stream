@@ -68,15 +68,16 @@ function resolveDesktopResourcePolicy(input = {}) {
 
   const isStreamActive = isBroadcasting || isWatching;
 
-  // Main window MUST stay unthrottled when broadcasting OR watching (including Mini Tela source playback).
-  // When idle or minimized to tray, Chromium background throttling MUST be enabled so GPU/CPU drop near zero!
-  const mainWindowBackgroundThrottling = !isStreamActive;
+  // Main window MUST stay unthrottled when broadcasting, watching, OR while Mini Tela is visible
+  // (Mini Tela relies on mainWindow to list/join streams and pump initial frames without 1 Hz stall).
+  // When idle or minimized to tray with Mini Tela closed, background throttling stays enabled so GPU/CPU drop near zero.
+  const mainWindowBackgroundThrottling = !(isStreamActive || miniTelaVisible);
 
-  // Mini Tela window MUST NEVER be throttled while visible and playing (prevents the 1 FPS small-window bug).
-  // When hidden or not playing, throttle aggressively.
-  const miniTelaBackgroundThrottling = !(miniTelaVisible && (isWatching || isBroadcasting));
+  // Mini Tela window MUST NEVER be throttled while visible (even while choosing a friend or connecting),
+  // eliminating the 1 FPS stall on open/tab-switch/reconnect. When hidden, throttle aggressively.
+  const miniTelaBackgroundThrottling = !miniTelaVisible;
 
-  // Overlay HUD (Mini Black F10) only needs active frame pacing when visible.
+  // Overlay HUD (Mini Black F10) is strictly isolated from Mini Tela (F9) and only runs unthrottled when visible.
   const overlayBackgroundThrottling = !overlayVisible;
 
   // PowerSaveBlocker only active during live streaming or active playback — NEVER while idle!

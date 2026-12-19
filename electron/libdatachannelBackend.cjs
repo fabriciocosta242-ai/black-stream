@@ -119,10 +119,16 @@ function encodeAudioPcmPacket(packet, control = { volume: 1, muted: false }) {
   return outBuf;
 }
 
+function normalizeOutboundRole(rawRole) {
+  if (rawRole === 'viewer') return 'viewer';
+  return 'host';
+}
+
 function buildOutboundSignalEnvelope(baseContext, helperEvent) {
   if (!helperEvent || !helperEvent.peerId) return null;
   const ctx = baseContext || {};
   const msgId = `native-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const fromRole = normalizeOutboundRole(ctx.fromRole);
 
   if (helperEvent.event === 'local_sdp' && helperEvent.sdp && helperEvent.type) {
     const kind = helperEvent.type === 'answer' ? 'answer' : 'offer';
@@ -131,7 +137,9 @@ function buildOutboundSignalEnvelope(baseContext, helperEvent) {
       roomName: ctx.roomName || 'local-experimental',
       channelId: ctx.channelId || 'local',
       fromPeerId: ctx.broadcasterPeerId || 'native-broadcaster',
-      fromRole: ctx.fromRole || 'broadcaster',
+      fromRole,
+      fromPublishing: true,
+      fromPlatform: 'desktop-windows',
       toPeerId: helperEvent.peerId,
       msgId,
       sdp: {
@@ -150,7 +158,9 @@ function buildOutboundSignalEnvelope(baseContext, helperEvent) {
       roomName: ctx.roomName || 'local-experimental',
       channelId: ctx.channelId || 'local',
       fromPeerId: ctx.broadcasterPeerId || 'native-broadcaster',
-      fromRole: ctx.fromRole || 'broadcaster',
+      fromRole,
+      fromPublishing: true,
+      fromPlatform: 'desktop-windows',
       toPeerId: helperEvent.peerId,
       msgId,
       candidate: {
@@ -190,6 +200,9 @@ class LibDataChannelHelperBackend extends EventEmitter {
     this.lastHelperStats = null;
     this.lastError = null;
     this.pendingStatsResolvers = [];
+    this.pipeErrorCount = 0;
+    this.stopping = false;
+    this.lastExit = null;
 
     // Localhost WASAPI PCM -> Native Opus audio bridge state
     this.audioSocket = null;
@@ -198,6 +211,46 @@ class LibDataChannelHelperBackend extends EventEmitter {
     this.audioControl = { volume: 1, muted: false };
     this.audioFramesPushed = 0;
     this.audioFramesDroppedBackpressure = 0;
+  }
+
+  _flushPendingStatsResolvers(fallbackStats = this.lastHelperStats) {
+    while (this.pendingStatsResolvers.length > 0) {
+      const resolve = this.pendingStatsResolvers.shift();
+      if (resolve) {
+        try {
+          resolve(fallbackStats);
+        } catch {
+          // ignore resolver errors
+        }
+      }
+    }
+  }
+
+  _handlePipeError(sourceLabel, err) {
+    this.pipeErrorCount += 1;
+    const code = err && typeof err === 'object' ? err.code : '';
+    const rawMessage = err instanceof Error ? err.message : String(err || 'pipe-error');
+    const safeMessage = redactSensitiveText(`${sourceLabel}: ${rawMessage}`);
+    this.lastError = safeMessage;
+    if (
+      code === 'EPIPE' ||
+      code === 'ERR_STREAM_DESTROYED' ||
+      code === 'ERR_STREAM_WRITE_AFTER_END' ||
+      code === 'EOF' ||
+      code === 'ECONNRESET'
+    ) {
+      if (sourceLabel === 'stdin') {
+        this.running = false;
+      } else if (sourceLabel === 'audio-pipe') {
+        this.audioPipeConnected = false;
+      }
+    }
+    this._recordTrace({
+      dir: 'pipe-error',
+      source: sourceLabel,
+      code: code || 'PIPE_ERROR',
+      message: safeMessage,
+    });
   }
 
   _recordTrace(entry) {
@@ -214,6 +267,8 @@ class LibDataChannelHelperBackend extends EventEmitter {
     let st = this.peerSignaling.get(peerId);
     if (!st) {
       st = {
+        createdAt: Date.now(),
+        lastOfferAt: 0,
         remoteSdpApplied: false,
         pendingRemoteCandidates: [],
         localCandidatesEmitted: 0,
@@ -238,7 +293,13 @@ class LibDataChannelHelperBackend extends EventEmitter {
   }
 
   isRunning() {
-    return Boolean(this.running && this.proc && !this.proc.killed);
+    return Boolean(
+      this.running &&
+      this.proc &&
+      !this.proc.killed &&
+      this.proc.exitCode == null &&
+      this.proc.signalCode == null,
+    );
   }
 
   setAudioControl(patch = {}) {
@@ -261,19 +322,25 @@ class LibDataChannelHelperBackend extends EventEmitter {
       this.audioSocket = sock;
 
       sock.on('connect', () => {
-        if (this.audioSocket !== sock) return;
+        if (this.audioSocket !== sock || sock.destroyed || sock.writableEnded) return;
         try {
-          sock.write(buildAudioPipeHandshake(token));
+          sock.write(buildAudioPipeHandshake(token), (writeErr) => {
+            if (writeErr) {
+              this._handlePipeError('audio-pipe', writeErr);
+            }
+          });
           this.audioPipeConnected = true;
-        } catch {
+        } catch (err) {
+          this._handlePipeError('audio-pipe', err);
           this.audioPipeConnected = false;
         }
       });
 
-      sock.on('error', () => {
+      sock.on('error', (err) => {
         if (this.audioSocket === sock) {
           this.audioPipeConnected = false;
         }
+        this._handlePipeError('audio-pipe', err);
       });
 
       sock.on('close', () => {
@@ -303,7 +370,14 @@ class LibDataChannelHelperBackend extends EventEmitter {
   }
 
   pushAudioPcmFrame(packet) {
-    if (!this.isRunning() || !this.audioPipeConnected || !this.audioSocket || this.audioSocket.destroyed) {
+    if (
+      !this.isRunning() ||
+      !this.audioPipeConnected ||
+      !this.audioSocket ||
+      this.audioSocket.destroyed ||
+      this.audioSocket.writableEnded ||
+      !this.audioSocket.writable
+    ) {
       return false;
     }
     if (this.audioSocket.writableLength > AUDIO_PIPE_MAX_BACKPRESSURE_BYTES) {
@@ -313,23 +387,47 @@ class LibDataChannelHelperBackend extends EventEmitter {
     const framed = encodeAudioPcmPacket(packet, this.audioControl);
     if (!framed) return false;
     try {
-      this.audioSocket.write(framed);
+      this.audioSocket.write(framed, (writeErr) => {
+        if (writeErr) {
+          this._handlePipeError('audio-pipe', writeErr);
+        }
+      });
       this.audioFramesPushed += 1;
       return true;
-    } catch {
+    } catch (err) {
+      this._handlePipeError('audio-pipe', err);
       return false;
     }
   }
 
+  _canWriteToChildStdin(child = this.proc) {
+    return Boolean(
+      child &&
+      !child.killed &&
+      child.exitCode == null &&
+      child.signalCode == null &&
+      child.stdin &&
+      !child.stdin.destroyed &&
+      !child.stdin.writableEnded &&
+      child.stdin.writable,
+    );
+  }
+
   _sendCommand(payload) {
-    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
+    if (!this._canWriteToChildStdin(this.proc)) {
       return false;
     }
+    const serialized = `${JSON.stringify(payload)}\n`;
     try {
-      this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+      const child = this.proc;
+      child.stdin.write(serialized, 'utf8', (writeErr) => {
+        if (writeErr && this.proc === child) {
+          this._handlePipeError('stdin', writeErr);
+        }
+      });
       return true;
     } catch (err) {
-      this.lastError = redactSensitiveText(err instanceof Error ? err.message : String(err));
+      this._handlePipeError('stdin', err);
       return false;
     }
   }
@@ -343,6 +441,9 @@ class LibDataChannelHelperBackend extends EventEmitter {
         if (evt.event === 'local_candidate') {
           st.localCandidatesEmitted += 1;
         } else {
+          if (envelope.kind === 'offer') {
+            st.lastOfferAt = Date.now();
+          }
           this._recordTrace({
             dir: 'helper->viewer',
             kind: envelope.kind,
@@ -489,6 +590,7 @@ class LibDataChannelHelperBackend extends EventEmitter {
     this.sdpDiagnostics = [];
     this.lastError = null;
     this.runtimeInfo = null;
+    this.lastHelperStats = null;
     this.stdoutBuffer = '';
     this.audioFramesPushed = 0;
     this.audioFramesDroppedBackpressure = 0;
@@ -496,6 +598,9 @@ class LibDataChannelHelperBackend extends EventEmitter {
 
     const helperArgs = ['--mode', 'server'];
     if (config.verboseRtc) helperArgs.push('--verbose-rtc');
+    this.stopping = false;
+    this.lastExit = null;
+    this.pipeErrorCount = 0;
     const child = this.spawnImpl(probe.binaryPath, helperArgs, {
       cwd: path.dirname(probe.binaryPath),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -504,8 +609,28 @@ class LibDataChannelHelperBackend extends EventEmitter {
     });
     this.proc = child;
 
+    // Critical Electron main-process protection: attach error listeners on every stdio stream
+    // immediately after spawn so async EPIPE / ERR_STREAM_DESTROYED events on unexpected helper exit
+    // are ALWAYS handled cleanly instead of crashing Electron with an uncaught exception dialog.
+    if (child.stdin && typeof child.stdin.on === 'function') {
+      child.stdin.on('error', (err) => {
+        if (this.proc === child) this._handlePipeError('stdin', err);
+      });
+    }
+    if (child.stdout && typeof child.stdout.on === 'function') {
+      child.stdout.on('error', (err) => {
+        if (this.proc === child) this._handlePipeError('stdout', err);
+      });
+    }
+    if (child.stderr && typeof child.stderr.on === 'function') {
+      child.stderr.on('error', (err) => {
+        if (this.proc === child) this._handlePipeError('stderr', err);
+      });
+    }
+
     const startedEvent = await new Promise((resolve, reject) => {
       let settled = false;
+      let startedSuccessfully = false;
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
@@ -518,6 +643,7 @@ class LibDataChannelHelperBackend extends EventEmitter {
         settled = true;
         clearTimeout(timer);
         this.running = true;
+        startedSuccessfully = true;
         resolve(info);
       };
 
@@ -533,7 +659,7 @@ class LibDataChannelHelperBackend extends EventEmitter {
         if (sentStart) return;
         sentStart = true;
         const formattedIce = formatIceServersForHelper(config.iceServers || []);
-        this._sendCommand({
+        const sent = this._sendCommand({
           cmd: 'start',
           source,
           monitorIndex: Number.isFinite(config.monitorIndex) ? config.monitorIndex : 0,
@@ -549,6 +675,9 @@ class LibDataChannelHelperBackend extends EventEmitter {
           audioPipeToken,
           iceServers: formattedIce,
         });
+        if (!sent) {
+          finishErr(new Error('Falha ao enviar comando start para black_engine_webrtc.exe (pipe indisponível).'));
+        }
       };
 
       child.stdout.on('data', (chunk) => {
@@ -582,17 +711,22 @@ class LibDataChannelHelperBackend extends EventEmitter {
 
       child.on('error', (err) => {
         this.running = false;
+        this._flushPendingStatsResolvers(this.lastHelperStats);
         finishErr(err);
       });
 
       child.on('exit', (code, signal) => {
-        const wasRunning = this.running;
+        if (this.proc !== child) return;
+        const unexpected = !this.stopping;
         this.running = false;
         this.proc = null;
+        this.lastExit = { code, signal, unexpected };
+        this._recordTrace({ dir: 'helper-exit', code, signal, unexpected });
         this._closeAudioPipe();
+        this._flushPendingStatsResolvers(this.lastHelperStats);
         if (!settled) {
           finishErr(new Error(`black_engine_webrtc.exe encerrou antes de iniciar (code=${code}, signal=${signal}).`));
-        } else if (wasRunning) {
+        } else if (startedSuccessfully && unexpected) {
           this.emit('exit', { code, signal });
         }
       });
@@ -612,6 +746,13 @@ class LibDataChannelHelperBackend extends EventEmitter {
       audioPipePort: Number(startedEvent?.audioPipePort || 0),
       gpu: startedEvent?.gpu || null,
       encoder: startedEvent?.encoder || null,
+      adapterEncoderMatched:
+        typeof startedEvent?.adapterEncoderMatched === 'boolean'
+          ? startedEvent.adapterEncoderMatched
+          : null,
+      attemptedEncoders: Array.isArray(startedEvent?.attemptedEncoders)
+        ? startedEvent.attemptedEncoders
+        : [],
     };
 
     return {
@@ -644,9 +785,9 @@ class LibDataChannelHelperBackend extends EventEmitter {
   }
 
   async handleSignal(envelope) {
-    if (!this.isRunning() || !envelope || typeof envelope !== 'object') return null;
+    if (!this.isRunning() || !envelope || typeof envelope !== 'object') throw new Error('Sessão nativa indisponível.');
     const peerId = envelope.fromPeerId;
-    if (!peerId) return null;
+    if (!peerId) throw new Error('Sinal nativo sem origem.');
 
     if (envelope.kind === 'peer-bye') {
       await this.removePeer(peerId);
@@ -654,20 +795,57 @@ class LibDataChannelHelperBackend extends EventEmitter {
     }
 
     if (envelope.kind === 'peer-hello' || envelope.forceRestart) {
-      if (envelope.forceRestart && this.knownPeers.has(peerId)) {
+      const existingState = this.peerSignaling.get(peerId);
+      const existingPeerState = String(existingState?.peerState || '').toLowerCase();
+      const existingIceState = String(existingState?.iceState || '').toLowerCase();
+      const isHealthyPeer =
+        existingPeerState === 'connected' ||
+        existingIceState === 'connected' ||
+        existingIceState === 'completed';
+      const isStuckOrBrokenPeer =
+        existingPeerState === 'failed' ||
+        existingPeerState === 'disconnected' ||
+        existingPeerState === 'closed' ||
+        existingIceState === 'failed' ||
+        existingIceState === 'disconnected' ||
+        existingIceState === 'closed';
+      const offerAnchorTs =
+        existingState && (existingState.lastOfferAt || existingState.createdAt)
+          ? existingState.lastOfferAt || existingState.createdAt
+          : 0;
+      const isUnansweredStalePeer =
+        Boolean(existingState) &&
+        !existingState.remoteSdpApplied &&
+        offerAnchorTs > 0 &&
+        Date.now() - offerAnchorTs >= 2200;
+
+      const shouldReplaceExisting =
+        this.knownPeers.has(peerId) &&
+        (Boolean(envelope.forceRestart) ||
+          isStuckOrBrokenPeer ||
+          (!isHealthyPeer && isUnansweredStalePeer));
+
+      if (shouldReplaceExisting) {
         this._sendCommand({ cmd: 'remove_peer', peerId });
         this.knownPeers.delete(peerId);
         this.peerSignaling.delete(peerId);
       }
       if (!this.knownPeers.has(peerId)) {
         this.knownPeers.add(peerId);
-        this._getOrCreatePeerState(peerId);
-        this._recordTrace({ dir: 'viewer->helper', kind: 'peer-hello', peerId });
-        this._sendCommand({
-          cmd: 'add_peer',
+        const nextState = this._getOrCreatePeerState(peerId);
+        nextState.createdAt = Date.now();
+        this._recordTrace({
+          dir: 'viewer->helper',
+          kind: 'peer-hello',
           peerId,
-          createOffer: true,
+          replacedStale: shouldReplaceExisting,
+          forceRestart: Boolean(envelope.forceRestart),
         });
+        if (!this._sendCommand({ cmd: 'add_peer', peerId, createOffer: true })) {
+          this.knownPeers.delete(peerId);
+          this.peerSignaling.delete(peerId);
+          throw new Error('Pipe nativo indisponível para adicionar espectador.');
+        }
       }
       return null;
     }
@@ -675,11 +853,10 @@ class LibDataChannelHelperBackend extends EventEmitter {
     if (envelope.kind === 'offer' && envelope.sdp && envelope.sdp.sdp) {
       if (!this.knownPeers.has(peerId)) {
         this.knownPeers.add(peerId);
-        this._sendCommand({
-          cmd: 'add_peer',
-          peerId,
-          createOffer: false,
-        });
+        if (!this._sendCommand({ cmd: 'add_peer', peerId, createOffer: false })) {
+          this.knownPeers.delete(peerId);
+          throw new Error('Pipe nativo indisponível para adicionar espectador.');
+        }
       }
       const st = this._getOrCreatePeerState(peerId);
       this._recordTrace({ dir: 'viewer->helper', kind: 'offer', peerId, sdpLength: envelope.sdp.sdp.length });
@@ -692,6 +869,8 @@ class LibDataChannelHelperBackend extends EventEmitter {
       if (sent) {
         st.remoteSdpApplied = true;
         this._flushPendingRemoteCandidates(peerId);
+      } else {
+        throw new Error('Pipe nativo indisponível para SDP remoto.');
       }
       return null;
     }
@@ -708,6 +887,8 @@ class LibDataChannelHelperBackend extends EventEmitter {
       if (sent) {
         st.remoteSdpApplied = true;
         this._flushPendingRemoteCandidates(peerId);
+      } else {
+        throw new Error('Pipe nativo indisponível para SDP remoto.');
       }
       return null;
     }
@@ -738,6 +919,8 @@ class LibDataChannelHelperBackend extends EventEmitter {
         mid,
       })) {
         st.remoteCandidatesForwarded += 1;
+      } else {
+        throw new Error('Pipe nativo indisponível para candidato ICE.');
       }
       return null;
     }
@@ -783,25 +966,38 @@ class LibDataChannelHelperBackend extends EventEmitter {
   }
 
   async stop() {
+    this.stopping = true;
     this._closeAudioPipe();
     const child = this.proc;
     this.running = false;
     this.runtimeInfo = null;
     this.knownPeers.clear();
     this.peerSignaling.clear();
+    this._flushPendingStatsResolvers(this.lastHelperStats);
     if (!child) return;
+
+    if (child.killed || child.exitCode !== null || child.signalCode !== null) {
+      if (this.proc === child) {
+        this.proc = null;
+      }
+      return;
+    }
 
     await new Promise((resolve) => {
       let done = false;
       const finish = () => {
         if (done) return;
         done = true;
-        this.proc = null;
+        if (this.proc === child) {
+          this.proc = null;
+        }
         resolve();
       };
       const killTimer = setTimeout(() => {
         try {
-          child.kill();
+          if (!child.killed && child.exitCode === null && child.signalCode === null) {
+            child.kill();
+          }
         } catch {
           // ignore
         }
@@ -813,13 +1009,23 @@ class LibDataChannelHelperBackend extends EventEmitter {
         finish();
       });
 
-      this._sendCommand({ cmd: 'stop' });
-      try {
-        if (child.stdin && !child.stdin.destroyed) {
-          child.stdin.end();
+      if (this._canWriteToChildStdin(child)) {
+        this._sendCommand({ cmd: 'stop' });
+        try {
+          if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded && child.stdin.writable) {
+            child.stdin.end();
+          }
+        } catch (err) {
+          this._handlePipeError('stdin', err);
         }
-      } catch {
-        // ignore
+      } else {
+        try {
+          if (!child.killed && child.exitCode === null && child.signalCode === null) {
+            child.kill();
+          }
+        } catch {
+          // ignore
+        }
       }
     });
   }
@@ -852,6 +1058,8 @@ class LibDataChannelHelperBackend extends EventEmitter {
       audioFramesPushed: this.audioFramesPushed,
       audioFramesDroppedBackpressure: this.audioFramesDroppedBackpressure,
       audioControl: { ...this.audioControl },
+      pipeErrorCount: this.pipeErrorCount,
+      lastExit: this.lastExit,
       rtcpCapabilities: BLACK_ENGINE_WEBRTC_META.rtcpCapabilities,
       running: this.isRunning(),
       activePeerCount: this.knownPeers.size,

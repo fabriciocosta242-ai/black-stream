@@ -71,6 +71,7 @@ export function isWebRtcBinaryUpToDate(rootDir = ROOT_DIR, expected = null) {
   if (expected) {
     const meta = readWebRtcBuildMeta(rootDir);
     if (!meta) return false;
+    if (expected.version && meta.version !== expected.version) return false;
     if (expected.tlsBackend && meta.tlsBackend !== expected.tlsBackend) return false;
     if (typeof expected.opusEnabled === 'boolean' && meta.opusEnabled !== expected.opusEnabled) return false;
   }
@@ -79,6 +80,7 @@ export function isWebRtcBinaryUpToDate(rootDir = ROOT_DIR, expected = null) {
   const inputs = [
     path.join(srcDir, 'CMakeLists.txt'),
     path.join(srcDir, 'src', 'webrtc_helper_main.cpp'),
+    path.join(srcDir, 'src', 'live_frame_cadence.h'),
   ];
   for (const file of inputs) {
     if (fs.existsSync(file) && fs.statSync(file).mtimeMs > binMtime) {
@@ -107,6 +109,7 @@ export function buildWebRtcCmakeConfigureArgs(options = {}) {
   args.push('-DCMAKE_BUILD_TYPE=Release');
   args.push(`-DBLACK_ENGINE_TLS_BACKEND=${tlsBackend}`);
   args.push(`-DBLACK_ENGINE_MSVC_STATIC_RT=${msvcStaticRuntime ? 'ON' : 'OFF'}`);
+  args.push('-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' + (msvcStaticRuntime ? '' : 'DLL'));
   args.push(`-DBLACK_ENGINE_ENABLE_OPUS=${enableOpus ? 'ON' : 'OFF'}`);
   args.push(`-DUSE_MBEDTLS=${tlsBackend === 'mbedtls' ? 'ON' : 'OFF'}`);
   args.push('-DNO_WEBSOCKET=ON');
@@ -138,6 +141,33 @@ export function buildWebRtcCmakeConfigureArgs(options = {}) {
     args.push(`-DLIBDATACHANNEL_ROOT=${options.libdatachannelRoot}`);
   }
   return args;
+}
+
+// Validate generated Release projects (does not claim to inspect prebuilt libraries).
+export function verifyGeneratedWebRtcRuntime(buildDir, staticRuntime) {
+  const expected = staticRuntime ? 'MultiThreaded' : 'MultiThreadedDLL';
+  const known = /^(black_engine_webrtc|datachannel(?:-static)?|juice(?:-static)?|srtp2|usrsctp|opus)\.vcxproj$/i;
+  const checked = [];
+  function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (known.test(entry.name)) {
+        const xml = fs.readFileSync(full, 'utf8');
+        for (const group of xml.matchAll(/<ItemDefinitionGroup\b([^>]*)>([\s\S]*?)<\/ItemDefinitionGroup>/g)) {
+          if (!group[1].includes('Release|x64')) continue;
+          const actual = group[2].match(/<RuntimeLibrary>([^<]+)<\/RuntimeLibrary>/)?.[1];
+          if (actual !== expected) throw new Error(`CRT inconsistente em ${entry.name}: esperado ${expected}, encontrado ${actual || 'indefinido'}. Execute --clean.`);
+          checked.push(entry.name);
+        }
+      }
+    }
+  }
+  walk(buildDir);
+  if (!checked.includes('black_engine_webrtc.vcxproj')) {
+    throw new Error('Não foi possível verificar o CRT Release x64 do helper.');
+  }
+  return checked;
 }
 
 export function buildWebRtcCmakeBuildArgs(options = {}) {
@@ -318,6 +348,8 @@ export function buildBlackEngineWebRtc(options = {}) {
     console.log(`[build-black-engine-webrtc] CMakeCache existente (${path.basename(buildDir)}) reutilizado (build incremental)...`);
   }
 
+  const checkedRuntimeProjects = verifyGeneratedWebRtcRuntime(buildDir, tlsSelection.msvcStaticRuntime);
+  console.log(`[build-black-engine-webrtc] CRT Release x64 verificado: ${checkedRuntimeProjects.join(', ')}`);
   const buildArgs = buildWebRtcCmakeBuildArgs({ buildDir, tlsBackend });
   runStep(cmake.path, buildArgs, `CMake build Release x64 (${tlsBackend})`);
 
@@ -332,7 +364,7 @@ export function buildBlackEngineWebRtc(options = {}) {
   const stat = fs.statSync(OUTPUT_BINARY);
   const sha256 = sha256File(OUTPUT_BINARY);
   const buildMeta = {
-    version: '1.0.6',
+    version: '1.0.7',
     tlsBackend,
     tlsReason: tlsSelection.reason,
     opensslVersion: tlsBackend === 'openssl' ? (tlsSelection.openssl?.version || '3.x') : null,

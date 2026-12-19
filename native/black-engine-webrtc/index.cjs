@@ -20,13 +20,13 @@ const BUILD_META_PATH = path.join(HELPER_DIR, 'bin', 'build-meta.json');
 const DEPENDENCIES_MANIFEST_PATH = path.join(HELPER_DIR, 'third_party', 'DEPENDENCIES.json');
 
 const BLACK_ENGINE_WEBRTC_META = Object.freeze({
-  version: '1.0.6',
-  stage: 'native-integration-consolidated',
+  version: '1.0.7',
+  stage: 'official-desktop-engine',
   backendId: 'libdatachannel-cpp-helper',
   libdatachannelVersion: '0.24.7',
   libdatachannelLicense: 'MPL-2.0',
   tlsBackend: 'openssl',
-  tlsStack: 'OpenSSL 3.x (primary) / MbedTLS 3.6.2 (fallback)',
+  tlsStack: 'OpenSSL 3.5.10 (primary) / MbedTLS 3.6.2 (fallback)',
   opusEnabled: true,
   opusVersion: '1.5.2',
   audioMode: 'native-opus-wasapi',
@@ -41,17 +41,29 @@ const BLACK_ENGINE_WEBRTC_META = Object.freeze({
   }),
 });
 
-function getWebRtcHelperBinaryPath(rootDir) {
-  if (rootDir) {
-    return path.resolve(rootDir, 'native', 'black-engine-webrtc', 'bin', HELPER_BINARY_NAME);
+function resolveAsarUnpackedPath(candidatePath) {
+  if (typeof candidatePath !== 'string' || !candidatePath) return candidatePath;
+  if (candidatePath.includes('app.asar') && !candidatePath.includes('app.asar.unpacked')) {
+    const unpacked = candidatePath.replace('app.asar', 'app.asar.unpacked');
+    if (fs.existsSync(unpacked)) {
+      return unpacked;
+    }
   }
-  return HELPER_BINARY_PATH;
+  return candidatePath;
+}
+
+function getWebRtcHelperBinaryPath(rootDir) {
+  const candidate = rootDir
+    ? path.resolve(rootDir, 'native', 'black-engine-webrtc', 'bin', HELPER_BINARY_NAME)
+    : HELPER_BINARY_PATH;
+  return resolveAsarUnpackedPath(candidate);
 }
 
 function readHelperBuildMeta(rootDir) {
-  const metaPath = rootDir
+  const candidate = rootDir
     ? path.resolve(rootDir, 'native', 'black-engine-webrtc', 'bin', 'build-meta.json')
     : BUILD_META_PATH;
+  const metaPath = resolveAsarUnpackedPath(candidate);
   if (!fs.existsSync(metaPath)) return null;
   try {
     return JSON.parse(fs.readFileSync(metaPath, 'utf8'));
@@ -231,6 +243,7 @@ module.exports = {
   BUILD_META_PATH,
   DEPENDENCIES_MANIFEST_PATH,
   BLACK_ENGINE_WEBRTC_META,
+  resolveAsarUnpackedPath,
   getWebRtcHelperBinaryPath,
   readHelperBuildMeta,
   readDependenciesManifest,

@@ -46,7 +46,8 @@ export const DESKTOP_QUALITY_OPTIONS: StreamQuality[] = [
   '2160p',
 ];
 
-export const DESKTOP_FPS_OPTIONS: StreamFps[] = [30, 60, 90, 120];
+// 120 FPS is preserved internally for future work; Desktop max selectable FPS is 90.
+export const DESKTOP_FPS_OPTIONS: StreamFps[] = [30, 60, 90];
 
 export const DEFAULT_DESKTOP_PERFORMANCE_PROFILE: DesktopPerformanceProfile = {
   mode: 'auto',
@@ -202,9 +203,11 @@ export function sanitizeDesktopPerformanceProfile(
       ? input.quality
       : fallback.quality;
   const fps: StreamFps =
-    input.fps === 30 || input.fps === 60 || input.fps === 90 || input.fps === 120
+    input.fps === 30 || input.fps === 60 || input.fps === 90
       ? input.fps
-      : fallback.fps;
+      : input.fps === 120
+        ? 90
+        : fallback.fps;
   const bitrateMode: 'auto' | 'manual' =
     input.bitrateMode === 'manual' || input.bitrateMode === 'auto'
       ? input.bitrateMode

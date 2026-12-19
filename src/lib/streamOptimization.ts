@@ -726,7 +726,7 @@ export async function enforceSenderEncodingPreset(
 
         const safeBitrateScale =
           typeof manualBitrateMbps === 'number' && Number.isFinite(manualBitrateMbps)
-            ? Math.max(0.75, Math.min(1, bitrateScale))
+            ? 1
             : Math.max(0.75, Math.min(2.6, bitrateScale));
 
         const nextBitrate = Math.max(
@@ -2511,6 +2511,8 @@ export class BroadcasterBitrateController {
   private lastCappedBy: BlackBoostTelemetry['cappedBy'] = 'none';
   private lastEstimatedUploadBps: number | null = null;
   private lastSafeHeadroomBps: number | null = null;
+  private lastTransport: 'livekit' | 'p2p' | 'native' = 'livekit';
+  private lastAdvisoryWarning: string | null = null;
 
   private maxCustomBitrateMbps: number;
 
@@ -2614,6 +2616,8 @@ export class BroadcasterBitrateController {
       cappedBy: this.lastCappedBy,
       bottleneck: this.lastSample?.bottleneck ?? 'none',
       statusLabel,
+      transport: this.lastTransport,
+      advisoryWarning: this.lastAdvisoryWarning,
     };
   }
 
@@ -2628,33 +2632,89 @@ export class BroadcasterBitrateController {
     const manualLocked =
       typeof this.manualBitrateMbps === 'number' &&
       Number.isFinite(this.manualBitrateMbps);
-    if (manualLocked || this.blackBoostConfig.mode === 'economic') {
-      return { maxAllowedScale: 1.0, cappedBy: 'none', safeHeadroomBps: null };
-    }
-
-    const availableUpload = sample.availableOutgoingBitrateBps ?? null;
-    if (
-      availableUpload === null ||
-      !Number.isFinite(availableUpload) ||
-      availableUpload <= 0
-    ) {
-      return { maxAllowedScale: 1.0, cappedBy: 'none', safeHeadroomBps: null };
-    }
-
-    const mode = this.blackBoostConfig.mode;
-    const reserveFactor = mode === 'balanced' ? 0.72 : 0.85;
-    const safeHeadroomBps = Math.round(availableUpload * reserveFactor);
-
     const frameBudgetMs = 1000 / Math.max(30, sample.targetFps ?? this.fps);
     const encoderOverloaded =
       sample.bottleneck === 'cpu-encode' ||
       sample.bottleneck === 'gpu-encode' ||
       (typeof sample.encodeTimeMs === 'number' &&
         sample.encodeTimeMs > frameBudgetMs * 0.9);
+    const availableUpload = sample.availableOutgoingBitrateBps ?? null;
+    const hasUploadEstimate =
+      availableUpload !== null &&
+      Number.isFinite(availableUpload) &&
+      availableUpload > 0;
+
+    if (manualLocked) {
+      const manualBps = Math.round(this.manualBitrateMbps! * 1_000_000);
+      if (encoderOverloaded) {
+        this.lastAdvisoryWarning = `Bitrate manual (${this.manualBitrateMbps} Mbps) preservado, mas o codificador está sob sobrecarga (${sample.encodeTimeMs?.toFixed(1) ?? '—'} ms/frame).`;
+      } else if (
+        sample.bandwidthLimited ||
+        sample.lossRate >= 0.02 ||
+        (hasUploadEstimate && availableUpload! < manualBps * 0.85)
+      ) {
+        const estMbps = hasUploadEstimate
+          ? ` (upload estimado ${(availableUpload! / 1_000_000).toFixed(1).replace('.', ',')} Mbps)`
+          : '';
+        this.lastAdvisoryWarning = `Bitrate manual (${this.manualBitrateMbps} Mbps) preservado sem multiplicação, porém há pressão na rede${estMbps}.`;
+      } else {
+        this.lastAdvisoryWarning = null;
+      }
+      return { maxAllowedScale: 1.0, cappedBy: 'none', safeHeadroomBps: null };
+    }
+
+    if (this.blackBoostConfig.mode === 'economic') {
+      this.lastAdvisoryWarning = null;
+      return { maxAllowedScale: 1.0, cappedBy: 'none', safeHeadroomBps: null };
+    }
+
+    const mode = this.blackBoostConfig.mode;
+    const safeBase = Math.max(1, this.baseMaxBitrate);
+    const customCapMbps = Math.min(
+      this.maxCustomBitrateMbps,
+      Math.max(3, Math.round(this.blackBoostConfig.customMaxMbps)),
+    );
+    const customCapBps = customCapMbps * 1_000_000;
+
+    // Even when upload BWE has not reported yet (e.g., BLACK ENGINE Native or fresh P2P peer),
+    // Custom mode MUST still strictly respect customMaxMbps when lower than preset base,
+    // and never multiply beyond the explicit custom ceiling.
+    if (!hasUploadEstimate) {
+      if (mode === 'custom') {
+        const rawCustomScale = customCapBps / safeBase;
+        const clampedCustomScale = Math.max(
+          0.35,
+          Math.min(2.6, Number(rawCustomScale.toFixed(3))),
+        );
+        if (encoderOverloaded) {
+          this.lastAdvisoryWarning = `Teto personalizado (${customCapMbps} Mbps) pode pressionar o codificador (${sample.encodeTimeMs?.toFixed(1) ?? '—'} ms/frame).`;
+          return {
+            maxAllowedScale: Math.min(1.0, clampedCustomScale),
+            cappedBy: 'encoder-load',
+            safeHeadroomBps: null,
+          };
+        }
+        this.lastAdvisoryWarning = null;
+        return {
+          maxAllowedScale: clampedCustomScale,
+          cappedBy: 'custom-cap',
+          safeHeadroomBps: null,
+        };
+      }
+      this.lastAdvisoryWarning = null;
+      return { maxAllowedScale: 1.0, cappedBy: 'none', safeHeadroomBps: null };
+    }
+
+    const reserveFactor = mode === 'balanced' ? 0.72 : 0.85;
+    const safeHeadroomBps = Math.round(availableUpload! * reserveFactor);
 
     if (encoderOverloaded) {
+      this.lastAdvisoryWarning =
+        mode === 'custom'
+          ? `Codificador sobrecarregado — segurando Black Boost abaixo do teto personalizado (${customCapMbps} Mbps) para proteger o FPS.`
+          : null;
       return {
-        maxAllowedScale: 1.0,
+        maxAllowedScale: mode === 'custom' ? Math.min(1.0, customCapBps / safeBase) : 1.0,
         cappedBy: 'encoder-load',
         safeHeadroomBps,
       };
@@ -2669,23 +2729,22 @@ export class BroadcasterBitrateController {
       connectionQuality === ConnectionQuality.Poor;
 
     if (congested) {
+      this.lastAdvisoryWarning =
+        mode === 'custom' && safeHeadroomBps < customCapBps
+          ? `Rede congestionada para o teto personalizado (${customCapMbps} Mbps) — recuando para preservar fluidez.`
+          : null;
       return {
-        maxAllowedScale: 1.0,
+        maxAllowedScale: mode === 'custom' ? Math.min(1.0, customCapBps / safeBase) : 1.0,
         cappedBy: 'congestion',
         safeHeadroomBps,
       };
     }
 
-    const safeBase = Math.max(1, this.baseMaxBitrate);
     const visualCeilingBps = getVisualUtilityCeilingBps(this.quality, this.fps);
 
     let modeCapBps: number;
     if (mode === 'custom') {
-      const customMbps = Math.min(
-        this.maxCustomBitrateMbps,
-        Math.max(3, Math.round(this.blackBoostConfig.customMaxMbps)),
-      );
-      modeCapBps = customMbps * 1_000_000;
+      modeCapBps = customCapBps;
     } else if (mode === 'high') {
       modeCapBps = Math.min(visualCeilingBps, Math.round(safeBase * 2.4));
     } else {
@@ -2700,9 +2759,16 @@ export class BroadcasterBitrateController {
       cappedBy = 'visual-ceiling';
     }
 
+    if (mode === 'custom' && safeHeadroomBps < customCapBps) {
+      this.lastAdvisoryWarning = `Upload livre estimado (${(safeHeadroomBps / 1_000_000).toFixed(1).replace('.', ',')} Mbps seguros) está abaixo do teto personalizado (${customCapMbps} Mbps).`;
+    } else {
+      this.lastAdvisoryWarning = null;
+    }
+
     const rawScale = effectiveCapBps / safeBase;
+    const minScaleFloor = mode === 'custom' ? 0.35 : 1.0;
     const maxAllowedScale = Math.max(
-      1.0,
+      minScaleFloor,
       Math.min(2.6, Number(rawScale.toFixed(3))),
     );
     return { maxAllowedScale, cappedBy, safeHeadroomBps };
@@ -2726,6 +2792,17 @@ export class BroadcasterBitrateController {
       this.computeDynamicMaxScale(sample, connectionQuality);
     this.lastCappedBy = cappedBy;
     this.lastSafeHeadroomBps = safeHeadroomBps;
+
+    const manualLocked =
+      typeof this.manualBitrateMbps === 'number' &&
+      Number.isFinite(this.manualBitrateMbps);
+    if (manualLocked) {
+      this.unhealthyStreak = 0;
+      this.healthyStreak = 0;
+      const changed = Math.abs(this.scale - 1.0) >= 0.01;
+      this.scale = 1.0;
+      return { nextScale: 1.0, changed };
+    }
 
     const severeLoss =
       sample.lossRate >= 0.08 ||
@@ -2791,7 +2868,8 @@ export class BroadcasterBitrateController {
     // If user switched to Economic/lower custom cap or upload headroom dropped below active boost:
     if (this.scale > maxAllowedScale + 0.02) {
       this.healthyStreak = 0;
-      const clamped = Math.max(1.0, maxAllowedScale);
+      const floorClamp = this.blackBoostConfig.mode === 'custom' ? 0.35 : 1.0;
+      const clamped = Math.max(floorClamp, maxAllowedScale);
       if (Math.abs(clamped - this.scale) >= 0.01) {
         this.scale = Number(clamped.toFixed(3));
         return { nextScale: this.scale, changed: true };
@@ -2799,7 +2877,10 @@ export class BroadcasterBitrateController {
       return { nextScale: this.scale, changed: false };
     }
 
-    const effectiveTargetMax = Math.max(this.baseMaxScale, maxAllowedScale);
+    const effectiveTargetMax =
+      this.blackBoostConfig.mode === 'custom'
+        ? maxAllowedScale
+        : Math.max(this.baseMaxScale, maxAllowedScale);
 
     if (healthy && this.scale < effectiveTargetMax) {
       const recoveryCooldown = this.scale < 1.0 ? 8_000 : 4_000;
@@ -2821,6 +2902,75 @@ export class BroadcasterBitrateController {
     }
 
     return { nextScale: this.scale, changed: false };
+  }
+
+  /**
+   * Transport-agnostic Black Boost evaluation for WebRTC P2P and BLACK ENGINE Native
+   * (where media does not flow through a LiveKit LocalVideoTrack).
+   * Returns the exact unified scale, target bitrate in bps/Mbps, telemetry, and any advisory warning.
+   */
+  evaluateExternalTransport(input: {
+    transport: 'p2p' | 'native' | 'livekit';
+    actualBitrateBps: number | null;
+    availableOutgoingBitrateBps: number | null;
+    rttMs: number | null;
+    jitterMs: number | null;
+    lossRate: number | null;
+    retransmitRate?: number | null;
+    bandwidthLimited: boolean;
+    encodeTimeMs: number | null;
+    targetFps: StreamFps;
+    bottleneck: OriginBottleneck;
+    connectionQuality?: ConnectionQuality;
+    now?: number;
+  }): {
+    scale: number;
+    changed: boolean;
+    effectiveTargetBitrateBps: number;
+    effectiveTargetMbps: number;
+    telemetry: BlackBoostTelemetry;
+    advisoryWarning: string | null;
+  } {
+    this.lastTransport = input.transport;
+    const loss = Math.max(0, input.lossRate ?? 0);
+    const jitter = Math.max(0, input.jitterMs ?? 0);
+    const rtt = Math.max(0, input.rttMs ?? 0);
+    const inferredQuality =
+      input.connectionQuality ??
+      (loss >= 0.04 || rtt >= 260
+        ? ConnectionQuality.Poor
+        : loss >= 0.015 || rtt >= 140 || jitter >= 30
+          ? ConnectionQuality.Good
+          : ConnectionQuality.Excellent);
+
+    const sample: NetworkMetricsSample = {
+      lossRate: loss,
+      retransmitRate: Math.max(0, input.retransmitRate ?? 0),
+      jitterMs: jitter,
+      rttMs: rtt,
+      bandwidthLimited: input.bandwidthLimited,
+      bitrateBps: input.actualBitrateBps ?? 0,
+      targetBitrateBps: Math.round(this.baseMaxBitrate * this.scale),
+      availableOutgoingBitrateBps: input.availableOutgoingBitrateBps,
+      encodeTimeMs: input.encodeTimeMs,
+      targetFps: input.targetFps,
+      bottleneck: input.bottleneck,
+    };
+
+    const res = this.evaluateSample(sample, inferredQuality, input.now ?? Date.now());
+    const telemetry = this.getBlackBoostTelemetry();
+    const effectiveTargetBitrateBps = telemetry.effectiveTargetBitrateBps;
+    const effectiveTargetMbps = Number(
+      Math.max(1.5, Math.min(this.maxCustomBitrateMbps, effectiveTargetBitrateBps / 1_000_000)).toFixed(2),
+    );
+    return {
+      scale: res.nextScale,
+      changed: res.changed,
+      effectiveTargetBitrateBps,
+      effectiveTargetMbps,
+      telemetry,
+      advisoryWarning: telemetry.advisoryWarning ?? null,
+    };
   }
 
   async step(
@@ -4138,6 +4288,7 @@ export async function switchActiveScreenShareSource(params: {
   quality: StreamQuality;
   fps: StreamFps;
   manualBitrateMbps: number | null;
+  maxManualBitrateMbps?: number;
   scalabilityMode?: ScalabilityMode;
   performanceScaleStep?: PerformanceProtectionStep;
   disableExtraSimulcastLayers?: boolean;
@@ -4156,6 +4307,7 @@ export async function switchActiveScreenShareSource(params: {
     quality,
     fps,
     manualBitrateMbps,
+    maxManualBitrateMbps = MAX_MANUAL_BITRATE_MBPS,
     scalabilityMode,
     performanceScaleStep = 1,
     disableExtraSimulcastLayers = false,
@@ -4218,6 +4370,7 @@ export async function switchActiveScreenShareSource(params: {
         nativeWidth: newCapture.actualWidth,
         nativeHeight: newCapture.actualHeight,
         manualBitrateMbps,
+        maxManualBitrateMbps,
         scalabilityMode,
         performanceScaleStep,
         disableExtraSimulcastLayers,
@@ -4228,6 +4381,7 @@ export async function switchActiveScreenShareSource(params: {
         nativeWidth: newCapture.actualWidth,
         nativeHeight: newCapture.actualHeight,
         manualBitrateMbps,
+        maxManualBitrateMbps,
       });
       nextVideoTrack = currentLocalVideoTrack;
       videoMode = 'replaced';

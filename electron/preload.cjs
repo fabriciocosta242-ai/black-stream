@@ -199,6 +199,32 @@ contextBridge.exposeInMainWorld('blackStreamDesktop', {
       ipcRenderer.removeListener('blackstream:mini-black-window-state', listener);
     };
   },
+  getMiniBlackState: () =>
+    ipcRenderer.invoke('blackstream:mini-black-get-state'),
+  notifyMiniBlackReady: () => {
+    ipcRenderer.send('blackstream:mini-black-ready');
+  },
+  onElectronMiniBlackReady: (cb) => {
+    const listener = () => {
+      if (typeof cb === 'function') cb();
+    };
+    ipcRenderer.on('blackstream:mini-black-ready', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:mini-black-ready', listener);
+    };
+  },
+  sendElectronMiniBlackFrameAck: (sequence) => {
+    ipcRenderer.send('blackstream:mini-black-frame-ack', sequence);
+  },
+  onElectronMiniBlackFrameAck: (cb) => {
+    const listener = (_event, sequence) => {
+      if (typeof cb === 'function') cb(sequence);
+    };
+    ipcRenderer.on('blackstream:mini-black-frame-ack', listener);
+    return () => {
+      ipcRenderer.removeListener('blackstream:mini-black-frame-ack', listener);
+    };
+  },
   listDesktopSources: (options) =>
     ipcRenderer.invoke('blackstream:list-desktop-sources', options),
   fetchDesktopSourceThumbnails: (options) =>

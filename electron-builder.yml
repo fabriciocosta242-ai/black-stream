@@ -1,11 +1,11 @@
-
 appId: com.blackstream.desktop
 productName: BLACK STREAM
-copyright: Copyright Â© 2026 BLACK STREAM
+copyright: Copyright © 2026 BLACK STREAM
 asar: true
 asarUnpack:
   - "native/windows-wasapi-loopback/build/Release/*.node"
   - "native/windows-video-accel/build/Release/*.node"
+  - "native/black-engine-webrtc/bin/**/*"
 compression: normal
 npmRebuild: false
 nodeGypRebuild: false
@@ -15,23 +15,15 @@ directories:
   output: release
   buildResources: electron/assets
 
-# O BLACK ENGINE fica fora do app.asar para que o processo nativo possa ser iniciado.
-# O caminho final será: resources/native/black-engine-webrtc/bin/
-extraResources:
-  - from: native/black-engine-webrtc/bin
-    to: native/black-engine-webrtc/bin
-    filter:
-      - "black_engine_webrtc.exe"
-      - "build-meta.json"
-  - from: native/black-engine-webrtc/third_party/DEPENDENCIES.json
-    to: native/black-engine-webrtc/third_party/DEPENDENCIES.json
-
 protocols:
   - name: BLACK STREAM
     schemes:
       - blackstream
 
-# Auto-update distribution channel via GitHub Releases.
+# Auto-update distribution channel via GitHub Releases (generates latest.yml,
+# .blockmap for delta updates, and resources/app-update.yml automatically).
+# Explicit owner/repo guarantee deterministic app-update.yml generation both in
+# GitHub Actions and local Windows builds.
 publish:
   - provider: github
     owner: fabriciocosta242-ai
@@ -40,7 +32,10 @@ publish:
     vPrefixedTagName: true
     publishAutoUpdate: true
 
-# Strict whitelist: production frontend, Electron shell and required dependencies.
+# Strict whitelist: package ONLY the production frontend build (dist/),
+# Electron desktop shell (electron/), and electron-updater's minimal pure-JS
+# runtime dependencies. Never include .env, server credentials, Express/LiveKit
+# server libraries, source files, Supabase SQL migrations, or tests.
 files:
   - from: dist
     to: dist
@@ -60,10 +55,6 @@ files:
       - "assets/tray-icon.png"
       - "!nsis/**/*"
       - "!**/*.test.*"
-  - from: native/black-engine-webrtc
-    to: native/black-engine-webrtc
-    filter:
-      - "index.cjs"
   - from: native/windows-wasapi-loopback
     to: native/windows-wasapi-loopback
     filter:
@@ -74,6 +65,13 @@ files:
     filter:
       - "index.cjs"
       - "build/Release/*.node"
+  - from: native/black-engine-webrtc
+    to: native/black-engine-webrtc
+    filter:
+      - "index.cjs"
+      - "bin/*.exe"
+      - "bin/*.dll"
+      - "bin/build-meta.json"
   - package.json
   - "!node_modules/**/*"
   - "node_modules/electron-updater/**/*"

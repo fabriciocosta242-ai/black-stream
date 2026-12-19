@@ -553,7 +553,7 @@ test('Etapa 2 / Benchmark Nativo: non-Windows guard fails safely without throwin
 
 test('Etapa 2 / Isolamento e Integridade: zero native imports in Web src/, benchmark not auto-loaded in main.cjs, appId/version/WASAPI preserved', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.6');
+  assert.equal(pkg.version, '1.0.7');
   assert.ok(pkg.scripts['native:bench']);
   assert.ok(pkg.scripts['native:bench:build']);
 

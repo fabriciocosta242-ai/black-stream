@@ -25,6 +25,46 @@ const {
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+// Main-process resilience (v1.0.7): prevent broken child-process stdio/IPC pipes
+// (EPIPE / ERR_STREAM_DESTROYED / ECONNRESET) from triggering Electron's fatal JS error dialog.
+const isBenignPipeError = (err) => {
+  if (!err || typeof err !== 'object') return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toUpperCase();
+  return (
+    code === 'EPIPE' ||
+    code === 'ERR_STREAM_DESTROYED' ||
+    code === 'ERR_STREAM_WRITE_AFTER_END' ||
+    code === 'ECONNRESET' ||
+    msg.includes('WRITE EPIPE')
+  );
+};
+if (process.stdout && typeof process.stdout.on === 'function') {
+  process.stdout.on('error', (err) => {
+    if (!isBenignPipeError(err)) {
+      console.error('[BLACK STREAM] stdout error:', err);
+    }
+  });
+}
+if (process.stderr && typeof process.stderr.on === 'function') {
+  process.stderr.on('error', (err) => {
+    if (!isBenignPipeError(err)) {
+      console.error('[BLACK STREAM] stderr error:', err);
+    }
+  });
+}
+process.on('uncaughtException', (err) => {
+  if (isBenignPipeError(err)) {
+    try {
+      console.warn('[BLACK STREAM] Ignored benign broken-pipe error in main process:', err.message);
+    } catch {
+      // ignore closed console
+    }
+    return;
+  }
+  console.error('[BLACK STREAM] Uncaught exception in main process:', err);
+});
 const {
   extractProcessHint,
   resolveDesktopSourceWithRetries,
@@ -249,6 +289,7 @@ if (process.platform === 'win32') {
 let mainWindow = null;
 let overlayWindow = null;
 let miniBlackWindow = null;
+let nativeMiniTelaPipWindow = null;
 let tray = null;
 let activeAccelerator = null; // Legacy single-shortcut compat
 const registeredAccelerators = new Map(); // actionId -> accelerator
@@ -297,6 +338,17 @@ function applyDesktopResourcePolicy(policy) {
     }
   } catch {
     // Ignore transient window teardown errors
+  }
+  try {
+    if (
+      nativeMiniTelaPipWindow &&
+      !nativeMiniTelaPipWindow.isDestroyed() &&
+      nativeMiniTelaPipWindow.webContents
+    ) {
+      nativeMiniTelaPipWindow.webContents.setBackgroundThrottling(false);
+    }
+  } catch {
+    // Ignore transient PiP teardown errors
   }
   try {
     if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.webContents) {
@@ -518,6 +570,11 @@ function prepareAppForUpdateRestart() {
     miniBlackWindow.removeAllListeners('close');
     miniBlackWindow.destroy();
     miniBlackWindow = null;
+  }
+  if (nativeMiniTelaPipWindow && !nativeMiniTelaPipWindow.isDestroyed()) {
+    nativeMiniTelaPipWindow.removeAllListeners('close');
+    nativeMiniTelaPipWindow.destroy();
+    nativeMiniTelaPipWindow = null;
   }
 }
 
@@ -764,11 +821,17 @@ function isInternalBlackStreamWindow(src) {
     miniBlackWindow && !miniBlackWindow.isDestroyed()
       ? miniBlackWindow.getMediaSourceId()
       : null;
+  const nativePipMediaId =
+    nativeMiniTelaPipWindow && !nativeMiniTelaPipWindow.isDestroyed()
+      ? nativeMiniTelaPipWindow.getMediaSourceId()
+      : null;
   if (overlayMediaId && src.id === overlayMediaId) return true;
   if (miniBlackMediaId && src.id === miniBlackMediaId) return true;
+  if (nativePipMediaId && src.id === nativePipMediaId) return true;
   if (src.name === 'BLACK STREAM Overlay Control') return true;
   if (src.name === 'BLACK STREAM Mini Black') return true;
   if (src.name === 'BLACK STREAM Mini Tela') return true;
+  if (src.name === 'BLACK STREAM — Mini Tela') return true;
   return false;
 }
 
@@ -950,7 +1013,60 @@ function createMainWindow(options = {}) {
     }
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    // Desktop Windows ONLY: Real zero-re-encode Mini Tela (F9) Picture-in-Picture window.
+    // Shares the same renderer MediaStreamTrack directly with <video> — ZERO canvas capture,
+    // ZERO JPEG encoding, ZERO IPC frame copying, and ZERO duplicate WebRTC connection.
+    if (frameName === 'blackstream-mini-tela') {
+      const display = screen.getPrimaryDisplay();
+      const area = display?.workArea || { x: 0, y: 0, width: 1280, height: 720 };
+      const savedBounds =
+        typeof miniBlackWindowController?.getCustomBounds === 'function'
+          ? miniBlackWindowController.getCustomBounds()
+          : null;
+      const pipWidth = Math.max(
+        320,
+        Math.min(1280, Math.round(savedBounds?.width || 480)),
+      );
+      const pipHeight = Math.max(
+        200,
+        Math.min(800, Math.round(savedBounds?.height || 310)),
+      );
+      const pipX = Number.isFinite(savedBounds?.x)
+        ? Math.round(savedBounds.x)
+        : Math.round(area.x + area.width - pipWidth - 20);
+      const pipY = Number.isFinite(savedBounds?.y)
+        ? Math.round(savedBounds.y)
+        : Math.round(area.y + area.height - pipHeight - 20);
+
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          title: 'BLACK STREAM — Mini Tela',
+          ...(WINDOW_ICON_PATH ? { icon: WINDOW_ICON_PATH } : {}),
+          x: pipX,
+          y: pipY,
+          width: pipWidth,
+          height: pipHeight,
+          minWidth: 320,
+          minHeight: 200,
+          frame: false,
+          alwaysOnTop: true,
+          resizable: true,
+          minimizable: true,
+          maximizable: true,
+          fullscreenable: true,
+          autoHideMenuBar: true,
+          backgroundColor: '#060608',
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            backgroundThrottling: false,
+          },
+        },
+      };
+    }
+
     if (!url || url === 'about:blank' || isOAuthProviderUrl(url)) {
       return {
         action: 'allow',
@@ -969,6 +1085,65 @@ function createMainWindow(options = {}) {
       void shell.openExternal(url);
     }
     return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('did-create-window', (childWindow, details) => {
+    if (details?.frameName !== 'blackstream-mini-tela') return;
+    if (
+      nativeMiniTelaPipWindow &&
+      nativeMiniTelaPipWindow !== childWindow &&
+      !nativeMiniTelaPipWindow.isDestroyed()
+    ) {
+      try {
+        nativeMiniTelaPipWindow.close();
+      } catch {
+        // ignore stale PiP teardown error
+      }
+    }
+    nativeMiniTelaPipWindow = childWindow;
+    try {
+      childWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+      if (typeof childWindow.setVisibleOnAllWorkspaces === 'function') {
+        childWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      }
+      if (childWindow.webContents && !childWindow.webContents.isDestroyed()) {
+        childWindow.webContents.setBackgroundThrottling(false);
+      }
+    } catch {
+      // ignore platform-specific always-on-top limitation
+    }
+    desktopResourceController.update({
+      miniTelaVisible: true,
+      miniTelaPlaying: true,
+    });
+
+    const savePipBounds = () => {
+      if (!childWindow || childWindow.isDestroyed()) return;
+      if (childWindow.isMinimized() || childWindow.isMaximized() || childWindow.isFullScreen()) {
+        return;
+      }
+      try {
+        if (typeof miniBlackWindowController?.saveCustomBounds === 'function') {
+          miniBlackWindowController.saveCustomBounds(childWindow.getBounds());
+        }
+      } catch {
+        // ignore
+      }
+    };
+    childWindow.on('moved', savePipBounds);
+    childWindow.on('resized', savePipBounds);
+    childWindow.on('closed', () => {
+      if (nativeMiniTelaPipWindow === childWindow) {
+        nativeMiniTelaPipWindow = null;
+      }
+      const fallbackMiniVisible = Boolean(
+        miniBlackWindow && !miniBlackWindow.isDestroyed() && miniBlackWindow.isVisible(),
+      );
+      desktopResourceController.update({
+        miniTelaVisible: fallbackMiniVisible,
+        miniTelaPlaying: fallbackMiniVisible,
+      });
+    });
   });
 
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
@@ -1169,11 +1344,8 @@ function ensureMiniBlackWindow() {
     if (latestMiniBlackState && miniBlackWindow && !miniBlackWindow.isDestroyed()) {
       miniBlackWindow.webContents.send('blackstream:mini-black-state', latestMiniBlackState);
     }
-    const currentPolicy = desktopResourceController.getPolicy();
     if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
-      miniBlackWindow.webContents.setBackgroundThrottling(
-        Boolean(currentPolicy.miniTelaBackgroundThrottling),
-      );
+      miniBlackWindow.webContents.setBackgroundThrottling(!miniBlackVisible);
     }
     broadcastMiniBlackWindowState();
   });
@@ -1291,6 +1463,13 @@ function showMiniBlackWindow(options = {}) {
 function hideMiniBlackWindow() {
   const prep = miniBlackWindowController.prepareHide();
   if (miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+    // Release alwaysOnTop BEFORE exiting fullscreen/hiding so Windows never traps Z-order
+    // or blocks mainWindow foreground restoration.
+    try {
+      miniBlackWindow.setAlwaysOnTop(false);
+    } catch {
+      // ignore
+    }
     if (prep.wasFullscreen || miniBlackWindow.isFullScreen()) {
       try {
         miniBlackWindow.setFullScreen(false);
@@ -1298,12 +1477,18 @@ function hideMiniBlackWindow() {
         // ignore fullscreen exit error during hide
       }
     }
-    miniBlackWindow.hide();
-    if (miniBlackWindow.webContents) {
+    try {
+      miniBlackWindow.hide();
+    } catch {
+      // ignore
+    }
+    if (miniBlackWindow.webContents && !miniBlackWindow.webContents.isDestroyed()) {
       miniBlackWindow.webContents.setBackgroundThrottling(true);
     }
   }
   miniBlackVisible = false;
+  miniBlackInFlightFrames.clear();
+  lastMiniBlackBinaryForwardAt = 0;
   desktopResourceController.update({
     miniTelaVisible: false,
     miniTelaPlaying: false,
@@ -1895,19 +2080,22 @@ ipcMain.handle('blackstream:set-desktop-gpu-preference', (_event, gpuPreference)
   };
 });
 
-// Lazy opt-in Experimental Native Engine (BLACK ENGINE — libdatachannel H.264, OFF by default)
+// Official Desktop BLACK ENGINE Native (libdatachannel 0.24.7 + OpenSSL + H.264 HW + Opus 1.5.2)
+// Lazy-instantiated on first IPC call (zero idle helper process until broadcast starts).
 let lazyNativeEngineController = null;
 function getLazyNativeEngineController() {
   if (!lazyNativeEngineController) {
     const { NativeEngineDesktopController } = require('./nativeEngineDesktopController.cjs');
     lazyNativeEngineController = new NativeEngineDesktopController({
-      // Em produção, o helper nativo fica fora do app.asar, em resources/native/.
-      // Em desenvolvimento, continua sendo resolvido pela raiz do projeto.
-      rootDir: app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..'),
+      rootDir: path.resolve(__dirname, '..'),
       userDataDir: app.getPath('userData'),
       onRendererEvent: (payload) => {
-        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
-          mainWindow.webContents.send('blackstream:native-engine-event', payload);
+        try {
+          if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+            mainWindow.webContents.send('blackstream:native-engine-event', payload);
+          }
+        } catch {
+          // Ignore disposed webContents during shutdown
         }
       },
     });
@@ -1916,47 +2104,115 @@ function getLazyNativeEngineController() {
 }
 
 ipcMain.handle('blackstream:native-engine-status', () => {
-  return getLazyNativeEngineController().getStatus();
+  try {
+    return getLazyNativeEngineController().getStatus();
+  } catch (err) {
+    return {
+      ok: false,
+      enabled: false,
+      running: false,
+      fallbackEngine: 'chromium-webrtc',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:native-engine-set-enabled', async (_event, payload) => {
-  const enabled = Boolean(payload && typeof payload === 'object' ? payload.enabled : payload);
-  const preferredCaptureApi =
-    payload && typeof payload === 'object' ? payload.preferredCaptureApi : null;
-  return getLazyNativeEngineController().setEnabled(enabled, preferredCaptureApi);
+  try {
+    const enabled = Boolean(payload && typeof payload === 'object' ? payload.enabled : payload);
+    const preferredCaptureApi =
+      payload && typeof payload === 'object' ? payload.preferredCaptureApi : null;
+    return await getLazyNativeEngineController().setEnabled(enabled, preferredCaptureApi);
+  } catch (err) {
+    return {
+      ok: false,
+      fallbackEngine: 'chromium-webrtc',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:native-engine-start', async (_event, sessionConfig) => {
-  return getLazyNativeEngineController().startSession(sessionConfig || {});
+  try {
+    return await getLazyNativeEngineController().startSession(sessionConfig || {});
+  } catch (err) {
+    return {
+      ok: false,
+      fallbackToChromium: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:native-engine-signal', async (_event, envelope) => {
-  return getLazyNativeEngineController().handleSignal(envelope);
+  try {
+    return await getLazyNativeEngineController().handleSignal(envelope);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:native-engine-stats', async () => {
-  return getLazyNativeEngineController().requestStats();
+  try {
+    return await getLazyNativeEngineController().requestStats();
+  } catch (err) {
+    return {
+      ok: false,
+      running: false,
+      stats: null,
+      diagnostics: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:native-engine-audio-control', (_event, patch) => {
   if (!lazyNativeEngineController) {
     return { ok: false, running: false };
   }
-  return lazyNativeEngineController.setAudioControl(patch || {});
+  try {
+    return lazyNativeEngineController.setAudioControl(patch || {});
+  } catch (err) {
+    return {
+      ok: false,
+      running: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:native-engine-set-bitrate', (_event, bitrateMbps) => {
   if (!lazyNativeEngineController) {
     return { ok: false, running: false };
   }
-  return lazyNativeEngineController.updateBitrateMbps(bitrateMbps);
+  try {
+    return lazyNativeEngineController.updateBitrateMbps(bitrateMbps);
+  } catch (err) {
+    return {
+      ok: false,
+      running: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:native-engine-stop', async () => {
   if (!lazyNativeEngineController) {
     return { ok: true, running: false, fallbackEngine: 'chromium-webrtc' };
   }
-  return lazyNativeEngineController.stopSession();
+  try {
+    return await lazyNativeEngineController.stopSession();
+  } catch (err) {
+    return {
+      ok: true,
+      running: false,
+      fallbackEngine: 'chromium-webrtc',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 });
 
 ipcMain.handle('blackstream:relaunch-desktop-app', () => {
@@ -2051,6 +2307,7 @@ ipcMain.on('blackstream:overlay-state', (_event, state) => {
   if (state && typeof state.live === 'boolean' && state.live !== isBroadcastLive) {
     isBroadcastLive = state.live;
     syncLivePowerSaveBlocker(state.live);
+    desktopResourceController.update({ isBroadcasting: state.live });
     refreshTrayMenu();
   }
   if (overlayWindow && !overlayWindow.isDestroyed()) {
@@ -2101,25 +2358,110 @@ ipcMain.on('blackstream:mini-black-frame', (_event, dataUrl) => {
   }
 });
 
+const MINI_BLACK_FRAME_ACK_TIMEOUT_MS = 600;
+const MINI_BLACK_MAX_IN_FLIGHT = 2;
 let lastMiniBlackBinaryForwardAt = 0;
+const miniBlackInFlightFrames = new Map();
+
+function pruneExpiredMiniBlackInFlight(nowMs) {
+  for (const [seq, sentAt] of miniBlackInFlightFrames.entries()) {
+    if (nowMs - sentAt >= MINI_BLACK_FRAME_ACK_TIMEOUT_MS) {
+      miniBlackInFlightFrames.delete(seq);
+    }
+  }
+}
+
+ipcMain.handle('blackstream:mini-black-get-state', () => {
+  return latestMiniBlackState || null;
+});
+
+ipcMain.on('blackstream:mini-black-ready', () => {
+  miniBlackInFlightFrames.clear();
+  lastMiniBlackBinaryForwardAt = 0;
+  if (latestMiniBlackState && miniBlackWindow && !miniBlackWindow.isDestroyed()) {
+    miniBlackWindow.webContents.send('blackstream:mini-black-state', latestMiniBlackState);
+  }
+  broadcastMiniBlackWindowState();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('blackstream:mini-black-ready');
+  }
+});
+
+ipcMain.on('blackstream:mini-black-frame-ack', (_event, sequence) => {
+  if (typeof sequence === 'number') {
+    miniBlackInFlightFrames.delete(sequence);
+    // Clean any older un-acked sequence numbers if an intermediate ACK was skipped
+    for (const seq of miniBlackInFlightFrames.keys()) {
+      if (seq < sequence) {
+        miniBlackInFlightFrames.delete(seq);
+      }
+    }
+  } else {
+    miniBlackInFlightFrames.clear();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('blackstream:mini-black-frame-ack', sequence);
+  }
+});
+
+function sendMiniBlackDropAck(packet) {
+  if (
+    packet &&
+    typeof packet === 'object' &&
+    typeof packet.sequence === 'number' &&
+    mainWindow &&
+    !mainWindow.isDestroyed()
+  ) {
+    mainWindow.webContents.send('blackstream:mini-black-frame-ack', packet.sequence);
+  }
+}
 
 ipcMain.on('blackstream:mini-black-frame-binary', (_event, packet) => {
   if (
-    miniBlackVisible &&
-    miniBlackWindow &&
-    !miniBlackWindow.isDestroyed() &&
-    !miniBlackWindow.webContents.isLoading() &&
-    packet &&
-    typeof packet === 'object'
+    !miniBlackVisible ||
+    !miniBlackWindow ||
+    miniBlackWindow.isDestroyed() ||
+    miniBlackWindow.webContents.isLoading() ||
+    !packet ||
+    typeof packet !== 'object'
   ) {
-    const nowMs = Date.now();
-    // Guard against accidental <6ms duplicate IPC bursts without throttling 60 FPS (~16.6ms)
-    if (nowMs - lastMiniBlackBinaryForwardAt < 6) {
-      return;
-    }
-    lastMiniBlackBinaryForwardAt = nowMs;
-    miniBlackWindow.webContents.send('blackstream:mini-black-frame-binary', packet);
+    sendMiniBlackDropAck(packet);
+    return;
   }
+
+  // Only forward video frames while Mini Tela is actually on the Player tab
+  if (
+    latestMiniBlackState &&
+    latestMiniBlackState.activeTab &&
+    latestMiniBlackState.activeTab !== 'player'
+  ) {
+    sendMiniBlackDropAck(packet);
+    return;
+  }
+
+  const nowMs = Date.now();
+  pruneExpiredMiniBlackInFlight(nowMs);
+
+  // Bounded 2-slot pipelined receiver ACK backpressure (with 600ms watchdog recovery):
+  // hides the 4-hop IPC round-trip latency so Mini Tela can sustain smooth 30-60 FPS
+  // while strictly preventing unbounded IPC queue growth or full-app freezes.
+  // Always ACK skipped frames back to mainWindow so the sender scheduler never stalls
+  // for 600ms waiting on an un-forwarded sequence number.
+  if (miniBlackInFlightFrames.size >= MINI_BLACK_MAX_IN_FLIGHT) {
+    sendMiniBlackDropAck(packet);
+    return;
+  }
+
+  // Allow full 60 FPS cadence (16.6ms with OS timer jitter) while preventing duplicate micro-bursts
+  if (nowMs - lastMiniBlackBinaryForwardAt < 12) {
+    sendMiniBlackDropAck(packet);
+    return;
+  }
+
+  lastMiniBlackBinaryForwardAt = nowMs;
+  const seq = typeof packet.sequence === 'number' ? packet.sequence : nowMs;
+  miniBlackInFlightFrames.set(seq, nowMs);
+  miniBlackWindow.webContents.send('blackstream:mini-black-frame-binary', packet);
 });
 
 ipcMain.on('blackstream:mini-black-command', (_event, cmd) => {
@@ -2179,11 +2521,32 @@ ipcMain.on('blackstream:mini-black-command', (_event, cmd) => {
     hideMiniBlackWindow();
   } else if (cmd.type === 'return-focus' || cmd.type === 'open-main-app') {
     hideMiniBlackWindow();
-    showAndFocusMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setSkipTaskbar === 'function') {
+      try {
+        mainWindow.setSkipTaskbar(false);
+      } catch {
+        // ignore
+      }
+    }
+    showAndFocusMainWindow(undefined, 'mini-tela-return');
+    // On Windows, if Mini Tela was exiting fullscreen or held screen-saver Z-order,
+    // verify foreground restoration after 60ms so mainWindow never stays stuck hidden/behind apps.
+    setTimeout(() => {
+      if (
+        !isQuitting &&
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        (!mainWindow.isVisible() || mainWindow.isMinimized() || !mainWindow.isFocused())
+      ) {
+        showAndFocusMainWindow(undefined, 'mini-tela-return-verify');
+      }
+    }, 60);
   } else if (cmd.type === 'open-account') {
-    showAndFocusMainWindow('account');
+    hideMiniBlackWindow();
+    showAndFocusMainWindow('account', 'mini-tela-account');
   } else if (cmd.type === 'open-settings') {
-    showAndFocusMainWindow('settings');
+    hideMiniBlackWindow();
+    showAndFocusMainWindow('settings', 'mini-tela-settings');
   }
   // All broadcast-* commands execute silently in the shared BroadcastView without forcing mainWindow open.
 
@@ -2344,13 +2707,18 @@ ipcMain.handle('blackstream:select-desktop-source', (_event, payload) => {
 const windowsAudioService = createWindowsAudioService({
   utilityProcess,
   onPcmFrame: (packet) => {
+    let nativeConsumedPcm = false;
     try {
       if (lazyNativeEngineController && lazyNativeEngineController.isSessionRunning()) {
         lazyNativeEngineController.pushAudioPcmFrame(packet);
+        nativeConsumedPcm = true;
       }
     } catch {
       // Never block WASAPI audio pipeline on native engine tap error
     }
+    // Avoid sending 50-100 raw Float32 PCM IPC buffers/sec to the renderer while
+    // BLACK ENGINE NATIVE is already encoding WASAPI PCM natively over localhost TCP.
+    if (nativeConsumedPcm) return;
     try {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('blackstream:windows-audio-pcm', packet);

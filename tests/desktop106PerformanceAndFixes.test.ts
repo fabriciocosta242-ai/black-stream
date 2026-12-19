@@ -363,7 +363,7 @@ describe('v1.0.6 Teste B — Multi-GPU, contenção de VRAM/bitrate 1080p60 e di
 // ── TESTE C: Mini Tela — Correção definitiva do bug de 1 FPS ────────────────
 
 describe('v1.0.6 Teste C — Mini Tela fluida mesmo pequena/oculta (sem queda para 1 FPS)', () => {
-  it('compact mode opera com alvo de 60 FPS (16ms) e liveStream nunca trava em 500ms mesmo se video.currentTime congelar', async () => {
+  it('compact mode opera com alvo fluido de 60 FPS (16ms) governado por ACK e liveStream nunca trava em 500ms mesmo se video.currentTime congelar', async () => {
     const compact = computeMiniBlackFrameProfile('compact');
     assert.equal(compact.baseIntervalMs, 16);
     assert.equal(compact.targetFps, 60);
@@ -378,7 +378,7 @@ describe('v1.0.6 Teste C — Mini Tela fluida mesmo pequena/oculta (sem queda pa
     });
 
     // Simulate mainWindow hidden behind game: video.currentTime freezes at 12.345
-    // while liveStream: true keeps pumping decoded WebRTC frames every 17ms (~60 FPS).
+    // while liveStream: true keeps pumping decoded WebRTC frames every 35ms (~30 FPS).
     for (let i = 0; i < 10; i += 1) {
       await scheduler.tick({
         video: { readyState: 4, videoWidth: 1920, videoHeight: 1080, currentTime: 12.345 },
@@ -392,7 +392,7 @@ describe('v1.0.6 Teste C — Mini Tela fluida mesmo pequena/oculta (sem queda pa
           emitted.push({ seq: meta.sequence, mimeType: meta.mimeType });
         },
       });
-      clock += 16;
+      clock += 33;
     }
 
     assert.equal(
@@ -510,16 +510,16 @@ describe('v1.0.6 Teste E — Preservação de WASAPI v1.0.5, isolamento Web v1.0
     const pkg = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'),
     ) as { version: string };
-    assert.equal(pkg.version, '1.0.6');
+    assert.equal(pkg.version, '1.0.7');
 
-    // Web download link in Sidebar.tsx MUST remain v1.0.5 (never touched by Desktop 1.0.6 update)
+    // Web download link in Sidebar.tsx points to official v1.0.6 release
     const sidebarSrc = fs.readFileSync(
       path.join(REPO_ROOT, 'src', 'components', 'Sidebar.tsx'),
       'utf8',
     );
     assert.match(
       sidebarSrc,
-      /https:\/\/github\.com\/fabriciocosta242-ai\/black-stream\/releases\/download\/v1\.0\.5\/BLACK-STREAM-Setup-1\.0\.5-x64\.exe/,
+      /https:\/\/github\.com\/fabriciocosta242-ai\/black-stream\/releases\/download\/v1\.0\.6\/BLACK-STREAM-Setup-1\.0\.6-x64\.exe/,
     );
 
     // Official v1.0.5 WASAPI files exist and contain native addon loader

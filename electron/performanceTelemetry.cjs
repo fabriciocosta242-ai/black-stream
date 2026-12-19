@@ -123,10 +123,14 @@ function buildWindowsCaptureFeatureFlags(captureEngine = 'wgc') {
     'WebRtcAllowWgcWindowCapturer',
     'WebRtcAllowWgcScreenCapturer',
   ];
-  // Explicitly disable WGC 0Hz throttling: in Chromium on Windows, WebRtcAllowWgcZeroHz
-  // aggressively drops capture cadence to ~15–20 FPS on windowed games/desktop apps
-  // even when 60/90/120 FPS is configured.
-  const wgcThrottleFeaturesToDisable = ['WebRtcAllowWgcZeroHz'];
+  // Explicitly disable WGC 0Hz throttling (drops capture cadence to ~15–20 FPS on windowed apps)
+  // and CalculateNativeWinOcclusion (prevents Windows occlusion tracking from throttling the
+  // live capture/compositor pipeline when a fullscreen/borderless game covers mainWindow,
+  // while desktopResourceManager.cjs still throttles truly idle/hidden windows dynamically).
+  const wgcThrottleFeaturesToDisable = [
+    'WebRtcAllowWgcZeroHz',
+    'CalculateNativeWinOcclusion',
+  ];
 
   if (normalized === 'dxgi') {
     return {
@@ -1335,12 +1339,24 @@ function mergeNativeVideoHardwareTelemetry(gpuTelemetry, nativeProbe, options = 
         ? raw.d3d11FeatureLevel
         : null;
 
+    const perAdapterLuidEncoders =
+      raw.luidHardwareEncoders && typeof raw.luidHardwareEncoders === 'object'
+        ? raw.luidHardwareEncoders
+        : null;
+    const hasPerAdapterLuidData = Boolean(
+      perAdapterLuidEncoders &&
+        ((perAdapterLuidEncoders.h264 && perAdapterLuidEncoders.h264.available) ||
+          (perAdapterLuidEncoders.hevc && perAdapterLuidEncoders.hevc.available) ||
+          (perAdapterLuidEncoders.av1 && perAdapterLuidEncoders.av1.available) ||
+          (perAdapterLuidEncoders.vp9 && perAdapterLuidEncoders.vp9.available)),
+    );
+
     const caps = evaluateAdapterCapabilities(
       { vendor, name, kind, d3d11Ready },
       {
         electronHwEncode: Boolean(base.hardwareEncodeAvailable),
         electronHwDecode: isGpuFeatureAccelerated(base.videoDecodeStatus),
-        nativeEncoders,
+        nativeEncoders: hasPerAdapterLuidData ? perAdapterLuidEncoders : nativeEncoders,
         nativeDecoders,
       },
     );

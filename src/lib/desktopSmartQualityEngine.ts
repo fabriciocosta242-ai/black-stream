@@ -124,6 +124,11 @@ export function identifyPipelineBottleneck(sample: {
   decodeTimeMs?: number | null;
   frameDropRatio?: number | null;
   miniBlackStats?: MiniBlackSchedulerStats | null;
+  signalingConnected?: boolean | null;
+  iceConnected?: boolean | null;
+  dtlsConnected?: boolean | null;
+  isReconnecting?: boolean;
+  isFailed?: boolean;
 }): {
   stage: PipelineBottleneckStage;
   label: string;
@@ -131,6 +136,35 @@ export function identifyPipelineBottleneck(sample: {
 } {
   const targetFps = sample.configuredFps ?? 60;
   const frameBudgetMs = 1000 / Math.max(1, targetFps);
+
+  // 0. Transport/signaling gate — never claim healthy if WebRTC/signaling is down or reconnecting
+  if (sample.isFailed) {
+    return {
+      stage: 'network',
+      label: 'Conexão encerrada / falha',
+      detail: 'A sessão WebRTC foi encerrada ou falhou ao negociar rota de mídia.',
+    };
+  }
+  if (sample.isReconnecting || sample.signalingConnected === false) {
+    return {
+      stage: 'network',
+      label: 'Sinalização / Reconexão WebRTC',
+      detail: 'Canal de sinalização ou transporte WebRTC em reconexão — fluxo não confirmado.',
+    };
+  }
+  if (sample.iceConnected === false || sample.dtlsConnected === false) {
+    return {
+      stage: 'network',
+      label:
+        sample.iceConnected === false
+          ? 'Negociação ICE pendente'
+          : 'Handshake DTLS pendente',
+      detail:
+        sample.iceConnected === false
+          ? 'Aguardando rota ICE conectada (host, srflx ou TURN relay).'
+          : 'Rota ICE ativa, aguardando conclusão do túnel DTLS para liberar mídia.',
+    };
+  }
 
   // 1. Mini Tela rendering pipeline check (if source is healthy but Mini Tela dropped severely)
   if (sample.miniBlackStats && sample.miniBlackStats.framesSent > 5) {
@@ -219,6 +253,22 @@ export function identifyPipelineBottleneck(sample: {
         typeof sample.decodeTimeMs === 'number' && sample.decodeTimeMs > 18
           ? `Decodificação local levando ${sample.decodeTimeMs.toFixed(1)} ms/frame.`
           : `Descarte local de quadros (${(dropRatio * 100).toFixed(1)}%).`,
+    };
+  }
+
+  const hasPositiveMeasuredMedia =
+    (typeof sample.captureFps === 'number' && sample.captureFps > 0) ||
+    (typeof sample.sentFps === 'number' && sample.sentFps > 0) ||
+    (typeof sample.receivedFps === 'number' && sample.receivedFps > 0) ||
+    (typeof sample.decodedFps === 'number' && sample.decodedFps > 0) ||
+    (typeof sample.renderedFps === 'number' && sample.renderedFps > 0) ||
+    Boolean(sample.miniBlackStats && sample.miniBlackStats.deliveredFps > 0);
+
+  if (!hasPositiveMeasuredMedia) {
+    return {
+      stage: 'none',
+      label: 'Aguardando mídia real',
+      detail: 'Ainda não há quadros recebidos, decodificados ou exibidos para confirmar saúde do fluxo.',
     };
   }
 

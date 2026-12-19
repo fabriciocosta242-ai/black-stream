@@ -57,6 +57,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 
 #include <rtc/rtc.hpp>
+#include "live_frame_cadence.h"
 
 #ifdef BLACK_ENGINE_TLS_OPENSSL
 #include <openssl/crypto.h>
@@ -105,7 +106,7 @@ constexpr const char* kHelperVersion =
 #ifdef BLACK_ENGINE_WEBRTC_VERSION
     BLACK_ENGINE_WEBRTC_VERSION;
 #else
-    "1.0.6";
+    "1.0.7";
 #endif
 
 constexpr const char* kLibDataChannelVersion =
@@ -468,7 +469,7 @@ class HighResWaitableTimer {
     }
     const double settleStart = NowMs();
     while (NowMs() < targetMs) {
-      if (NowMs() - settleStart > 0.6) break;
+      if (NowMs() - settleStart > 1.5) break;
       SwitchToThread();
     }
   }
@@ -522,9 +523,12 @@ class ScopedMmcssThread {
 
 class ScopedWindowsRealtimeSession {
  public:
-  ScopedWindowsRealtimeSession() {
+  explicit ScopedWindowsRealtimeSession(bool boostProcessPriority = false) {
     prevPriority_ = GetPriorityClass(GetCurrentProcess());
-    if (prevPriority_ != 0 && prevPriority_ != ABOVE_NORMAL_PRIORITY_CLASS &&
+    // Keep NORMAL_PRIORITY_CLASS during live gameplay streaming so games (e.g. Fortnite)
+    // are never starved by the capture helper; capture/encode threads already use MMCSS "Capture".
+    // Isolated benchmark/self-test sessions may opt into ABOVE_NORMAL_PRIORITY_CLASS.
+    if (boostProcessPriority && prevPriority_ != 0 && prevPriority_ != ABOVE_NORMAL_PRIORITY_CLASS &&
         prevPriority_ != HIGH_PRIORITY_CLASS && prevPriority_ != REALTIME_PRIORITY_CLASS) {
       if (SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)) {
         priorityBoosted_ = true;
@@ -689,11 +693,11 @@ struct EncodedVideoFrame {
 };
 
 // ---------------------------------------------------------------------------
-// Safe 6-Slot NV12 Tracked Surface Pool (Prevents Overwriting In-Flight Textures)
+// Safe 8-Slot NV12 Tracked Surface Pool (Headroom for 60/90/120 FPS Async MFT)
 // ---------------------------------------------------------------------------
 struct Nv12SurfacePool {
-  static constexpr int kPoolSize = 6;
-  static constexpr int kMaxInFlight = 4;
+  static constexpr int kPoolSize = 8;
+  static constexpr int kMaxInFlight = 6;
 
   enum class SlotState { kFree = 0, kInConvert = 1, kInEncoder = 2 };
 
@@ -743,6 +747,28 @@ struct Nv12SurfacePool {
       slots[i].leaseSeq = 0;
     }
     activeLeased = 0;
+    return true;
+  }
+
+  bool RebindOutputViews(ID3D11VideoDevice* videoDevice,
+                         ID3D11VideoProcessorEnumerator* vpEnum,
+                         std::string& errOut) {
+    // The output resolution and textures do not change with the source window.
+    // Never reset leases while the asynchronous MFT still owns these textures.
+    ComPtr<ID3D11VideoProcessorOutputView> views[kPoolSize];
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};
+    desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    desc.Texture2D.MipSlice = 0;
+    for (int i = 0; i < kPoolSize; ++i) {
+      const HRESULT hr = videoDevice->CreateVideoProcessorOutputView(
+          slots[i].texture.Get(), vpEnum, &desc, &views[i]);
+      if (FAILED(hr)) {
+        errOut = "RebindVideoProcessorOutputView failed (" + FormatHr(hr) + ")";
+        return false;
+      }
+    }
+    // Only the capture thread reads/writes outputView; the MFT reads texture.
+    for (int i = 0; i < kPoolSize; ++i) slots[i].outputView = views[i];
     return true;
   }
 
@@ -1049,6 +1075,26 @@ class NativeH264EncoderPipeline {
     if (cfg_.fps < 15) cfg_.fps = 60;
     if (cfg_.fps > 120) cfg_.fps = 120;
     if (cfg_.bitrateMbps <= 0.5) cfg_.bitrateMbps = 12.0;
+    cadence_.Reset(cfg_.fps);
+    sourceFramePending_ = false;
+    frameSubmittedCount_.store(0);
+    freshSubmittedCount_.store(0);
+    repeatedSubmittedCount_.store(0);
+    wgcFramesCaptured_.store(0);
+    dxgiFramesCaptured_.store(0);
+    poolBackpressureDrops_.store(0);
+    encodedFramesCount_.store(0);
+    encodedBytesTotal_.store(0);
+    captureTimeSumUs_.store(0);
+    captureTimeSamples_.store(0);
+    encodeTimeSumUs_.store(0);
+    encodeTimeSamples_.store(0);
+    encoderInputFailures_.store(0);
+    rateControlInit_.clear();
+    wgcWindowClosed_.store(false);
+    forceKeyFrame_.store(true);
+    cachedSps_.clear();
+    cachedPps_.clear();
 
     if (cfg_.source == "wgc-window") {
       HWND target = ResolveTargetWindow();
@@ -1083,8 +1129,34 @@ class NativeH264EncoderPipeline {
     D3D_FEATURE_LEVEL outLevel{};
 
     ComPtr<IDXGIAdapter1> chosenAdapter;
-    if (cfg_.source != "dxgi" &&
-        (cfg_.gpuPreference == "dedicated" || cfg_.gpuPreference == "integrated")) {
+    UINT dxgiMatchedOutputIndex = static_cast<UINT>(std::max(0, cfg_.monitorIndex));
+    if (cfg_.source == "dxgi") {
+      // For DXGI Desktop Duplication, locate the exact physical GPU adapter owning the
+      // requested monitorIndex (critical on hybrid Intel iGPU + NVIDIA/AMD laptops where
+      // monitor 0 is wired to the iGPU or dGPU and cross-adapter capture drops to ~30 FPS).
+      ComPtr<IDXGIFactory1> factory;
+      if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+        int globalMonitorIdx = 0;
+        const int wantedMonitor = std::max(0, cfg_.monitorIndex);
+        for (UINT aIdx = 0; !chosenAdapter; ++aIdx) {
+          ComPtr<IDXGIAdapter1> cand;
+          if (factory->EnumAdapters1(aIdx, &cand) == DXGI_ERROR_NOT_FOUND) break;
+          DXGI_ADAPTER_DESC1 ad{};
+          if (FAILED(cand->GetDesc1(&ad))) continue;
+          if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+          for (UINT oIdx = 0;; ++oIdx) {
+            ComPtr<IDXGIOutput> out;
+            if (cand->EnumOutputs(oIdx, &out) == DXGI_ERROR_NOT_FOUND) break;
+            if (globalMonitorIdx == wantedMonitor) {
+              chosenAdapter = cand;
+              dxgiMatchedOutputIndex = oIdx;
+              break;
+            }
+            globalMonitorIdx++;
+          }
+        }
+      }
+    } else if (cfg_.gpuPreference == "dedicated" || cfg_.gpuPreference == "integrated") {
       ComPtr<IDXGIFactory1> factory;
       if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
         ComPtr<IDXGIAdapter1> bestAdapter;
@@ -1150,6 +1222,7 @@ class NativeH264EncoderPipeline {
       mt->SetMultithreadProtected(TRUE);
     }
 
+    dxgiOutputIndex_ = dxgiMatchedOutputIndex;
     ComPtr<IDXGIDevice> dxgiDev;
     if (SUCCEEDED(device_.As(&dxgiDev))) {
       ComPtr<IDXGIAdapter> adapter;
@@ -1159,10 +1232,12 @@ class NativeH264EncoderPipeline {
           char narrow[256] = {};
           WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, narrow, sizeof(narrow), nullptr, nullptr);
           gpuName_ = narrow;
+          adapterVendor_ = InferGpuVendorFromName(gpuName_);
+          adapterLuid_ = desc.AdapterLuid;
         }
         if (cfg_.source == "dxgi") {
           ComPtr<IDXGIOutput> output;
-          if (FAILED(adapter->EnumOutputs(static_cast<UINT>(cfg_.monitorIndex), &output))) {
+          if (FAILED(adapter->EnumOutputs(dxgiOutputIndex_, &output))) {
             errorOut = "DXGI monitor index not found";
             return false;
           }
@@ -1205,8 +1280,173 @@ class NativeH264EncoderPipeline {
       return false;
     }
     if (!InitHardwareH264Encoder(errorOut)) {
-      Shutdown();
-      return false;
+      // Hybrid-GPU hardware recovery (e.g. Intel 13th-gen iGPU + NVIDIA RTX 3050 where one GPU's
+      // Media Foundation H.264 MFT returns 0x8000FFFF E_UNEXPECTED): for WGC / synthetic capture,
+      // try remaining physical hardware DXGI adapters before giving up to software/Chromium fallback.
+      bool recoveredOnAltAdapter = false;
+      std::string primaryErr = errorOut;
+      if (cfg_.source != "dxgi") {
+        ComPtr<IDXGIFactory1> altFactory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&altFactory))) && altFactory) {
+          const LUID failedLuid = adapterLuid_;
+          for (UINT altIdx = 0; !recoveredOnAltAdapter; ++altIdx) {
+            ComPtr<IDXGIAdapter1> altAdapter;
+            if (altFactory->EnumAdapters1(altIdx, &altAdapter) == DXGI_ERROR_NOT_FOUND) break;
+            if (!altAdapter) continue;
+            DXGI_ADAPTER_DESC1 ad{};
+            if (FAILED(altAdapter->GetDesc1(&ad))) continue;
+            if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+            if (ad.AdapterLuid.LowPart == failedLuid.LowPart &&
+                ad.AdapterLuid.HighPart == failedLuid.HighPart) {
+              continue;
+            }
+            // Teardown partial D3D11/WGC/MFT resources bound to the failed adapter (keep COM/MF alive)
+            ShutdownWgcCapture();
+            codecApi_.Reset();
+            mft_.Reset();
+            dxgiManager_.Reset();
+            vpInputView_.Reset();
+            nv12Pool_.ResetAll();
+            vp_.Reset();
+            vpEnum_.Reset();
+            videoContext_.Reset();
+            videoDevice_.Reset();
+            bgraTex_.Reset();
+            context_.Reset();
+            device_.Reset();
+
+            HRESULT altHr = D3D11CreateDevice(
+                altAdapter.Get(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                nullptr,
+                creationFlags,
+                levels,
+                static_cast<UINT>(std::size(levels)),
+                D3D11_SDK_VERSION,
+                &device_,
+                &outLevel,
+                &context_);
+            if (FAILED(altHr) || !device_) continue;
+
+            ComPtr<ID3D10Multithread> altMt;
+            if (SUCCEEDED(device_.As(&altMt)) && altMt) {
+              altMt->SetMultithreadProtected(TRUE);
+            }
+            char narrowAlt[256] = {};
+            WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, narrowAlt, sizeof(narrowAlt), nullptr, nullptr);
+            gpuName_ = narrowAlt;
+            adapterVendor_ = InferGpuVendorFromName(gpuName_);
+            adapterLuid_ = ad.AdapterLuid;
+
+            std::string altErr;
+            if (cfg_.source == "wgc-window" && !InitWgcWindowCapture(altErr)) continue;
+            if (!CreateBgraSourceTexture(captureWidth_, captureHeight_, altErr)) continue;
+            if (!InitVideoProcessor(altErr)) continue;
+            if (InitHardwareH264Encoder(altErr)) {
+              recoveredOnAltAdapter = true;
+              break;
+            }
+            primaryErr += " | alt(" + gpuName_ + "): " + altErr;
+          }
+        }
+      }
+      if (cfg_.source == "dxgi" && dxgiDup_ && device_ && context_) {
+        // Hybrid-GPU DXGI Cross-Adapter Recovery (e.g. monitor wired to Intel iGPU whose MFT fails,
+        // while discrete NVIDIA RTX 3050 / AMD RX has a healthy hardware H.264 MFT, or vice versa).
+        // Preserve DXGI Desktop Duplication on the output adapter and transfer BGRA via a reusable
+        // D3D11_USAGE_STAGING texture onto the alternate GPU adapter for hardware NV12+H.264 encode.
+        ComPtr<IDXGIFactory1> altFactory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&altFactory))) && altFactory) {
+          const LUID failedLuid = adapterLuid_;
+          ComPtr<ID3D11Device> savedCapDev = device_;
+          ComPtr<ID3D11DeviceContext> savedCapCtx = context_;
+          const std::string savedCapGpu = gpuName_;
+
+          D3D11_TEXTURE2D_DESC stgDesc{};
+          stgDesc.Width = static_cast<UINT>(captureWidth_);
+          stgDesc.Height = static_cast<UINT>(captureHeight_);
+          stgDesc.MipLevels = 1;
+          stgDesc.ArraySize = 1;
+          stgDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+          stgDesc.SampleDesc.Count = 1;
+          stgDesc.Usage = D3D11_USAGE_STAGING;
+          stgDesc.BindFlags = 0;
+          stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          ComPtr<ID3D11Texture2D> stagingTex;
+          if (SUCCEEDED(savedCapDev->CreateTexture2D(&stgDesc, nullptr, &stagingTex)) && stagingTex) {
+            for (UINT altIdx = 0; !recoveredOnAltAdapter; ++altIdx) {
+              ComPtr<IDXGIAdapter1> altAdapter;
+              if (altFactory->EnumAdapters1(altIdx, &altAdapter) == DXGI_ERROR_NOT_FOUND) break;
+              if (!altAdapter) continue;
+              DXGI_ADAPTER_DESC1 ad{};
+              if (FAILED(altAdapter->GetDesc1(&ad))) continue;
+              if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+              if (ad.AdapterLuid.LowPart == failedLuid.LowPart &&
+                  ad.AdapterLuid.HighPart == failedLuid.HighPart) {
+                continue;
+              }
+              codecApi_.Reset();
+              mft_.Reset();
+              dxgiManager_.Reset();
+              vpInputView_.Reset();
+              nv12Pool_.ResetAll();
+              vp_.Reset();
+              vpEnum_.Reset();
+              videoContext_.Reset();
+              videoDevice_.Reset();
+              bgraTex_.Reset();
+              context_.Reset();
+              device_.Reset();
+
+              HRESULT altHr = D3D11CreateDevice(
+                  altAdapter.Get(),
+                  D3D_DRIVER_TYPE_UNKNOWN,
+                  nullptr,
+                  creationFlags,
+                  levels,
+                  static_cast<UINT>(std::size(levels)),
+                  D3D11_SDK_VERSION,
+                  &device_,
+                  &outLevel,
+                  &context_);
+              if (FAILED(altHr) || !device_) continue;
+
+              ComPtr<ID3D10Multithread> altMt;
+              if (SUCCEEDED(device_.As(&altMt)) && altMt) {
+                altMt->SetMultithreadProtected(TRUE);
+              }
+              char narrowAlt[256] = {};
+              WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, narrowAlt, sizeof(narrowAlt), nullptr, nullptr);
+              gpuName_ = std::string(narrowAlt) + " (DXGI via " + savedCapGpu + ")";
+              adapterVendor_ = InferGpuVendorFromName(narrowAlt);
+              adapterLuid_ = ad.AdapterLuid;
+
+              std::string altErr;
+              if (!CreateBgraSourceTexture(captureWidth_, captureHeight_, altErr)) continue;
+              if (!InitVideoProcessor(altErr)) continue;
+              if (InitHardwareH264Encoder(altErr)) {
+                dxgiCaptureDevice_ = savedCapDev;
+                dxgiCaptureContext_ = savedCapCtx;
+                dxgiStagingTex_ = stagingTex;
+                dxgiCrossAdapter_ = true;
+                recoveredOnAltAdapter = true;
+                break;
+              }
+              primaryErr += " | dxgi-alt(" + std::string(narrowAlt) + "): " + altErr;
+            }
+          }
+          if (!recoveredOnAltAdapter) {
+            device_ = savedCapDev;
+            context_ = savedCapCtx;
+            gpuName_ = savedCapGpu;
+          }
+        }
+      }
+      if (!recoveredOnAltAdapter) {
+        errorOut = primaryErr;
+        Shutdown();
+        return false;
+      }
     }
 
     // Start dedicated decoupled encoder worker thread (for Async MFT 60 FPS parity)
@@ -1246,34 +1486,61 @@ class NativeH264EncoderPipeline {
   // Captures one frame (synthetic / DXGI / real WGC), converts BGRA->NV12 into a free
   // pool slot, and submits asynchronously to EncoderWorkerLoop (or encodes synchronously
   // if driver only supports Sync MFT). Returns true if a frame was submitted.
-  bool CaptureAndSubmitFrame(uint64_t seq, uint32_t rtpTimestamp90k, double& dxgiHoldMsOut) {
+  bool CaptureAndSubmitFrame(uint64_t seq, double streamStartMs, double& dxgiHoldMsOut) {
     dxgiHoldMsOut = 0.0;
     if (!initialized_) return false;
 
     const double captureStartMs = NowMs();
-
+    bool fresh = false;
     if (cfg_.source == "synthetic") {
       RenderSyntheticMotionFrame(seq);
+      fresh = true;
     } else if (cfg_.source == "dxgi") {
-      if (!CaptureDxgiFrame(dxgiHoldMsOut)) {
-        if (!hasDxgiContent_) {
-          // Wait briefly on startup until first desktop surface arrives
-          return false;
-        }
+      fresh = CaptureDxgiFrame(dxgiHoldMsOut);
+      if (!hasDxgiContent_) {
+        sourceFramePending_ = false;
+        return false;
       }
     } else if (cfg_.source == "wgc-window") {
       if (wgcState_ && wgcState_->itemClosed.load(std::memory_order_acquire)) {
         wgcWindowClosed_.store(true, std::memory_order_release);
         return false;
       }
-      if (!CaptureWgcWindowFrame()) {
-        if (!hasWgcContent_) {
-          return false;
-        }
-      }
+      fresh = CaptureWgcWindowFrame();
+      if (!hasWgcContent_) return false;
+    } else {
+      return false;
     }
 
-    int slotIdx = nv12Pool_.WaitAcquireForConvert(seq, 25);
+    const double captureEndMs = NowMs();
+    sourceFramePending_ = sourceFramePending_ || fresh;
+    if (fresh && captureEndMs >= captureStartMs && (captureEndMs - captureStartMs) < 250.0) {
+      captureTimeSumUs_.fetch_add(
+          static_cast<uint64_t>((captureEndMs - captureStartMs) * 1000.0),
+          std::memory_order_relaxed);
+      captureTimeSamples_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // The real APIs wait for source arrivals. Gate only the NV12/encode stage.
+    // Synthetic mode is paced by its own timer, not a capture-arrival clock.
+    // BLACK_STREAM_REV04: do not consume a high-FPS cadence slot before
+    // conversion/queue admission succeeds. The next real source arrival can
+    // retry the slot after transient pool pressure. Never synthesize frames.
+    auto proposedCadence = cadence_;
+    const bool commitOnQueue = cfg_.fps > 60 && isAsync_ && cfg_.source != "synthetic";
+    auto& activeCadence = commitOnQueue ? proposedCadence : cadence_;
+    if (cfg_.source != "synthetic" &&
+        !activeCadence.ShouldEmit(captureEndMs, sourceFramePending_,
+                                 forceKeyFrame_.load(std::memory_order_acquire))) {
+      return false;
+    }
+    const bool submittingFresh = sourceFramePending_;
+    const double elapsedMs = std::max(0.0, captureEndMs - streamStartMs);
+    const uint32_t rtpTimestamp90k = static_cast<uint32_t>(
+        static_cast<uint64_t>(std::llround(elapsedMs * 90.0)));
+
+    const double frameBudgetMs = 1000.0 / static_cast<double>(std::max(15, cfg_.fps));
+    const int poolWaitMs = std::max(2, std::min(6, static_cast<int>(frameBudgetMs * 0.42)));
+    int slotIdx = nv12Pool_.WaitAcquireForConvert(seq, poolWaitMs);
     if (slotIdx < 0) {
       poolBackpressureDrops_.fetch_add(1, std::memory_order_relaxed);
       return false;
@@ -1285,7 +1552,8 @@ class NativeH264EncoderPipeline {
     }
 
     const LONGLONG dur100ns = 10000000LL / std::max(1, cfg_.fps);
-    const LONGLONG pts100ns = static_cast<LONGLONG>(seq) * dur100ns;
+    // PTS and RTP use the same monotonic session clock even when slots are skipped.
+    const LONGLONG pts100ns = static_cast<LONGLONG>(std::llround(elapsedMs * 10000.0));
 
     if (isAsync_) {
       PendingEncodeJob job{};
@@ -1294,30 +1562,39 @@ class NativeH264EncoderPipeline {
       job.rtpTimestamp90k = rtpTimestamp90k;
       job.pts100ns = pts100ns;
       job.dur100ns = dur100ns;
-      job.captureMs = captureStartMs;
+      job.captureMs = captureEndMs;
 
       nv12Pool_.MarkInEncoder(slotIdx);
       {
         std::unique_lock<std::mutex> lk(asyncState_->mtx);
-        if (inputQueue_.size() >= kMaxInputQueueDepth) {
-          inputSpaceCv_.wait_for(lk, std::chrono::milliseconds(16), [&] {
-            return inputQueue_.size() < kMaxInputQueueDepth || workerStop_.load(std::memory_order_acquire);
-          });
-        }
-        if (inputQueue_.size() >= kMaxInputQueueDepth || workerStop_.load(std::memory_order_acquire)) {
+        if (workerStop_.load(std::memory_order_acquire)) {
           nv12Pool_.ReleaseSlot(slotIdx, false);
-          poolBackpressureDrops_.fetch_add(1, std::memory_order_relaxed);
           return false;
+        }
+        // Latest-frame-wins under transient MFT backpressure: evict the stalest queued frame
+        // instead of stalling the capture thread or dropping the freshest frame.
+        if (inputQueue_.size() >= kMaxInputQueueDepth) {
+          PendingEncodeJob stale = inputQueue_.front();
+          inputQueue_.pop_front();
+          nv12Pool_.ReleaseSlot(stale.slotIdx, false);
+          poolBackpressureDrops_.fetch_add(1, std::memory_order_relaxed);
         }
         inputQueue_.push_back(job);
       }
+      if (commitOnQueue) cadence_ = proposedCadence;
       asyncState_->cv.notify_one();
-      return true;
+    } else {
+      // Synchronous MFT fallback
+      SubmitJobOnWorkerThread({slotIdx, seq, rtpTimestamp90k, pts100ns, dur100ns, captureEndMs});
+      PullSyncOutput();
     }
-
-    // Synchronous MFT fallback
-    SubmitJobOnWorkerThread({slotIdx, seq, rtpTimestamp90k, pts100ns, dur100ns, captureStartMs});
-    PullSyncOutput();
+    sourceFramePending_ = false;
+    frameSubmittedCount_.fetch_add(1, std::memory_order_relaxed);
+    if (submittingFresh) {
+      freshSubmittedCount_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      repeatedSubmittedCount_.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
   }
 
@@ -1336,11 +1613,32 @@ class NativeH264EncoderPipeline {
 
   const std::string& GpuName() const { return gpuName_; }
   const std::string& EncoderName() const { return encoderName_; }
+  const std::string& AttemptedEncoders() const { return attemptedEncoders_; }
   const std::string& WgcEventMode() const { return wgcEventMode_; }
+  const std::string& RateControlInit() const { return rateControlInit_; }
+  uint64_t EncoderInputFailures() const { return encoderInputFailures_.load(std::memory_order_relaxed); }
   uint64_t EncodedFramesCount() const { return encodedFramesCount_.load(std::memory_order_relaxed); }
   uint64_t EncodedBytesTotal() const { return encodedBytesTotal_.load(std::memory_order_relaxed); }
   uint64_t PoolBackpressureDrops() const { return poolBackpressureDrops_.load(std::memory_order_relaxed); }
+  uint64_t FramesSubmitted() const { return frameSubmittedCount_.load(std::memory_order_relaxed); }
+  uint64_t FreshFramesSubmitted() const { return freshSubmittedCount_.load(std::memory_order_relaxed); }
+  uint64_t RepeatedFramesSubmitted() const { return repeatedSubmittedCount_.load(std::memory_order_relaxed); }
   uint64_t WgcFramesCaptured() const { return wgcFramesCaptured_.load(std::memory_order_relaxed); }
+  uint64_t DxgiFramesCaptured() const { return dxgiFramesCaptured_.load(std::memory_order_relaxed); }
+  bool AdapterEncoderMatched() const { return adapterEncoderMatched_; }
+  bool DxgiCrossAdapterActive() const { return dxgiCrossAdapter_; }
+  const std::string& AdapterVendor() const { return adapterVendor_; }
+  LUID AdapterLuid() const { return adapterLuid_; }
+  double AvgCaptureMs() const {
+    const uint64_t n = captureTimeSamples_.load(std::memory_order_relaxed);
+    if (n == 0) return 0.0;
+    return static_cast<double>(captureTimeSumUs_.load(std::memory_order_relaxed)) / (static_cast<double>(n) * 1000.0);
+  }
+  double AvgEncodeMs() const {
+    const uint64_t n = encodeTimeSamples_.load(std::memory_order_relaxed);
+    if (n == 0) return 0.0;
+    return static_cast<double>(encodeTimeSumUs_.load(std::memory_order_relaxed)) / (static_cast<double>(n) * 1000.0);
+  }
   bool IsWgcWindowClosed() const { return wgcWindowClosed_.load(std::memory_order_acquire); }
   int CaptureWidth() const { return captureWidth_; }
   int CaptureHeight() const { return captureHeight_; }
@@ -1360,7 +1658,6 @@ class NativeH264EncoderPipeline {
         workerStop_.store(true, std::memory_order_release);
       }
       asyncState_->cv.notify_all();
-      inputSpaceCv_.notify_all();
     } else {
       workerStop_.store(true, std::memory_order_release);
     }
@@ -1395,6 +1692,10 @@ class NativeH264EncoderPipeline {
     videoDevice_.Reset();
     bgraTex_.Reset();
     dxgiDup_.Reset();
+    dxgiStagingTex_.Reset();
+    dxgiCaptureContext_.Reset();
+    dxgiCaptureDevice_.Reset();
+    dxgiCrossAdapter_ = false;
     context_.Reset();
     device_.Reset();
     asyncState_.reset();
@@ -1403,6 +1704,7 @@ class NativeH264EncoderPipeline {
     inFlightMeta_.clear();
     hasDxgiContent_ = false;
     hasWgcContent_ = false;
+    attemptedEncoders_.clear();
 
     if (mfInit_) {
       MFShutdown();
@@ -1418,7 +1720,27 @@ class NativeH264EncoderPipeline {
   }
 
  private:
-  static constexpr size_t kMaxInputQueueDepth = 3;
+  // Bound pending jobs, independently of the tracked surface pool. A queue of four
+  // was observed at 120 FPS with ~30 ms wait in the physical benchmark.
+  static constexpr size_t kMaxInputQueueDepth = 2;
+
+  static std::string InferGpuVendorFromName(const std::string& name) {
+    const std::string lower = ToLowerAscii(name);
+    if (lower.find("nvidia") != std::string::npos || lower.find("nvenc") != std::string::npos ||
+        lower.find("geforce") != std::string::npos || lower.find("rtx") != std::string::npos ||
+        lower.find("gtx") != std::string::npos) {
+      return "nvidia";
+    }
+    if (lower.find("amd") != std::string::npos || lower.find("radeon") != std::string::npos ||
+        lower.find("amf") != std::string::npos) {
+      return "amd";
+    }
+    if (lower.find("intel") != std::string::npos || lower.find("qsv") != std::string::npos ||
+        lower.find("quick sync") != std::string::npos || lower.find("arc") != std::string::npos) {
+      return "intel";
+    }
+    return "generic";
+  }
 
   struct WindowSearchCtx {
     std::string needleLower;
@@ -1570,7 +1892,7 @@ class NativeH264EncoderPipeline {
     hr = poolStatics->CreateFreeThreaded(
         wgcDevice_.Get(),
         WDX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-        2,
+        3,
         wgcPoolSize_,
         &wgcFramePool_);
     if (FAILED(hr) || !wgcFramePool_) {
@@ -1611,6 +1933,30 @@ class NativeH264EncoderPipeline {
     if (FAILED(hr) || !wgcSession_) {
       errorOut = "WGC CreateCaptureSession failed (" + FormatHr(hr) + ")";
       return false;
+    }
+
+    // BLACK_STREAM_REV03: allow genuine WGC frames above 60 FPS.
+    // Keep the existing session defaults for 30/60 FPS and older Windows.
+    if (cfg_.fps > 60) {
+      ComPtr<WGC::IGraphicsCaptureSession5> fastSession;
+      const HRESULT queryHr = wgcSession_.As(&fastSession);
+      wgcEventMode_ += "|REV03-query=" + FormatHr(queryHr);
+      if (SUCCEEDED(queryHr) && fastSession) {
+        ABI::Windows::Foundation::TimeSpan before{};
+        ABI::Windows::Foundation::TimeSpan requested{};
+        ABI::Windows::Foundation::TimeSpan after{};
+        const HRESULT beforeHr = fastSession->get_MinUpdateInterval(&before);
+        // 1 ms is the supported floor; the existing encoder cadence
+        // still limits encoded output to the configured target FPS.
+        requested.Duration = 10000;
+        const HRESULT setHr = fastSession->put_MinUpdateInterval(requested);
+        const HRESULT afterHr = fastSession->get_MinUpdateInterval(&after);
+        wgcEventMode_ += "|before=" + FormatHr(beforeHr) + ":" +
+                         std::to_string(before.Duration) +
+                         "|set=" + FormatHr(setHr) +
+                         "|after=" + FormatHr(afterHr) + ":" +
+                         std::to_string(after.Duration);
+      }
     }
 
     hr = wgcSession_->StartCapture();
@@ -1657,28 +2003,51 @@ class NativeH264EncoderPipeline {
     namespace WDX = ABI::Windows::Graphics::DirectX;
     namespace WDX11 = ABI::Windows::Graphics::DirectX::Direct3D11;
 
-    if (!wgcFramePool_ || !wgcState_) return false;
+    if (!wgcFramePool_ || !wgcState_) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      return false;
+    }
 
-    // Wait briefly if no frame arrived yet so startup gets a real window frame quickly
-    if (!hasWgcContent_ && wgcFrameRegistered_) {
-      std::unique_lock<std::mutex> lk(wgcState_->mtx);
-      wgcState_->cv.wait_for(lk, std::chrono::milliseconds(16), [&] {
-        return wgcState_->pendingSignals > 0 || wgcState_->itemClosed.load(std::memory_order_acquire);
-      });
+    // Consume notifications before checking the pool, preventing stale
+    // notifications from making the next wait return immediately.
+    {
+      std::lock_guard<std::mutex> lk(wgcState_->mtx);
       wgcState_->pendingSignals = 0;
     }
 
-    // Drain frame pool to keep strictly the freshest frame (minimal latency)
-    ComPtr<WGC::IDirect3D11CaptureFrame> latestFrame;
-    for (int drain = 0; drain < 4; ++drain) {
-      ComPtr<WGC::IDirect3D11CaptureFrame> nextFrame;
-      HRESULT hr = wgcFramePool_->TryGetNextFrame(&nextFrame);
-      if (FAILED(hr) || !nextFrame) break;
-      if (latestFrame) {
-        ComPtr<ABI::Windows::Foundation::IClosable> closeOld;
-        if (SUCCEEDED(latestFrame.As(&closeOld))) closeOld->Close();
+    auto drainLatestWgcFrame = [&]() -> ComPtr<WGC::IDirect3D11CaptureFrame> {
+      ComPtr<WGC::IDirect3D11CaptureFrame> newest;
+      for (int drain = 0; drain < 4; ++drain) {
+        ComPtr<WGC::IDirect3D11CaptureFrame> nextFrame;
+        HRESULT hr = wgcFramePool_->TryGetNextFrame(&nextFrame);
+        if (FAILED(hr) || !nextFrame) break;
+        if (newest) {
+          ComPtr<ABI::Windows::Foundation::IClosable> closeOld;
+          if (SUCCEEDED(newest.As(&closeOld))) closeOld->Close();
+        }
+        newest = nextFrame;
       }
-      latestFrame = nextFrame;
+      return newest;
+    };
+
+    // First drain any already-queued frames (zero-latency latest-frame priority)
+    ComPtr<WGC::IDirect3D11CaptureFrame> latestFrame = drainLatestWgcFrame();
+
+    // Wait on actual producer cadence, independently of the selected FPS.
+    if (!latestFrame && wgcFrameRegistered_) {
+      const int waitMs = 16;
+      {
+        std::unique_lock<std::mutex> lk(wgcState_->mtx);
+        wgcState_->cv.wait_for(lk, std::chrono::milliseconds(waitMs), [&] {
+          return wgcState_->pendingSignals > 0 || wgcState_->itemClosed.load(std::memory_order_acquire);
+        });
+        wgcState_->pendingSignals = 0;
+      }
+      latestFrame = drainLatestWgcFrame();
+    } else if (!latestFrame) {
+      // Event registration is optional; poll without spinning on older drivers.
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      latestFrame = drainLatestWgcFrame();
     }
 
     if (!latestFrame) {
@@ -1690,6 +2059,7 @@ class NativeH264EncoderPipeline {
     bool resized = (contentSize.Width > 0 && contentSize.Height > 0 &&
                     (contentSize.Width != wgcPoolSize_.Width || contentSize.Height != wgcPoolSize_.Height));
 
+    bool copiedFresh = false;
     ComPtr<WDX11::IDirect3DSurface> surface;
     HRESULT hr = latestFrame->get_Surface(&surface);
     if (SUCCEEDED(hr) && surface) {
@@ -1701,17 +2071,23 @@ class NativeH264EncoderPipeline {
         if (SUCCEEDED(hr) && srcTex) {
           D3D11_TEXTURE2D_DESC srcDesc{};
           srcTex->GetDesc(&srcDesc);
-          if (static_cast<int>(srcDesc.Width) != captureWidth_ || static_cast<int>(srcDesc.Height) != captureHeight_) {
+          if (static_cast<int>(srcDesc.Width) != captureWidth_ ||
+              static_cast<int>(srcDesc.Height) != captureHeight_ ||
+              !bgraTex_ || !vpInputView_) {
             captureWidth_ = static_cast<int>(srcDesc.Width);
             captureHeight_ = static_cast<int>(srcDesc.Height);
-            std::string dummyErr;
-            if (CreateBgraSourceTexture(captureWidth_, captureHeight_, dummyErr)) {
-              RecreateVideoProcessorForInputSize(dummyErr);
+            hasWgcContent_ = false;
+            sourceFramePending_ = false;
+            std::string resizeErr;
+            if (!CreateBgraSourceTexture(captureWidth_, captureHeight_, resizeErr) ||
+                !RecreateVideoProcessorForInputSize(resizeErr)) {
+              vpInputView_.Reset(); // retry safely on next frame
             }
           }
-          if (bgraTex_) {
+          if (bgraTex_ && vpInputView_) {
             context_->CopyResource(bgraTex_.Get(), srcTex.Get());
             hasWgcContent_ = true;
+            copiedFresh = true;
             wgcFramesCaptured_.fetch_add(1, std::memory_order_relaxed);
           }
         }
@@ -1726,11 +2102,11 @@ class NativeH264EncoderPipeline {
       wgcFramePool_->Recreate(
           wgcDevice_.Get(),
           WDX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-          2,
+          3,
           wgcPoolSize_);
     }
 
-    return hasWgcContent_;
+    return copiedFresh;
   }
 
   bool RecreateVideoProcessorForInputSize(std::string& errorOut) {
@@ -1766,6 +2142,9 @@ class NativeH264EncoderPipeline {
       return false;
     }
 
+    if (initialized_) {
+      return nv12Pool_.RebindOutputViews(videoDevice_.Get(), vpEnum_.Get(), errorOut);
+    }
     nv12Pool_.ResetAll();
     if (!nv12Pool_.Init(device_.Get(), videoDevice_.Get(), vpEnum_.Get(),
                         static_cast<UINT>(cfg_.width), static_cast<UINT>(cfg_.height), errorOut)) {
@@ -1782,6 +2161,44 @@ class NativeH264EncoderPipeline {
     return RecreateVideoProcessorForInputSize(errorOut);
   }
 
+  // H.264 HRD buffer is expressed in BYTES (CodecAPI), unlike mean/max
+  // bitrate, which are in bits/sec. This requests one second of buffering.
+  static constexpr ULONG H264OneSecondBufferBytes(ULONG targetBps) {
+    return targetBps / 8u;
+  }
+
+  static HRESULT SetCodecU32(ICodecAPI* api, const GUID& key, ULONG value) {
+    VARIANT v{};
+    v.vt = VT_UI4;
+    v.ulVal = value;
+    return api->SetValue(&key, &v);
+  }
+
+  static std::string ApplyInitialRateControl(ICodecAPI* api, ULONG targetBps) {
+    const ULONG maxBps = static_cast<ULONG>(std::llround(static_cast<double>(targetBps) * 1.15));
+    const HRESULT modeHr = SetCodecU32(api, CODECAPI_AVEncCommonRateControlMode,
+                                       eAVEncCommonRateControlMode_CBR);
+    const HRESULT meanHr = SetCodecU32(api, CODECAPI_AVEncCommonMeanBitRate, targetBps);
+    // MaxBitRate may be unsupported/ignored in CBR; it is not a hard limit.
+    const HRESULT maxHr = SetCodecU32(api, CODECAPI_AVEncCommonMaxBitRate, maxBps);
+    const HRESULT bufferHr = SetCodecU32(api, CODECAPI_AVEncCommonBufferSize,
+                                         H264OneSecondBufferBytes(targetBps));
+    return "mode=" + FormatHr(modeHr) + "|mean=" + FormatHr(meanHr) +
+           "|max=" + FormatHr(maxHr) + "|buffer=" + FormatHr(bufferHr) +
+           "|targetBps=" + std::to_string(targetBps) +
+           "|bufferBytes=" + std::to_string(H264OneSecondBufferBytes(targetBps));
+  }
+
+  static void ApplyRealtimeCodecControls(ICodecAPI* api, int fps) {
+    SetCodecU32(api, CODECAPI_AVEncCommonQualityVsSpeed, 33);
+    VARIANT v{};
+    v.vt = VT_BOOL;
+    v.boolVal = VARIANT_TRUE;
+    api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+    SetCodecU32(api, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    SetCodecU32(api, CODECAPI_AVEncMPVGOPSize, static_cast<ULONG>(fps * 2));
+  }
+
   bool InitHardwareH264Encoder(std::string& errorOut) {
     UINT resetToken = 0;
     HRESULT hr = MFCreateDXGIDeviceManager(&resetToken, &dxgiManager_);
@@ -1795,57 +2212,141 @@ class NativeH264EncoderPipeline {
       return false;
     }
 
+    auto readAttrUtf8 = [](IMFActivate* act, const GUID& key) -> std::string {
+      LPWSTR w = nullptr;
+      UINT32 l = 0;
+      std::string out;
+      if (act && SUCCEEDED(act->GetAllocatedString(key, &w, &l)) && w) {
+        char narrow[512] = {};
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, narrow, sizeof(narrow), nullptr, nullptr);
+        out = narrow;
+        CoTaskMemFree(w);
+      }
+      return out;
+    };
+
+    auto inferVendorWithUrl = [&](const std::string& friendly, const std::string& hwUrl) -> std::string {
+      std::string v = InferGpuVendorFromName(friendly);
+      if (v != "generic") return v;
+      const std::string low = ToLowerAscii(hwUrl);
+      if (low.find("ven_10de") != std::string::npos) return "nvidia";
+      if (low.find("ven_1002") != std::string::npos) return "amd";
+      if (low.find("ven_8086") != std::string::npos) return "intel";
+      return InferGpuVendorFromName(hwUrl);
+    };
+
+    struct MftCandidate {
+      ComPtr<IMFActivate> activate;
+      std::string friendlyName;
+      std::string hardwareUrl;
+      std::string vendor;
+      bool luidMatched = false;
+      int priority = 100;
+    };
+
+    std::vector<MftCandidate> candidates;
+    auto pushCandidates = [&](IMFActivate** list, UINT32 cnt, bool luidMatched) {
+      if (!list || cnt == 0) return;
+      for (UINT32 i = 0; i < cnt; ++i) {
+        if (!list[i]) continue;
+        MftCandidate c;
+        c.activate.Attach(list[i]);  // takes ownership
+        c.friendlyName = readAttrUtf8(c.activate.Get(), MFT_FRIENDLY_NAME_Attribute);
+        c.hardwareUrl = readAttrUtf8(c.activate.Get(), MFT_ENUM_HARDWARE_URL_Attribute);
+        c.vendor = inferVendorWithUrl(c.friendlyName, c.hardwareUrl);
+        c.luidMatched = luidMatched;
+
+        // Deduplicate by friendlyName + hardwareUrl (keep higher-priority LUID match)
+        bool dup = false;
+        for (auto& existing : candidates) {
+          if (existing.friendlyName == c.friendlyName && existing.hardwareUrl == c.hardwareUrl) {
+            if (luidMatched) existing.luidMatched = true;
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) {
+          if (luidMatched) {
+            c.priority = 0;
+          } else if (adapterVendor_ != "generic" && c.vendor == adapterVendor_) {
+            c.priority = 10;
+          } else if (c.vendor == "nvidia") {
+            c.priority = 20;
+          } else if (c.vendor == "amd") {
+            c.priority = 25;
+          } else if (c.vendor == "intel") {
+            c.priority = 30;
+          } else {
+            c.priority = 40;
+          }
+          candidates.push_back(std::move(c));
+        }
+      }
+      CoTaskMemFree(list);
+    };
+
     MFT_REGISTER_TYPE_INFO outType{MFMediaType_Video, MFVideoFormat_H264};
-    IMFActivate** activates = nullptr;
-    UINT32 count = 0;
-    hr = MFTEnumEx(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        nullptr,
-        &outType,
-        &activates,
-        &count);
-    if (FAILED(hr) || count == 0 || !activates) {
+    const UINT32 hwFlags =
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+
+    // 1. Prefer MFTEnum2 with MFT_ENUM_ADAPTER_LUID bound to the active D3D11 adapter LUID.
+    //    CRITICAL RTX 3050 / HYBRID-GPU FIX: On Intel 13th-gen + NVIDIA RTX 3050 laptops/desktops,
+    //    MFTEnumEx returns MFTs across ALL adapters and activating a cross-adapter NVIDIA/Intel MFT
+    //    can fail with 0x8000FFFF (E_UNEXPECTED). Filtering by exact LUID first prevents mismatch.
+    HMODULE mfplat = GetModuleHandleW(L"mfplat.dll");
+    if (!mfplat) mfplat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (mfplat && (adapterLuid_.LowPart != 0 || adapterLuid_.HighPart != 0)) {
+      using MftEnum2Fn = HRESULT(STDAPICALLTYPE*)(
+          GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*,
+          IMFAttributes*, IMFActivate***, UINT32*);
+      auto pMFTEnum2 = reinterpret_cast<MftEnum2Fn>(GetProcAddress(mfplat, "MFTEnum2"));
+      if (pMFTEnum2) {
+        // MFT_ENUM_ADAPTER_LUID = {1d39518c-e220-4da8-a07f-ba172552d6b1}
+        static const GUID kMftEnumAdapterLuid = {
+            0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}};
+        ComPtr<IMFAttributes> enumAttrs;
+        if (SUCCEEDED(MFCreateAttributes(&enumAttrs, 1)) && enumAttrs) {
+          UINT64 luidVal = (static_cast<UINT64>(static_cast<uint32_t>(adapterLuid_.HighPart)) << 32) |
+                           static_cast<UINT64>(adapterLuid_.LowPart);
+          enumAttrs->SetUINT64(kMftEnumAdapterLuid, luidVal);
+          IMFActivate** luidActivates = nullptr;
+          UINT32 luidCount = 0;
+          if (SUCCEEDED(pMFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, hwFlags, nullptr, &outType,
+                                  enumAttrs.Get(), &luidActivates, &luidCount))) {
+            pushCandidates(luidActivates, luidCount, true);
+          }
+        }
+      }
+    }
+
+    // 2. Also enumerate ALL hardware H.264 MFTs via MFTEnumEx so if the primary MFT throws
+    //    0x8000FFFF (E_UNEXPECTED), we seamlessly try alternate hardware MFTs (NVENC/AMF/QSV)
+    //    instead of immediately aborting to CPU OpenH264.
+    {
+      IMFActivate** allActivates = nullptr;
+      UINT32 allCount = 0;
+      hr = MFTEnumEx(
+          MFT_CATEGORY_VIDEO_ENCODER,
+          MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+          nullptr,
+          &outType,
+          &allActivates,
+          &allCount);
+      if (SUCCEEDED(hr) && allActivates && allCount > 0) {
+        pushCandidates(allActivates, allCount, false);
+      } else if (allActivates) {
+        CoTaskMemFree(allActivates);
+      }
+    }
+
+    if (candidates.empty()) {
       errorOut = "No hardware H.264 Media Foundation MFT encoder found";
       return false;
     }
 
-    hr = activates[0]->ActivateObject(IID_PPV_ARGS(&mft_));
-    LPWSTR friendlyW = nullptr;
-    UINT32 friendlyLen = 0;
-    if (SUCCEEDED(activates[0]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendlyW, &friendlyLen)) && friendlyW) {
-      char narrow[256] = {};
-      WideCharToMultiByte(CP_UTF8, 0, friendlyW, -1, narrow, sizeof(narrow), nullptr, nullptr);
-      encoderName_ = narrow;
-      CoTaskMemFree(friendlyW);
-    }
-    for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
-    CoTaskMemFree(activates);
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const MftCandidate& a, const MftCandidate& b) { return a.priority < b.priority; });
 
-    if (FAILED(hr) || !mft_) {
-      errorOut = "Failed to activate hardware H.264 MFT (" + FormatHr(hr) + ")";
-      return false;
-    }
-
-    ComPtr<IMFAttributes> attrs;
-    if (SUCCEEDED(mft_->GetAttributes(&attrs)) && attrs) {
-      UINT32 asyncFlag = 0;
-      if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncFlag)) && asyncFlag != 0) {
-        attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-        isAsync_ = true;
-      }
-      attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
-    }
-
-    mft_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiManager_.Get()));
-
-    ComPtr<IMFMediaType> outMt;
-    MFCreateMediaType(&outMt);
-    outMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    outMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    outMt->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(cfg_.bitrateMbps * 1000000.0));
-    outMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    outMt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
     const uint64_t mbWidth = static_cast<uint64_t>((cfg_.width + 15) / 16);
     const uint64_t mbHeight = static_cast<uint64_t>((cfg_.height + 15) / 16);
     const uint64_t mbPerSec = mbWidth * mbHeight * static_cast<uint64_t>(std::max(1, cfg_.fps));
@@ -1861,34 +2362,161 @@ class NativeH264EncoderPipeline {
     } else {
       h264Level = eAVEncH264VLevel5_2;
     }
-    outMt->SetUINT32(MF_MT_MPEG2_LEVEL, h264Level);
-    MFSetAttributeSize(outMt.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(cfg_.width), static_cast<UINT32>(cfg_.height));
-    MFSetAttributeRatio(outMt.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);
-    MFSetAttributeRatio(outMt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
-    hr = mft_->SetOutputType(0, outMt.Get(), 0);
-    if (FAILED(hr)) {
-      // Safe fallback for strict drivers that prefer auto-selected H.264 level
-      outMt->DeleteItem(MF_MT_MPEG2_LEVEL);
-      hr = mft_->SetOutputType(0, outMt.Get(), 0);
-    }
-    if (FAILED(hr)) {
-      errorOut = "HW H.264 SetOutputType failed (" + FormatHr(hr) + ")";
+    std::string attemptLog;
+    auto appendAttempt = [&](const std::string& entry) {
+      if (!attemptLog.empty()) attemptLog += "; ";
+      attemptLog += entry;
+    };
+
+    auto configureCandidateMft = [&](MftCandidate& cand, std::string& failReason) -> bool {
+      // Try 2 negotiation passes per candidate:
+      // Pass 0: standard low-latency attribute + D3D manager + profile cascade
+      // Pass 1: compatibility retry (triggered when NVIDIA/OEM MFT throws 0x8000FFFF E_UNEXPECTED
+      //         if MF_LOW_LATENCY is set prior to SetOutputType/SetInputType negotiation)
+      for (int pass = 0; pass < 2; ++pass) {
+        ComPtr<IMFTransform> candMft;
+        HRESULT aHr = cand.activate->ActivateObject(IID_PPV_ARGS(&candMft));
+        if (FAILED(aHr) || !candMft) {
+          failReason = "ActivateObject(" + FormatHr(aHr) + ")";
+          return false;
+        }
+
+        bool candAsync = false;
+        ComPtr<IMFAttributes> attrs;
+        if (SUCCEEDED(candMft->GetAttributes(&attrs)) && attrs) {
+          UINT32 asyncFlag = 0;
+          if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncFlag)) && asyncFlag != 0) {
+            attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            candAsync = true;
+          }
+          if (pass == 0) {
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+          }
+        }
+
+        HRESULT d3dHr = candMft->ProcessMessage(
+            MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiManager_.Get()));
+        if (FAILED(d3dHr) && d3dHr != E_NOTIMPL) {
+          cand.activate->ShutdownObject();
+          failReason = "SET_D3D_MANAGER(" + FormatHr(d3dHr) + ")";
+          if (pass == 0 && d3dHr == E_UNEXPECTED) continue;
+          return false;
+        }
+
+        // REV04 high-FPS first attempt: let the driver see CBR/HRD before
+        // negotiating the media types and opening the hardware session.
+        // Compatibility pass below does not make these early requests.
+        const bool earlyRateControl = cfg_.fps > 60 && pass == 0;
+        const ULONG requestedBps = static_cast<ULONG>(std::llround(cfg_.bitrateMbps * 1000000.0));
+        ComPtr<ICodecAPI> earlyCodec;
+        std::string candidateRateControl = "legacy-order";
+        if (earlyRateControl) {
+          const HRESULT apiHr = candMft.As(&earlyCodec);
+          candidateRateControl = "early-api=" + FormatHr(apiHr);
+          if (SUCCEEDED(apiHr) && earlyCodec) {
+            candidateRateControl += "|" + ApplyInitialRateControl(earlyCodec.Get(), requestedBps);
+          }
+        }
+
+        // Profile/level negotiation cascade: Main+Level -> Main(auto) -> Baseline(auto) -> driver default
+        auto trySetOutputType = [&](int profileMode) -> HRESULT {
+          ComPtr<IMFMediaType> outMt;
+          MFCreateMediaType(&outMt);
+          outMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+          outMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+          outMt->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(cfg_.bitrateMbps * 1000000.0));
+          outMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+          if (profileMode == 0) {
+            outMt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+            outMt->SetUINT32(MF_MT_MPEG2_LEVEL, h264Level);
+          } else if (profileMode == 1) {
+            outMt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+          } else if (profileMode == 2) {
+            outMt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+          }
+          MFSetAttributeSize(outMt.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(cfg_.width), static_cast<UINT32>(cfg_.height));
+          MFSetAttributeRatio(outMt.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);
+          MFSetAttributeRatio(outMt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+          return candMft->SetOutputType(0, outMt.Get(), 0);
+        };
+
+        HRESULT outHr = E_FAIL;
+        for (int pMode = 0; pMode < 4; ++pMode) {
+          outHr = trySetOutputType(pMode);
+          if (SUCCEEDED(outHr)) break;
+        }
+        if (FAILED(outHr)) {
+          cand.activate->ShutdownObject();
+          failReason = "SetOutputType(" + FormatHr(outHr) + ")";
+          if (pass == 0 && (outHr == E_UNEXPECTED || earlyRateControl)) continue;
+          return false;
+        }
+
+        ComPtr<IMFMediaType> inMt;
+        MFCreateMediaType(&inMt);
+        inMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        inMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(inMt.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(cfg_.width), static_cast<UINT32>(cfg_.height));
+        MFSetAttributeRatio(inMt.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);
+        MFSetAttributeRatio(inMt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+        HRESULT inHr = candMft->SetInputType(0, inMt.Get(), 0);
+        if (FAILED(inHr)) {
+          cand.activate->ShutdownObject();
+          failReason = "SetInputType(NV12," + FormatHr(inHr) + ")";
+          if (pass == 0 && (inHr == E_UNEXPECTED || earlyRateControl)) continue;
+          return false;
+        }
+
+        // Drivers may expose more controls only after setting media types.
+        // Apply the same target and existing low-latency preset before start.
+        if (earlyRateControl) {
+          if (!earlyCodec) candMft.As(&earlyCodec);
+          if (earlyCodec) {
+            candidateRateControl += "|prestream|" + ApplyInitialRateControl(earlyCodec.Get(), requestedBps);
+            ApplyRealtimeCodecControls(earlyCodec.Get(), cfg_.fps);
+          }
+        }
+
+        // Probe BEGIN_STREAMING early so drivers that throw 0x8000FFFF upon hardware session open
+        // immediately advance to the next candidate instead of stalling at 0 encoded frames.
+        HRESULT beginHr = candMft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        if (FAILED(beginHr) && beginHr != E_NOTIMPL) {
+          cand.activate->ShutdownObject();
+          failReason = "BEGIN_STREAMING(" + FormatHr(beginHr) + ")";
+          if (pass == 0 && (beginHr == E_UNEXPECTED || earlyRateControl)) continue;
+          return false;
+        }
+
+        // Success: commit this verified hardware MFT
+        mft_ = candMft;
+        rateControlInit_ = candidateRateControl;
+        isAsync_ = candAsync;
+        encoderName_ = cand.friendlyName.empty() ? "Hardware H.264 MFT" : cand.friendlyName;
+        adapterEncoderMatched_ =
+            cand.luidMatched || (adapterVendor_ == "generic") || (cand.vendor == "generic") ||
+            (cand.vendor == adapterVendor_);
+        return true;
+      }
       return false;
+    };
+
+    bool activated = false;
+    for (auto& cand : candidates) {
+      std::string failReason;
+      if (configureCandidateMft(cand, failReason)) {
+        activated = true;
+        appendAttempt((cand.friendlyName.empty() ? "HW-MFT" : cand.friendlyName) + ":OK");
+        break;
+      }
+      appendAttempt((cand.friendlyName.empty() ? "HW-MFT" : cand.friendlyName) + ":" + failReason);
     }
 
-    ComPtr<IMFMediaType> inMt;
-    MFCreateMediaType(&inMt);
-    inMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    inMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-    inMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    MFSetAttributeSize(inMt.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(cfg_.width), static_cast<UINT32>(cfg_.height));
-    MFSetAttributeRatio(inMt.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);
-    MFSetAttributeRatio(inMt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-    hr = mft_->SetInputType(0, inMt.Get(), 0);
-    if (FAILED(hr)) {
-      errorOut = "HW H.264 SetInputType(NV12) failed (" + FormatHr(hr) + ")";
+    attemptedEncoders_ = attemptLog;
+    if (!activated || !mft_) {
+      errorOut = "Failed to activate any hardware H.264 MFT [" + attemptLog + "]";
       return false;
     }
 
@@ -1897,38 +2525,27 @@ class NativeH264EncoderPipeline {
 
     if (SUCCEEDED(mft_.As(&codecApi_)) && codecApi_) {
       const ULONG targetBps = static_cast<ULONG>(std::llround(cfg_.bitrateMbps * 1000000.0));
-      const ULONG maxBps = static_cast<ULONG>(std::llround(static_cast<double>(targetBps) * 1.15));
+      // Retain the original post-negotiation control attempt for compatibility.
+      // The 30/60 FPS path keeps its order and quality preset; only HRD units
+      // and diagnostic reporting change there.
+      rateControlInit_ += "|postbegin|" + ApplyInitialRateControl(codecApi_.Get(), targetBps);
+      ApplyRealtimeCodecControls(codecApi_.Get(), cfg_.fps);
+    } else {
+      rateControlInit_ += "|codec-api-unavailable";
+    }
 
-      VARIANT v{};
-      v.vt = VT_UI4;
-      v.ulVal = eAVEncCommonRateControlMode_CBR;
-      codecApi_->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
-
-      v.ulVal = targetBps;
-      codecApi_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-
-      // CRITICAL BITRATE FIX (matching validated 12.00 Mbps bench_main.cpp CBR config):
-      // Without MaxBitRate + 1s VBV BufferSize, AMD AMF / NVENC MFTs in low-latency CBR
-      // overshoot ~2x on high-motion scenes (e.g. 23.6 Mbps on a 12 Mbps target).
-      v.ulVal = maxBps;
-      codecApi_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
-
-      v.ulVal = targetBps;
-      codecApi_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
-
-      v.ulVal = 33;  // Balanced speed/quality real-time preset
-      codecApi_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
-
-      v.vt = VT_BOOL;
-      v.boolVal = VARIANT_TRUE;
-      codecApi_->SetValue(&CODECAPI_AVLowLatencyMode, &v);
-
-      v.vt = VT_UI4;
-      v.ulVal = 0;  // Zero B-frames for low-latency WebRTC
-      codecApi_->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
-
-      v.ulVal = static_cast<ULONG>(cfg_.fps * 2);  // 2s GOP
-      codecApi_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+    // Report the negotiated media type, not an assumed driver bitrate.
+    ComPtr<IMFMediaType> negotiatedOut;
+    const HRESULT negotiatedHr = mft_->GetOutputCurrentType(0, &negotiatedOut);
+    rateControlInit_ += "|outputType=" + FormatHr(negotiatedHr);
+    if (SUCCEEDED(negotiatedHr) && negotiatedOut) {
+      UINT32 rateNum = 0, rateDen = 0, avgBps = 0;
+      if (SUCCEEDED(MFGetAttributeRatio(negotiatedOut.Get(), MF_MT_FRAME_RATE, &rateNum, &rateDen))) {
+        rateControlInit_ += "|mediaFps=" + std::to_string(rateNum) + "/" + std::to_string(rateDen);
+      }
+      if (SUCCEEDED(negotiatedOut->GetUINT32(MF_MT_AVG_BITRATE, &avgBps))) {
+        rateControlInit_ += "|mediaAvgBps=" + std::to_string(avgBps);
+      }
     }
 
     if (isAsync_) {
@@ -1992,26 +2609,115 @@ class NativeH264EncoderPipeline {
     context_->UpdateSubresource(bgraTex_.Get(), 0, nullptr, base, static_cast<UINT>(stride), 0);
   }
 
+  bool TryReacquireDxgiDuplication() {
+    dxgiDup_.Reset();
+    ID3D11Device* capDev = (dxgiCrossAdapter_ && dxgiCaptureDevice_) ? dxgiCaptureDevice_.Get() : device_.Get();
+    if (!capDev) return false;
+    ComPtr<IDXGIDevice> dxgiDev;
+    if (FAILED(capDev->QueryInterface(IID_PPV_ARGS(&dxgiDev))) || !dxgiDev) return false;
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgiDev->GetAdapter(&adapter)) || !adapter) return false;
+    ComPtr<IDXGIOutput> output;
+    if (FAILED(adapter->EnumOutputs(dxgiOutputIndex_, &output)) || !output) return false;
+    ComPtr<IDXGIOutput1> output1;
+    if (FAILED(output.As(&output1)) || !output1) return false;
+    HRESULT hr = output1->DuplicateOutput(capDev, &dxgiDup_);
+    return SUCCEEDED(hr) && dxgiDup_ != nullptr;
+  }
+
   bool CaptureDxgiFrame(double& dxgiHoldMsOut) {
-    if (!dxgiDup_) return false;
+    if (!dxgiDup_ && !TryReacquireDxgiDuplication()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+      return false;
+    }
     DXGI_OUTDUPL_FRAME_INFO frameInfo{};
     ComPtr<IDXGIResource> res;
-    const double t0 = NowMs();
-    HRESULT hr = dxgiDup_->AcquireNextFrame(0, &frameInfo, &res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-      return hasDxgiContent_;
+    // Source-driven wait: do not sample DXGI once per output-frame timer.
+    const UINT dxgiWaitMs = 16u;
+    HRESULT hr = dxgiDup_->AcquireNextFrame(dxgiWaitMs, &frameInfo, &res);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+    if (hr == DXGI_ERROR_ACCESS_LOST) {
+      hasDxgiContent_ = false;
+      TryReacquireDxgiDuplication();
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      return false;
     }
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      return false;
+    }
 
+    const double acquiredMs = NowMs();
+    // Pointer-only updates are not new game frames. Exactly one ReleaseFrame
+    // for each successful acquisition, before any NV12 conversion or CPU map.
+    const bool hasNewImage = frameInfo.LastPresentTime.QuadPart > 0 ||
+                             frameInfo.AccumulatedFrames > 0;
     ComPtr<ID3D11Texture2D> srcTex;
-    if (SUCCEEDED(res.As(&srcTex)) && srcTex) {
-      context_->CopyResource(bgraTex_.Get(), srcTex.Get());
-      hasDxgiContent_ = true;
+    bool copiedFresh = false;
+    const bool hasTexture = hasNewImage && SUCCEEDED(res.As(&srcTex)) && srcTex;
+    const bool crossAdapter = dxgiCrossAdapter_ && dxgiCaptureContext_ && dxgiStagingTex_;
+    if (hasTexture) {
+      D3D11_TEXTURE2D_DESC desc{};
+      srcTex->GetDesc(&desc);
+      if (static_cast<int>(desc.Width) != captureWidth_ ||
+          static_cast<int>(desc.Height) != captureHeight_ || !bgraTex_ || !vpInputView_) {
+        srcTex.Reset();
+        res.Reset();
+        dxgiDup_->ReleaseFrame();
+        dxgiHoldMsOut = NowMs() - acquiredMs;
+        hasDxgiContent_ = false;
+        sourceFramePending_ = false;
+        captureWidth_ = static_cast<int>(desc.Width);
+        captureHeight_ = static_cast<int>(desc.Height);
+        std::string resizeErr;
+        if (crossAdapter) {
+          D3D11_TEXTURE2D_DESC staging = desc;
+          staging.Usage = D3D11_USAGE_STAGING;
+          staging.BindFlags = 0;
+          staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          staging.MiscFlags = 0;
+          ComPtr<ID3D11Texture2D> newStaging;
+          if (FAILED(dxgiCaptureDevice_->CreateTexture2D(&staging, nullptr, &newStaging))) {
+            vpInputView_.Reset();
+            return false;
+          }
+          dxgiStagingTex_ = newStaging;
+        }
+        if (!CreateBgraSourceTexture(captureWidth_, captureHeight_, resizeErr) ||
+            !RecreateVideoProcessorForInputSize(resizeErr)) {
+          vpInputView_.Reset();
+        }
+        return false;
+      }
     }
-    // CRITICAL: Release DXGI duplication frame IMMEDIATELY before VideoProcessorBlt!
+    if (hasTexture) {
+      if (crossAdapter) {
+        dxgiCaptureContext_->CopyResource(dxgiStagingTex_.Get(), srcTex.Get());
+      } else {
+        context_->CopyResource(bgraTex_.Get(), srcTex.Get());
+        copiedFresh = true;
+      }
+    }
+    srcTex.Reset();
+    res.Reset();
     dxgiDup_->ReleaseFrame();
-    dxgiHoldMsOut = NowMs() - t0;
-    return hasDxgiContent_;
+    dxgiHoldMsOut = NowMs() - acquiredMs;
+
+    if (hasTexture && crossAdapter) {
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      if (SUCCEEDED(dxgiCaptureContext_->Map(dxgiStagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        if (mapped.pData) {
+          context_->UpdateSubresource(bgraTex_.Get(), 0, nullptr, mapped.pData, mapped.RowPitch, 0);
+          copiedFresh = true;
+        }
+        dxgiCaptureContext_->Unmap(dxgiStagingTex_.Get(), 0);
+      }
+    }
+    if (copiedFresh) {
+      hasDxgiContent_ = true;
+      dxgiFramesCaptured_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return copiedFresh;
   }
 
   bool ConvertBgraToNv12(int slotIdx) {
@@ -2021,7 +2727,13 @@ class NativeH264EncoderPipeline {
     stream.Enable = TRUE;
     stream.pInputSurface = vpInputView_.Get();
     HRESULT hr = videoContext_->VideoProcessorBlt(vp_.Get(), outView, 0, 1, &stream);
-    return SUCCEEDED(hr);
+    if (FAILED(hr)) return false;
+    // CRITICAL GPU SYNC FIX (matching validated bench_main.cpp):
+    // Flush the D3D11 command queue right after VideoProcessorBlt so the GPU begins
+    // executing BGRA->NV12 conversion immediately before the Async MFT worker submits
+    // the NV12 texture to ProcessInput — eliminating implicit batching stalls (~30-32 FPS cap).
+    context_->Flush();
+    return true;
   }
 
   void ApplyPendingCodecControls() {
@@ -2036,11 +2748,12 @@ class NativeH264EncoderPipeline {
       const HRESULT hrMean = codecApi_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
       v.ulVal = maxBps;
       codecApi_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
-      v.ulVal = targetBps;
-      codecApi_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
+      v.ulVal = H264OneSecondBufferBytes(targetBps);
+      const HRESULT hrBuffer = codecApi_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
       if (SUCCEEDED(hrMean)) {
         currentTargetBitrateMbps_.store(mbps, std::memory_order_release);
-      } else {
+      }
+      if (FAILED(hrMean) || FAILED(hrBuffer)) {
         bitrateUpdateFailures_.fetch_add(1, std::memory_order_relaxed);
       }
     }
@@ -2098,6 +2811,8 @@ class NativeH264EncoderPipeline {
       hr = mft_->ProcessInput(0, inSample.Get(), 0);
       if (SUCCEEDED(hr)) {
         inFlightMeta_.push_back({job.seq, job.rtpTimestamp90k, job.captureMs});
+      } else {
+        encoderInputFailures_.fetch_add(1, std::memory_order_relaxed);
       }
     }
 
@@ -2160,6 +2875,13 @@ class NativeH264EncoderPipeline {
     frame->rtpTimestamp90k = meta.rtpTimestamp90k;
     frame->captureTimeMs = meta.captureMs;
     frame->encodeDoneMs = NowMs();
+    if (meta.captureMs > 0.0 && frame->encodeDoneMs >= meta.captureMs) {
+      const double encMs = frame->encodeDoneMs - meta.captureMs;
+      if (encMs < 500.0) {
+        encodeTimeSumUs_.fetch_add(static_cast<uint64_t>(encMs * 1000.0), std::memory_order_relaxed);
+        encodeTimeSamples_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
 
     ParsedH264AccessUnit parsed = ParseH264AnnexB(frame->annexB.data(), frame->annexB.size());
     UINT32 cleanPoint = 0;
@@ -2285,6 +3007,13 @@ class NativeH264EncoderPipeline {
         bool hasJob = false;
         {
           std::lock_guard<std::mutex> lk(asyncState_->mtx);
+          const double maxQueueAgeMs = 2.0 * 1000.0 / std::max(15, cfg_.fps);
+          while (inputQueue_.size() > 1 &&
+                 NowMs() - inputQueue_.front().captureMs > maxQueueAgeMs) {
+            nv12Pool_.ReleaseSlot(inputQueue_.front().slotIdx, false);
+            inputQueue_.pop_front();
+            poolBackpressureDrops_.fetch_add(1, std::memory_order_relaxed);
+          }
           if (!inputQueue_.empty()) {
             job = inputQueue_.front();
             inputQueue_.pop_front();
@@ -2292,7 +3021,6 @@ class NativeH264EncoderPipeline {
           }
         }
         if (!hasJob) break;
-        inputSpaceCv_.notify_one();
         pendingNeedInput--;
         SubmitJobOnWorkerThread(job);
       }
@@ -2311,6 +3039,11 @@ class NativeH264EncoderPipeline {
   }
 
   CaptureConfig cfg_{};
+  blackstream::LiveFrameCadence cadence_;
+  bool sourceFramePending_ = false;
+  std::atomic<uint64_t> frameSubmittedCount_{0};
+  std::atomic<uint64_t> freshSubmittedCount_{0};
+  std::atomic<uint64_t> repeatedSubmittedCount_{0};
   EncodedFrameHandler onEncodedFrame_;
   bool comInit_ = false;
   bool roInit_ = false;
@@ -2325,6 +3058,10 @@ class NativeH264EncoderPipeline {
 
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
+  ComPtr<ID3D11Device> dxgiCaptureDevice_;
+  ComPtr<ID3D11DeviceContext> dxgiCaptureContext_;
+  ComPtr<ID3D11Texture2D> dxgiStagingTex_;
+  bool dxgiCrossAdapter_ = false;
   ComPtr<IDXGIOutputDuplication> dxgiDup_;
   ComPtr<ID3D11Texture2D> bgraTex_;
   ComPtr<ID3D11VideoDevice> videoDevice_;
@@ -2360,7 +3097,6 @@ class NativeH264EncoderPipeline {
   ComPtr<MfAsyncCallback> asyncCallback_;
   std::shared_ptr<MfAsyncState> asyncState_;
   std::deque<PendingEncodeJob> inputQueue_;
-  std::condition_variable inputSpaceCv_;
   std::deque<InFlightMeta> inFlightMeta_;
   std::thread workerThread_;
   std::atomic<bool> workerStop_{false};
@@ -2374,10 +3110,22 @@ class NativeH264EncoderPipeline {
   std::atomic<uint64_t> encodedFramesCount_{0};
   std::atomic<uint64_t> encodedBytesTotal_{0};
   std::atomic<uint64_t> poolBackpressureDrops_{0};
+  std::atomic<uint64_t> dxgiFramesCaptured_{0};
+  std::atomic<uint64_t> captureTimeSumUs_{0};
+  std::atomic<uint64_t> captureTimeSamples_{0};
+  std::atomic<uint64_t> encodeTimeSumUs_{0};
+  std::atomic<uint64_t> encodeTimeSamples_{0};
   std::vector<uint8_t> cachedSps_;
   std::vector<uint8_t> cachedPps_;
   std::string gpuName_ = "Unknown GPU";
+  std::string adapterVendor_ = "generic";
+  LUID adapterLuid_{0, 0};
+  UINT dxgiOutputIndex_ = 0;
+  bool adapterEncoderMatched_ = true;
   std::string encoderName_ = "Unknown HW H.264 MFT";
+  std::string attemptedEncoders_;
+  std::string rateControlInit_;
+  std::atomic<uint64_t> encoderInputFailures_{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -3365,7 +4113,7 @@ struct LoopbackReceiverState {
 
 int RunSelfTestLoopback(const CaptureConfig& cfg, double durationSec, bool verboseRtc) {
   RtcDiagnosticLogger::Instance().Configure(/*emitJsonEvents=*/false, verboseRtc);
-  ScopedWindowsRealtimeSession rtSession;
+  ScopedWindowsRealtimeSession rtSession(/*boostProcessPriority=*/true);
   ScopedMmcssThread mainMmcss(L"Capture");
   HighResWaitableTimer timer;
 
@@ -3672,12 +4420,12 @@ int RunSelfTestLoopback(const CaptureConfig& cfg, double durationSec, bool verbo
   double maxDxgiHoldMs = 0.0;
 
   while (NowMs() - streamStart < durationSec * 1000.0) {
-    const double targetMs = streamStart + static_cast<double>(seq) * frameIntervalMs;
-    timer.SleepUntilMs(targetMs);
-    const double elapsedForTs = std::max(0.0, NowMs() - streamStart);
-    const uint32_t rtpTs = static_cast<uint32_t>(std::llround(elapsedForTs * 90.0));
+    if (cfg.source == "synthetic") {
+      const double targetMs = streamStart + static_cast<double>(seq) * frameIntervalMs;
+      timer.SleepUntilMs(targetMs);
+    }
     double holdMs = 0.0;
-    if (pipeline.CaptureAndSubmitFrame(seq, rtpTs, holdMs)) {
+    if (pipeline.CaptureAndSubmitFrame(seq, streamStart, holdMs)) {
       if (holdMs > maxDxgiHoldMs) maxDxgiHoldMs = holdMs;
     }
     seq++;
@@ -3836,7 +4584,7 @@ class NativeWebRtcServer {
     RtcDiagnosticLogger::Instance().Configure(/*emitJsonEvents=*/true, verboseRtc_);
     std::ostringstream readyOs;
     readyOs << "{\"event\":\"ready\",\"version\":\"" << kHelperVersion
-            << "\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
+            << "\",\"nativeRevision\":\"REV04\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
             << "\",\"tlsBackend\":\"" << kTlsBackendName
             << "\",\"tlsLibraryVersion\":\"" << JsonEscape(GetTlsLibraryVersion())
             << "\",\"opusCompiled\":" << (kHasOpusAudio ? "true" : "false")
@@ -3949,7 +4697,8 @@ class NativeWebRtcServer {
     }
 
     captureThread_ = std::thread([this, cfg] {
-      ScopedWindowsRealtimeSession rt;
+      const HRESULT roHr = RoInitialize(RO_INIT_MULTITHREADED);
+      ScopedWindowsRealtimeSession rt(/*boostProcessPriority=*/false);
       ScopedMmcssThread capMmcss(L"Capture");
       HighResWaitableTimer timer;
       const double frameIntervalMs = 1000.0 / static_cast<double>(std::max(1, cfg.fps));
@@ -3959,15 +4708,18 @@ class NativeWebRtcServer {
       uint64_t seq = 0;
 
       while (running_.load(std::memory_order_acquire)) {
-        const double targetMs =
-            pacingBaseMs + static_cast<double>(seq - pacingBaseSeq) * frameIntervalMs;
-        const double nowBeforeSleep = NowMs();
-        if (nowBeforeSleep - targetMs > frameIntervalMs * 2.0) {
-          // Resync pacing clock after transient OS/GPU stall to avoid frame burst backpressure
-          pacingBaseMs = nowBeforeSleep;
-          pacingBaseSeq = seq;
-        } else {
-          timer.SleepUntilMs(targetMs);
+        // Only synthetic input needs a producer clock. DXGI/WGC provide
+        // their own frame-arrival clock and the pipeline gates output slots.
+        if (cfg.source == "synthetic") {
+          const double targetMs =
+              pacingBaseMs + static_cast<double>(seq - pacingBaseSeq) * frameIntervalMs;
+          const double nowBeforeSleep = NowMs();
+          if (nowBeforeSleep - targetMs > frameIntervalMs * 1.5) {
+            pacingBaseMs = nowBeforeSleep;
+            pacingBaseSeq = seq;
+          } else {
+            timer.SleepUntilMs(targetMs);
+          }
         }
         if (!running_.load(std::memory_order_acquire)) break;
 
@@ -3977,15 +4729,14 @@ class NativeWebRtcServer {
           break;
         }
 
-        const double elapsedMs = std::max(0.0, NowMs() - startMs);
-        const uint32_t rtpTs = static_cast<uint32_t>(std::llround(elapsedMs * 90.0));
         double holdMs = 0.0;
-        if (pipeline_.CaptureAndSubmitFrame(seq, rtpTs, holdMs)) {
+        if (pipeline_.CaptureAndSubmitFrame(seq, startMs, holdMs)) {
           double prevMax = maxDxgiHoldMs_.load(std::memory_order_relaxed);
           while (holdMs > prevMax && !maxDxgiHoldMs_.compare_exchange_weak(prevMax, holdMs)) {}
         }
         seq++;
       }
+      if (SUCCEEDED(roHr)) RoUninitialize();
     });
 
     std::ostringstream os;
@@ -3994,9 +4745,17 @@ class NativeWebRtcServer {
        << "\",\"tlsLibraryVersion\":\"" << JsonEscape(GetTlsLibraryVersion())
        << "\",\"opusCompiled\":" << (kHasOpusAudio ? "true" : "false")
        << ",\"gpu\":\"" << JsonEscape(pipeline_.GpuName())
-       << "\",\"encoder\":\"" << JsonEscape(pipeline_.EncoderName())
+       << "\",\"adapterVendor\":\"" << JsonEscape(pipeline_.AdapterVendor())
+       << "\",\"luidHigh\":" << pipeline_.AdapterLuid().HighPart
+       << ",\"luidLow\":" << pipeline_.AdapterLuid().LowPart
+       << ",\"dxgiCrossAdapter\":" << (pipeline_.DxgiCrossAdapterActive() ? "true" : "false")
+       << ",\"encoder\":\"" << JsonEscape(pipeline_.EncoderName())
+       << "\",\"adapterEncoderMatched\":" << (pipeline_.AdapterEncoderMatched() ? "true" : "false")
+       << ",\"attemptedEncoders\":\"" << JsonEscape(pipeline_.AttemptedEncoders())
        << "\",\"wgcEventMode\":\"" << JsonEscape(pipeline_.WgcEventMode())
-       << "\",\"captureWidth\":" << pipeline_.CaptureWidth()
+       << "\",\"rateControlInit\":\"" << JsonEscape(pipeline_.RateControlInit())
+       << "\",\"nativeRevision\":\"REV04\""
+       << ",\"captureWidth\":" << pipeline_.CaptureWidth()
        << ",\"captureHeight\":" << pipeline_.CaptureHeight()
        << ",\"width\":" << cfg.width
        << ",\"height\":" << cfg.height
@@ -4025,10 +4784,28 @@ class NativeWebRtcServer {
     peer->buildKeyFramePayload = [this](const EncodedVideoFrame& f) { return pipeline_.BuildSelfContainedKeyFrame(f); };
     peer->onEmitJson = [](const std::string& msg) { EmitJsonLine(msg); };
 
+    const auto phase = [&](const char* kind) {
+      EmitJsonLine("{\"event\":\"signaling_diag\",\"peerId\":\"" + JsonEscape(peerId) +
+                   "\",\"kind\":\"" + kind + "\"}");
+    };
+    phase("peer-create-begin");
+    bool installed = false;
+    try {
     rtc::Configuration cfg;
     for (const auto& s : peerIceServers) {
-      if (!s.empty()) cfg.iceServers.emplace_back(s);
+      if (s.empty()) continue;
+      try {
+        cfg.iceServers.emplace_back(s);
+      } catch (...) {
+        // Never expose TURN URLs or credentials in diagnostic output.
+        peer->RecordSignalingError("ICE_SERVER_INVALID", "Invalid ICE server entry");
+      }
     }
+    if (!peerIceServers.empty() && cfg.iceServers.empty()) {
+      peer->RecordSignalingError("ICE_CONFIG_INVALID", "No valid configured ICE servers");
+      return;
+    }
+    phase("ice-config-ready");
     cfg.mtu = kDefaultRtpMtu;
     cfg.certificateType = rtc::CertificateType::Ecdsa;
     cfg.disableAutoNegotiation = true;
@@ -4040,6 +4817,7 @@ class NativeWebRtcServer {
       return;
     }
 
+    phase("peer-created");
     std::weak_ptr<PeerSession> weakPeer = peer;
     peer->pc->onLocalDescription([weakPeer](rtc::Description desc) {
       auto p = weakPeer.lock();
@@ -4129,23 +4907,32 @@ class NativeWebRtcServer {
       return;
     }
 
+    phase("tracks-ready");
     peer->StartSenderThread();
 
+    std::shared_ptr<PeerSession> replaced;
     {
       std::lock_guard<std::mutex> lk(peersMtx_);
       auto it = peers_.find(peerId);
-      if (it != peers_.end()) {
-        it->second->Shutdown();
-      }
+      if (it != peers_.end()) replaced = it->second;
       peers_[peerId] = peer;
+      installed = true;
     }
+    if (replaced) replaced->Shutdown();
 
     if (createOffer) {
-      try {
-        peer->pc->setLocalDescription(rtc::Description::Type::Offer);
-      } catch (const std::exception& ex) {
-        peer->RecordSignalingError("SET_LOCAL_OFFER_FAILED", std::string("setLocalDescription(offer) threw: ") + ex.what());
+      phase("offer-requested");
+      peer->pc->setLocalDescription(rtc::Description::Type::Offer);
+      phase("offer-call-returned");
+    }
+    } catch (...) {
+      peer->RecordSignalingError("PEER_SETUP_FAILED", "Native peer setup failed; see last signaling phase");
+      if (installed) {
+        std::lock_guard<std::mutex> lk(peersMtx_);
+        auto it = peers_.find(peerId);
+        if (it != peers_.end() && it->second == peer) peers_.erase(it);
       }
+      peer->Shutdown();
     }
   }
 
@@ -4228,12 +5015,25 @@ class NativeWebRtcServer {
        << ",\"targetFps\":" << pipeline_.TargetFps()
        << ",\"targetBitrateMbps\":" << pipeline_.CurrentTargetBitrateMbps()
        << ",\"bitrateUpdateFailures\":" << pipeline_.BitrateUpdateFailures()
+       << ",\"nativeRevision\":\"REV04\""
+       << ",\"rateControlInit\":\"" << JsonEscape(pipeline_.RateControlInit()) << "\""
+       << ",\"encoderInputFailures\":" << pipeline_.EncoderInputFailures()
        << ",\"encodedBytesTotal\":" << pipeline_.EncodedBytesTotal()
        << ",\"encodedFrames\":" << encodedFrames_.load()
        << ",\"encodedFps\":" << encodedFps
        << ",\"encodedBitrateMbps\":" << encodedBitrateMbps
        << ",\"poolBackpressureDrops\":" << pipeline_.PoolBackpressureDrops()
+       << ",\"captureCadence\":\"source-driven-v1\""
+       << ",\"framesSubmitted\":" << pipeline_.FramesSubmitted()
+       << ",\"freshFramesSubmitted\":" << pipeline_.FreshFramesSubmitted()
+       << ",\"repeatedFramesSubmitted\":" << pipeline_.RepeatedFramesSubmitted()
        << ",\"wgcFramesCaptured\":" << pipeline_.WgcFramesCaptured()
+       << ",\"dxgiFramesCaptured\":" << pipeline_.DxgiFramesCaptured()
+       << ",\"avgCaptureMs\":" << pipeline_.AvgCaptureMs()
+       << ",\"avgEncodeMs\":" << pipeline_.AvgEncodeMs()
+       << ",\"adapterEncoderMatched\":" << (pipeline_.AdapterEncoderMatched() ? "true" : "false")
+       << ",\"dxgiCrossAdapter\":" << (pipeline_.DxgiCrossAdapterActive() ? "true" : "false")
+       << ",\"adapterVendor\":\"" << JsonEscape(pipeline_.AdapterVendor()) << "\""
        << ",\"maxDxgiLockHoldMs\":" << maxDxgiHoldMs_.load()
        << ",\"audioActive\":" << (sessionAudioActive_ ? "true" : "false")
        << ",\"audioBridgeConnected\":" << (audioBridge_.IsClientConnected() ? "true" : "false")
@@ -4397,7 +5197,7 @@ int main(int argc, char** argv) {
     } else if (arg == "--version") {
       std::ostringstream os;
       os << "{\"ok\":true,\"version\":\"" << kHelperVersion
-         << "\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
+         << "\",\"nativeRevision\":\"REV04\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
          << "\",\"tlsBackend\":\"" << kTlsBackendName
          << "\",\"tlsLibraryVersion\":\"" << JsonEscape(GetTlsLibraryVersion())
          << "\",\"opusCompiled\":" << (kHasOpusAudio ? "true" : "false")
