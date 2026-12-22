@@ -204,7 +204,7 @@ test('4. Build script enforces strict order (npm install --ignore-scripts -> con
 
   // Version & WASAPI/Native Engine files remain untouched
   const pkg = JSON.parse(readRepoFile('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   assert.equal(fs.existsSync(path.join(ROOT, 'native/windows-wasapi-loopback/src/addon.cpp')), true);
   assert.equal(fs.existsSync(path.join(ROOT, 'native/black-engine-webrtc/src/webrtc_helper_main.cpp')), true);
 });

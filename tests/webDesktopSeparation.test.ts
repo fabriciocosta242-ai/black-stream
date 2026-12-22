@@ -598,7 +598,7 @@ test('Shared features work on BOTH Web and Desktop Windows with full bidirection
 
 test('Structural guards ensure Web cannot trigger Electron HUD routes, F10 mini panel, Desktop cards, or alter updater/version', () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as { version: string };
-  assert.equal(pkg.version, '1.0.7', 'package.json dev version must be 1.0.7');
+  assert.equal(pkg.version, '1.0.8', 'package.json dev version must be 1.0.8');
 
   const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
   assert.ok(appSrc.includes('if (!isElectronDesktopEnvironment()) return null;'));

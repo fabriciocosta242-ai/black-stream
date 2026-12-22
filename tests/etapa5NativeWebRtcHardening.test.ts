@@ -466,7 +466,7 @@ test('Etapa 5: Chrome/YouTube analyzer, 28-metric honest diagnostics, Web/Mobile
   // Strict preservation: version 1.0.6, appId intact, zero unauthorized external deps added, Web bundle isolated
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const builderYml = fs.readFileSync(path.join(REPO_ROOT, 'electron-builder.yml'), 'utf8');
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   assert.ok(/appId:\s*com\.blackstream\.desktop/.test(builderYml));
   assert.equal(Boolean(pkg.dependencies?.['node-datachannel']), false);
   assert.equal(Boolean(pkg.devDependencies?.['node-datachannel']), false);
@@ -1049,7 +1049,7 @@ test('Etapa 5 Correção Consolidada WebRTC Real: D3D11 DEFAULT synthetic textur
     fps: 60,
     bitrateMbps: 12,
   });
-  fakeChild.stdout.emit('data', Buffer.from(JSON.stringify({ event: 'ready', version: '0.24.7' }) + '\n'));
+  fakeChild.stdout.emit('data', Buffer.from(JSON.stringify({ event: 'ready', version: '1.0.8' }) + '\n'));
   fakeChild.stdout.emit('data', Buffer.from(JSON.stringify({ event: 'started', ok: true }) + '\n'));
   await startPromise;
 

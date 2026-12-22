@@ -25,7 +25,7 @@ function mockBackend() {
   const backend = new LibDataChannelHelperBackend({ spawnImpl: () => child });
   backend.getProbe = () => ({ available: true, binaryPath: 'mock.exe' });
   const start = backend.start({ captureApi: 'synthetic' });
-  child.stdout.emit('data', '{"event":"ready"}\n{"event":"started","ok":true}\n');
+  child.stdout.emit('data', '{"event":"ready","version":"1.0.8"}\n{"event":"started","ok":true}\n');
   return { stdin, child, backend, start };
 }
 

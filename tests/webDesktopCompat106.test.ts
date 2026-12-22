@@ -829,7 +829,7 @@ test('7. Preservação obrigatória: versão 1.0.6 mantida e módulos Desktop/El
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
     version: string;
   };
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
 
   // Protected Desktop / Electron / Native files exist and remain intact
   for (const rel of [

@@ -967,7 +967,7 @@ test('Scenario 10: Mini Tela (F9), Mini Black (F10), WASAPI per-app audio, v1.0.
   assert.equal(clean.includes('pass123'), false);
 
   const pkg = JSON.parse(readProjectFile('package.json'));
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   const sidebar = readProjectFile('src/components/Sidebar.tsx');
   assert.match(
     sidebar,

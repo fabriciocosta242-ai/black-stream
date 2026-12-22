@@ -392,7 +392,7 @@ test('Arquitetura Web vs Desktop & Cross-Platform Compatibility: Zero Electron/N
 
   // Verify protected v1.0.6 version & GitHub download link remain untouched
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   const sidebarSrc = fs.readFileSync(path.join(ROOT, 'src/components/Sidebar.tsx'), 'utf8');
   assert.ok(sidebarSrc.includes('BLACK-STREAM-Setup-1.0.6-x64.exe'));
 });

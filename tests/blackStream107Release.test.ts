@@ -73,7 +73,7 @@ test('1.0.7 EPIPE Immunity: LibDataChannelHelperBackend catches async write EPIP
     stopTimeoutMs: 500,
     spawnImpl: () => {
       queueMicrotask(() => {
-        fakeChild.stdout.emit('data', Buffer.from('{"event":"ready"}\n'));
+        fakeChild.stdout.emit('data', Buffer.from('{"event":"ready","version":"1.0.8"}\n'));
         queueMicrotask(() => {
           fakeChild.stdout.emit(
             'data',
@@ -187,7 +187,7 @@ test('1.0.7 Official BLACK ENGINE Native: enabled by default, migrates legacy 1.
   // 5. native/black-engine-webrtc/index.cjs supports app.asar.unpacked resolution and version 1.0.7
   const nativeIndexMod = require(path.join(REPO_ROOT, 'native', 'black-engine-webrtc', 'index.cjs'));
   assert.equal(typeof nativeIndexMod.resolveAsarUnpackedPath, 'function');
-  assert.equal(nativeIndexMod.BLACK_ENGINE_WEBRTC_META.version, '1.0.7');
+  assert.equal(nativeIndexMod.BLACK_ENGINE_WEBRTC_META.version, '1.0.8');
 });
 
 test('1.0.7 Mini Tela (F9) Deep Fix: fluid 60 FPS without artificial 30 FPS cap, ACK immediate-pump, and Windows return-focus safety (Mini Black F10 untouched)', async () => {
@@ -381,7 +381,7 @@ test('1.0.7 Preservation & Versioning: WASAPI, Video Accel, BLACK ENGINE Native,
 
   // Dev version in package.json is 1.0.7 while public site download link remains pinned to latest published stable v1.0.6
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   const sidebarSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'components', 'Sidebar.tsx'), 'utf8');
   assert.ok(
     sidebarSrc.includes('https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.6/BLACK-STREAM-Setup-1.0.6-x64.exe'),

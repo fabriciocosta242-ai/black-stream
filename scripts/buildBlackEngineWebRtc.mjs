@@ -81,6 +81,10 @@ export function isWebRtcBinaryUpToDate(rootDir = ROOT_DIR, expected = null) {
     path.join(srcDir, 'CMakeLists.txt'),
     path.join(srcDir, 'src', 'webrtc_helper_main.cpp'),
     path.join(srcDir, 'src', 'live_frame_cadence.h'),
+    path.join(srcDir, 'src', 'desktop_receiver_feedback.h'),
+    path.join(srcDir, 'src', 'desktop_send_spacing.h'),
+    path.join(srcDir, 'src', 'desktop_ice.h'),
+    path.join(srcDir, 'src', 'desktop_media_timing.h'),
   ];
   for (const file of inputs) {
     if (fs.existsSync(file) && fs.statSync(file).mtimeMs > binMtime) {
@@ -364,7 +368,7 @@ export function buildBlackEngineWebRtc(options = {}) {
   const stat = fs.statSync(OUTPUT_BINARY);
   const sha256 = sha256File(OUTPUT_BINARY);
   const buildMeta = {
-    version: '1.0.7',
+    version: '1.0.8',
     tlsBackend,
     tlsReason: tlsSelection.reason,
     opensslVersion: tlsBackend === 'openssl' ? (tlsSelection.openssl?.version || '3.x') : null,

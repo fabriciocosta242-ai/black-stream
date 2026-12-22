@@ -368,7 +368,7 @@ test('7. Desktop Audio Mixer quick-select UX and Main UI Opus audio bitrate pari
 test('8. Preservation: package.json stays 1.0.7 and public Site download link stays pinned to v1.0.6', () => {
   const pkg = JSON.parse(readRepoFile('package.json')) as { version: string };
   const sidebar = readRepoFile('src/components/Sidebar.tsx');
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   assert.ok(
     sidebar.includes('https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.6/BLACK-STREAM-Setup-1.0.6-x64.exe'),
   );

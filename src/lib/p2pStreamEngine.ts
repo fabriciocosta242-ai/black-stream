@@ -1202,7 +1202,20 @@ export class P2PRoomSession {
     }
   }
 
-  private async announceHello(toPeerId?: string, forceRestart = false): Promise<void> {
+  // A muted incoming track can mean that no video packet has arrived.
+  // Keep a working audio connection and target only the current publisher.
+  async requestDesktopVideoRefresh(track: MediaStreamTrack, reason: 'muted' | 'decode-stall' = 'muted'): Promise<void> {
+    if (this.localPlatform !== 'desktop-windows' || this.localRole !== 'viewer' ||
+        this.isPublishing || this.destroyed || (reason === 'muted' ? !track.muted : track.muted || !track.enabled) || track.readyState !== 'live') return;
+    for (const link of this.peers.values()) {
+      if (link.remoteVideoTrack === track && link.pc.connectionState === 'connected') {
+        await this.announceHello(link.remotePeerId, false, 'video-refresh');
+        return;
+      }
+    }
+  }
+
+  private async announceHello(toPeerId?: string, forceRestart = false, reason?: string): Promise<void> {
     if (!this.transport || this.destroyed) return;
     await this.transport.send({
       kind: 'peer-hello',
@@ -1214,6 +1227,7 @@ export class P2PRoomSession {
       fromPlatform: this.localPlatform,
       ...(toPeerId ? { toPeerId } : {}),
       ...(forceRestart ? { forceRestart: true } : {}),
+      ...(reason ? { reason } : {}),
       signalingToken: this.bootstrap.signalingToken,
       sentAt: Date.now(),
     });

@@ -288,13 +288,9 @@ export class MiniBlackFrameScheduler<TFrame = string> {
 
   ackFrame(sequence?: number): void {
     if (typeof sequence === 'number') {
-      const beforeLen = this.inFlightAcks.length;
       // Purge the acknowledged sequence AND any older superseded sequences
       // so a skipped intermediate packet never wedges an in-flight slot for 600ms.
       this.inFlightAcks = this.inFlightAcks.filter((item) => item.seq > sequence);
-      if (this.inFlightAcks.length === beforeLen && this.inFlightAcks.length > 0) {
-        this.inFlightAcks.shift();
-      }
     } else if (this.inFlightAcks.length > 0) {
       this.inFlightAcks.shift();
     }

@@ -424,7 +424,7 @@ test('Etapa 3: shared Desktop + Web contracts evaluate cadence, CBR bitrate, 5-l
 
 test('Etapa 3: strict preservation of version 1.0.6, WASAPI modules, Web isolation, and production engine', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.7', 'Development version in package.json must be 1.0.7');
+  assert.equal(pkg.version, '1.0.8', 'Development version in package.json must be 1.0.8');
   const builderYml = fs.readFileSync(path.join(REPO_ROOT, 'electron-builder.yml'), 'utf8');
   assert.ok(builderYml.includes('appId: com.blackstream.desktop'));
 

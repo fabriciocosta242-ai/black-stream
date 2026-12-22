@@ -1,3 +1,4 @@
+import { DesktopDecodeGuard } from '../lib/desktopVideoRecovery';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -1392,12 +1393,12 @@ export function WatchView({
                   }
                   setVideoTrack(adapted);
                   track.onmute = () => {
-                    if (!cancelled) {
+                    if (!cancelled && videoTrackRef.current === adapted) {
                       scheduleSourceVideoPaused('track-muted', `p2p-${track.id}`);
                     }
                   };
                   track.onunmute = () => {
-                    if (!cancelled) {
+                    if (!cancelled && videoTrackRef.current === adapted) {
                       clearSourceVideoPaused();
                       const el = videoElRef.current;
                       if (el && el.paused && !localPausedRef.current) {
@@ -2301,6 +2302,44 @@ export function WatchView({
     applyPreferencesToPublication,
   ]);
 
+  // The regular watchdog deliberately skips source pauses. For a connected
+  // Desktop P2P track, request at most two keyframes without renegotiation.
+  useEffect(() => {
+    if (!window.blackStreamDesktop || !isSourceVideoPaused || localPaused ||
+        hostTemporarilyOffline || endedReason || !videoTrack) return;
+    const session = p2pSessionRef.current;
+    const track = videoTrack.mediaStreamTrack;
+    if (!session || !track?.muted) return;
+    const refresh = () => {
+      if (session !== p2pSessionRef.current || videoTrackRef.current !== videoTrack ||
+          !isSourceVideoPausedRef.current || localPausedRef.current || !track.muted) return;
+      void session.requestDesktopVideoRefresh(track).catch(() => {});
+    };
+    const first = window.setTimeout(refresh, 200);
+    const second = window.setTimeout(refresh, 3500);
+    return () => {
+      window.clearTimeout(first);
+      window.clearTimeout(second);
+    };
+  }, [isSourceVideoPaused, localPaused, hostTemporarilyOffline, endedReason, videoTrack]);
+
+  const decodeGuard = useRef(new DesktopDecodeGuard());
+  useEffect(() => {
+    decodeGuard.current = new DesktopDecodeGuard();
+  }, [videoTrack, roomName, localPaused, hostTemporarilyOffline, endedReason, isSourceVideoPaused]);
+
+  useEffect(() => {
+    const session = p2pSessionRef.current;
+    const track = videoTrack?.mediaStreamTrack;
+    if (!window.blackStreamDesktop || !session || !track || !p2pTelemetry ||
+        track.muted || !track.enabled || localPausedRef.current || isSourceVideoPausedRef.current ||
+        hostTemporarilyOffline || endedReason || videoTrackRef.current !== videoTrack) return;
+    if (decodeGuard.current.sample(p2pTelemetry.inboundFramesReceivedTotal,
+        p2pTelemetry.inboundFramesDecodedTotal, performance.now())) {
+      void session.requestDesktopVideoRefresh(track, 'decode-stall').catch(() => {});
+    }
+  }, [p2pTelemetry, videoTrack, hostTemporarilyOffline, endedReason]);
+
   // Automatic silent black-screen / stalled-video watchdog & recovery (keeps audio & room live)
   useEffect(() => {
     if (requiresCodePrompt || endedReason) return undefined;
@@ -2696,24 +2735,26 @@ export function WatchView({
     };
 
     const ensureTrackProcessorAttached = (video: HTMLVideoElement | null) => {
-      if (!active || !video) return;
+      if (!active) return;
       const ProcessorCtor = (
         window as unknown as {
           MediaStreamTrackProcessor?: new (init: {
+            maxBufferSize?: number;
             track: MediaStreamTrack;
           }) => { readable: ReadableStream<CloseableVideoFrame> };
         }
       ).MediaStreamTrackProcessor;
       if (typeof ProcessorCtor !== 'function') return;
-      const srcObj = video.srcObject;
-      if (!(srcObj instanceof MediaStream)) return;
-      const vTrack = srcObj.getVideoTracks().find((t) => t.readyState === 'live') ?? null;
+      const direct = videoTrackRef.current?.mediaStreamTrack;
+      const srcObj = video?.srcObject;
+      const vTrack = direct?.readyState === 'live' ? direct :
+        srcObj instanceof MediaStream ? srcObj.getVideoTracks().find(t => t.readyState === 'live') : null;
       if (!vTrack) return;
       if (processorTrackId === vTrack.id && processorReader) return;
 
       detachTrackProcessor();
       try {
-        const processor = new ProcessorCtor({ track: vTrack });
+        const processor = new ProcessorCtor({ track: vTrack, maxBufferSize: 1 });
         const reader = processor.readable.getReader();
         processorTrackId = vTrack.id;
         processorReader = reader;
@@ -3076,7 +3117,9 @@ export function WatchView({
 
       try {
         if (p2pSessionRef.current) {
-          const p2pSnap = await p2pSessionRef.current.collectTelemetry();
+          const session = p2pSessionRef.current;
+          const p2pSnap = await session.collectTelemetry();
+          if (session !== p2pSessionRef.current || track !== videoTrackRef.current) return;
           setP2pTelemetry(p2pSnap);
         }
 
@@ -4381,7 +4424,9 @@ export function WatchView({
                 !continuityDisplay.keepFrozenFrameVisible && (
                 <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/60 px-4 text-center">
                   <div className="rounded-xl border border-white/15 bg-[#0A0708]/95 px-4 py-2.5 text-xs text-[#E4E4E7]">
-                    Vídeo pausado temporariamente na origem — aguardando retomada...
+                    {window.blackStreamDesktop && p2pSessionRef.current
+                      ? 'Aguardando vídeo da transmissão…'
+                      : 'Vídeo pausado temporariamente na origem — aguardando retomada...'}
                   </div>
                 </div>
               )}

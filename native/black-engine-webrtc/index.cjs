@@ -20,7 +20,7 @@ const BUILD_META_PATH = path.join(HELPER_DIR, 'bin', 'build-meta.json');
 const DEPENDENCIES_MANIFEST_PATH = path.join(HELPER_DIR, 'third_party', 'DEPENDENCIES.json');
 
 const BLACK_ENGINE_WEBRTC_META = Object.freeze({
-  version: '1.0.7',
+  version: '1.0.8',
   stage: 'official-desktop-engine',
   backendId: 'libdatachannel-cpp-helper',
   libdatachannelVersion: '0.24.7',
@@ -183,31 +183,36 @@ function redactSensitiveText(text) {
 }
 
 function formatIceServersForHelper(iceServers) {
+  const out = new Set();
   if (!Array.isArray(iceServers)) return [];
-  const urls = [];
   for (const entry of iceServers) {
-    if (!entry) continue;
-    if (typeof entry === 'string') {
-      urls.push(entry);
-      continue;
-    }
-    const rawUrls = Array.isArray(entry.urls) ? entry.urls : (typeof entry.urls === 'string' ? [entry.urls] : []);
-    const username = typeof entry.username === 'string' ? entry.username : '';
-    const credential = typeof entry.credential === 'string' ? entry.credential : '';
-    for (const raw of rawUrls) {
-      if (typeof raw !== 'string' || !raw.trim()) continue;
-      const trimmed = raw.trim();
-      if ((trimmed.startsWith('turn:') || trimmed.startsWith('turns:')) && username && credential && !trimmed.includes('@')) {
-        const colonIdx = trimmed.indexOf(':');
-        const prefix = trimmed.slice(0, colonIdx + 1);
-        const rest = trimmed.slice(colonIdx + 1).replace(/^\/\//, '');
-        urls.push(`${prefix}${encodeURIComponent(username)}:${encodeURIComponent(credential)}@${rest}`);
-      } else {
-        urls.push(trimmed);
+    const value = typeof entry === 'string' ? entry : entry?.urls ?? entry?.url;
+    for (const raw of Array.isArray(value) ? value : [value]) {
+      if (typeof raw !== 'string') continue;
+      const m = /^(stun|turns?):(?:\/\/)?(?:([^:@\s/?#]+):([^@\s/?#]*)@)?(\[[a-f\d:.]+\]|[\w.-]+)(?::(\d{1,5}))?(?:\?transport=(tcp|udp))?$/i.exec(raw.trim());
+      if (!m) continue;
+      const scheme = m[1].toLowerCase(), transport = m[6]?.toLowerCase();
+      if (m[5] && (+m[5] < 1 || +m[5] > 65535)) continue;
+      if (m[4].startsWith('[') && !require('node:net').isIPv6(m[4].slice(1,-1))) continue;
+      if (scheme === 'stun' && (m[2] || transport)) continue;
+      if (scheme === 'turns' && transport === 'udp') continue;
+      let auth = '';
+      if (scheme !== 'stun') {
+        try {
+          const user = m[2] ? decodeURIComponent(m[2]) : entry.username;
+          const pass = m[2] ? decodeURIComponent(m[3]) : entry.credential;
+          if (user || pass) {
+            if (!user || !pass || typeof user !== 'string' || typeof pass !== 'string' ||
+                /[\x00-\x1f\x7f]/.test(user + pass)) continue;
+            auth = encodeURIComponent(user) + ':' + encodeURIComponent(pass) + '@';
+          }
+        } catch { continue; }
       }
+      out.add(scheme + ':' + auth + m[4].toLowerCase() + (m[5] ? ':' + m[5] : '') +
+        (transport ? '?transport=' + transport : ''));
     }
   }
-  return urls;
+  return [...out];
 }
 
 function buildSelfTestLoopbackArgs(options = {}) {

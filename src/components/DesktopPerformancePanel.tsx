@@ -1,3 +1,4 @@
+import {nativeBaseMbps} from '../lib/desktopNativeRate';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -134,8 +135,10 @@ export function DesktopPerformancePanel({
       void refreshTelemetry();
     }
     void refreshNativeEngineStatus();
-    const disposeNativeEvents = bridge?.onExperimentalNativeEngineEvent?.(() => {
-      void refreshNativeEngineStatus();
+    const disposeNativeEvents = bridge?.onExperimentalNativeEngineEvent?.((event) => {
+      // ICE candidates, stats and SDP messages do not change the engine status.
+      if (['status', 'started', 'stopped', 'exit', 'error'].includes(String(event?.type)))
+        void refreshNativeEngineStatus();
     });
     return () => {
       disposeNativeEvents?.();
@@ -180,7 +183,8 @@ export function DesktopPerformancePanel({
   const gpuSelectionState = telemetry?.gpu?.selection ?? null;
 
   const bitrateBounds = useMemo(
-    () => getDesktopBitrateBounds(profile.quality, profile.fps),
+    () => ({...getDesktopBitrateBounds(profile.quality, profile.fps),
+      recommendedMbps:nativeBaseMbps(profile.quality,profile.fps)}),
     [profile.quality, profile.fps],
   );
 
@@ -323,7 +327,7 @@ export function DesktopPerformancePanel({
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-display text-base font-semibold text-white">
                 {compact
-                  ? 'Informações do Computador e Motor Oficial'
+                  ? 'Seu computador'
                   : 'Computador e Qualidade de Transmissão (Desktop)'}
               </h2>
               <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-red-500/15 border border-red-500/30 text-[#FCA5A5]">
@@ -332,7 +336,7 @@ export function DesktopPerformancePanel({
             </div>
             <p className="text-xs text-[#A1A1AA] mt-0.5">
               {compact
-                ? 'Hardware detectado, taxa real do monitor (Hz) e motor oficial com fallback automático.'
+                ? 'A transmissão verifica o vídeo antes de iniciar.'
                 : 'Configuração única de qualidade, bitrate, GPU e diagnóstico real do seu computador.'}
             </p>
           </div>
@@ -515,9 +519,9 @@ export function DesktopPerformancePanel({
                   Bitrate da Transmissão (até {MAX_DESKTOP_MANUAL_BITRATE_MBPS} Mbps)
                 </span>
                 <p className="text-[11px] text-[#A1A1AA]">
-                  Recomendado para {profile.quality === '2160p' ? '4K' : profile.quality} @ {profile.fps} FPS:{' '}
+                  Base do motor nativo para {profile.quality === '2160p' ? '4K' : profile.quality} @ {profile.fps} FPS:{' '}
                   <span className="text-white font-mono-tabular">{bitrateBounds.recommendedMbps} Mbps</span>{' '}
-                  (alta nitidez: <span className="font-mono-tabular">{bitrateBounds.highDetailMbps} Mbps</span>)
+
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
@@ -588,7 +592,10 @@ export function DesktopPerformancePanel({
             </div>
           </div>
 
-          {/* Unified GPU & Hardware Acceleration Selection (Single Control, Automatic Fallback) */}
+          <details>
+            <summary className="cursor-pointer text-sm text-zinc-400">
+              {activeGpuPreference === 'auto' ? 'GPU automática' : 'GPU personalizada'} · Opções avançadas
+            </summary>
           <div className="rounded-xl border border-white/[0.08] bg-[#070506] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -735,6 +742,7 @@ export function DesktopPerformancePanel({
               </div>
             )}
           </div>
+          </details>
         </>
       )}
     </section>

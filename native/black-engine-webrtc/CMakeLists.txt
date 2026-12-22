@@ -19,7 +19,7 @@ else()
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" CACHE STRING "MSVC dynamic CRT (/MD)" FORCE)
 endif()
 
-project(black_engine_webrtc VERSION 1.0.7 LANGUAGES C CXX)
+project(black_engine_webrtc VERSION 1.0.8 LANGUAGES C CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "black_engine_webrtc is a Windows x64 native WebRTC helper process.")
@@ -214,7 +214,7 @@ target_compile_definitions(black_engine_webrtc PRIVATE
   _UNICODE
   NOMINMAX
   WIN32_LEAN_AND_MEAN
-  BLACK_ENGINE_WEBRTC_VERSION="1.0.7"
+  BLACK_ENGINE_WEBRTC_VERSION="1.0.8"
   BLACK_ENGINE_LIBDATACHANNEL_VERSION="0.24.7"
   ${BLACK_ENGINE_TLS_DEFS}
   ${BLACK_ENGINE_OPUS_DEFS}

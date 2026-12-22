@@ -740,6 +740,6 @@ test('Release guardrails: package.json version stays at 1.0.3 and electron/updat
   const pkg = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'),
   ) as { version: string };
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   assert.ok(fs.existsSync(path.resolve(process.cwd(), 'electron/updater.cjs')));
 });

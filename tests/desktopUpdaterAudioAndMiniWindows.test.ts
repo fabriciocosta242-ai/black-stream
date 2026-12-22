@@ -271,7 +271,7 @@ describe('#11 — Correção crítica do Auto-Updater Desktop + GitHub Releases'
       version: string;
       repository?: { url?: string };
     };
-    assert.equal(pkg.version, '1.0.7');
+    assert.equal(pkg.version, '1.0.8');
     assert.match(String(pkg.repository?.url || ''), /fabriciocosta242-ai\/black-stream/);
   });
 });

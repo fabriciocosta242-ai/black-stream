@@ -23,10 +23,10 @@ test('1. BLACK ENGINE NATIVE version alignment: 1.0.7 across CMakeLists.txt, web
   const cpp = readRepoFile('native/black-engine-webrtc/src/webrtc_helper_main.cpp');
   const buildScript = readRepoFile('scripts/buildBlackEngineWebRtc.mjs');
 
-  assert.ok(cmake.includes('project(black_engine_webrtc VERSION 1.0.7 LANGUAGES C CXX)'));
-  assert.ok(cmake.includes('BLACK_ENGINE_WEBRTC_VERSION="1.0.7"'));
-  assert.ok(cpp.includes('"1.0.7"'));
-  assert.ok(buildScript.includes("version: '1.0.7'"));
+  assert.ok(cmake.includes('project(black_engine_webrtc VERSION 1.0.8 LANGUAGES C CXX)'));
+  assert.ok(cmake.includes('BLACK_ENGINE_WEBRTC_VERSION="1.0.8"'));
+  assert.ok(cpp.includes('"1.0.8"'));
+  assert.ok(buildScript.includes("version: '1.0.8'"));
   assert.ok(buildScript.includes('expected.version && meta.version !== expected.version'));
 });
 
@@ -274,7 +274,7 @@ test('8. Honest Pipeline State Machine strictly forbids false-green states and s
 test('9. Strict preservation: 1.0.7 dev version, v1.0.6 public Site download link, and zero Web->Electron imports', () => {
   const pkg = JSON.parse(readRepoFile('package.json')) as { version: string };
   const sidebar = readRepoFile('src/components/Sidebar.tsx');
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   assert.ok(
     sidebar.includes(
       'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.6/BLACK-STREAM-Setup-1.0.6-x64.exe',

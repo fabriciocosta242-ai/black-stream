@@ -79,6 +79,7 @@ class NativeEngineDesktopController {
     this.backendFactory = typeof options.backendFactory === 'function'
       ? options.backendFactory
       : (opts) => new LibDataChannelHelperBackend(opts);
+    this.startGeneration = 0;
     this.config = loadExperimentalConfig(this.configPath);
     this.backend = null;
     this.activeSessionInfo = null;
@@ -163,7 +164,9 @@ class NativeEngineDesktopController {
       };
     }
 
+    const generation = this.startGeneration + 1;
     await this.stopSession();
+    if (generation !== this.startGeneration) return { ok: false, fallbackToChromium: false, error: 'Sessão cancelada.' };
     this.lastFailureDiagnostics = null;
 
     const backend = this.backendFactory({
@@ -215,6 +218,10 @@ class NativeEngineDesktopController {
         fromRole: sessionConfig.fromRole || 'host',
         iceServers: Array.isArray(sessionConfig.iceServers) ? sessionConfig.iceServers : [],
       });
+      if (generation !== this.startGeneration) {
+        await backend.stop().catch(() => {});
+        return { ok: false, fallbackToChromium: false, error: 'Sessão cancelada.' };
+      }
       if (typeof backend.setAudioControl === 'function') {
         backend.setAudioControl({
           volume: Number.isFinite(sessionConfig.audioVolume) ? Number(sessionConfig.audioVolume) : 1,
@@ -243,6 +250,11 @@ class NativeEngineDesktopController {
       };
     } catch (err) {
       await backend.stop().catch(() => {});
+      if (generation === this.startGeneration && sessionConfig.captureApi === 'wgc-window' &&
+          (sessionConfig.gpuPreference || 'auto') === 'auto' &&
+          ['dedicated', 'integrated'].includes(err?.retryGpu)) {
+        return this.startSession({ ...sessionConfig, gpuPreference: err.retryGpu });
+      }
       return {
         ok: false,
         fallbackToChromium: true,
@@ -317,6 +329,7 @@ class NativeEngineDesktopController {
   }
 
   async stopSession() {
+    this.startGeneration++;
     const active = this.backend;
     this.backend = null;
     this.activeSessionInfo = null;

@@ -614,7 +614,7 @@ describe('BLACK STREAM v1.0.6 Stage 2 — Web & Desktop stability, quality, and 
     assert.match(watchSrc, /refreshStreamIceCredentials/);
 
     // Preservation constraints
-    assert.equal(pkg.version, '1.0.7');
+    assert.equal(pkg.version, '1.0.8');
     assert.ok(
       sidebarSrc.includes(
         'https://github.com/fabriciocosta242-ai/black-stream/releases/download/v1.0.6/BLACK-STREAM-Setup-1.0.6-x64.exe',

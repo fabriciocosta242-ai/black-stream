@@ -898,6 +898,11 @@ function MainBlackStreamApp() {
   const watchHandlersRef = useRef<Partial<Record<ShortcutActionId, () => void>>>(
     {},
   );
+  const toggleMiniTelaFromMenu = useCallback(() => {
+    const toggle = watchHandlersRef.current.miniBlackToggle;
+    if (simultaneousStateRef.current.watch && toggle) toggle();
+    else handleToggleDesktopMiniBlack();
+  }, [handleToggleDesktopMiniBlack]);
   const broadcastHandlersRef = useRef<
     Partial<Record<ShortcutActionId, () => void>>
   >({});
@@ -3808,7 +3813,7 @@ function MainBlackStreamApp() {
             {getPlatformCapabilities().supportsMiniBlack && (
               <button
                 type="button"
-                onClick={handleToggleDesktopMiniBlack}
+                onClick={toggleMiniTelaFromMenu}
                 title={`Mini Tela${shortcutMap.miniBlackToggle.enabled && shortcutMap.miniBlackToggle.label ? ` (${shortcutMap.miniBlackToggle.label})` : ''}`}
                 className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-medium cursor-pointer ${
                   desktopMiniBlackOpen
@@ -4011,7 +4016,7 @@ function MainBlackStreamApp() {
               miniBlackLiveCount={miniBlackLiveCount}
               onToggleMiniBlack={
                 getPlatformCapabilities().supportsMiniBlack
-                  ? handleToggleDesktopMiniBlack
+                  ? toggleMiniTelaFromMenu
                   : undefined
               }
               miniBlackControlOpen={desktopOverlayOpen}

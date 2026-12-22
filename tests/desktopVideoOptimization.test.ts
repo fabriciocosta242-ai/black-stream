@@ -464,7 +464,7 @@ describe('Desktop Optimization — 4. Smart Quality Engine & Real Diagnostics', 
 describe('Desktop Optimization — 5. Platform Isolation & Preservation of v1.0.3 / WASAPI / Web', () => {
   it('preserves package.json version 1.0.3, Stage 6 WASAPI addon, and Site v1.0.5 download URL', () => {
     const pkg = JSON.parse(readSource('package.json'));
-    assert.equal(pkg.version, '1.0.7');
+    assert.equal(pkg.version, '1.0.8');
 
     const wasapiAddon = readSource('native/windows-wasapi-loopback/src/addon.cpp');
     assert.match(wasapiAddon, /PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE/);

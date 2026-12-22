@@ -1,3 +1,4 @@
+import { DesktopNativeRate, nativeBaseMbps } from '../lib/desktopNativeRate';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ConnectionQuality,
@@ -529,6 +530,18 @@ function hasAudioAlertChanged(
   );
 }
 
+function BitrateOptions({desktop,manual,children}: {
+  desktop:boolean; manual:number|null; children:React.ReactNode;
+}) {
+  if (!desktop) return <>{children}</>;
+  return <details open={manual !== null}>
+    <summary className="cursor-pointer text-xs text-zinc-300 mb-2">
+      {manual === null ? 'Ajuste manual' : 'Manual · ' + manual + ' Mbps'}
+    </summary>
+    {children}
+  </details>;
+}
+
 export function BroadcastView({
   hwMode = 'auto',
   hwCapabilities = null,
@@ -559,6 +572,7 @@ export function BroadcastView({
   onBroadcastSnapshotChange,
   onBackHome,
 }: BroadcastViewProps) {
+  const [nativeDelivery, setNativeDelivery] = useState('');
   const desktopPerfSupported = getPlatformCapabilities().supportsDesktopPerformanceEngine;
   const effectiveMaxManualBitrateMbps = desktopPerfSupported
     ? MAX_DESKTOP_MANUAL_BITRATE_MBPS
@@ -839,6 +853,11 @@ export function BroadcastView({
     captureApi?: 'dxgi' | 'wgc-window';
     sourceName?: string | null;
   } | null>(null);
+  const nativeRateRef = useRef(new DesktopNativeRate());
+  const displayAutoBitrateBps = desktopPerfSupported && (phase !== 'live' || nativeBroadcastMeta)
+    ? (nativeBroadcastMeta && phase === 'live' && liveDiag.senderMaxBitrateBps
+        ? liveDiag.senderMaxBitrateBps : nativeBaseMbps(quality, fps, blackBoostConfig)*1e6)
+    : getBitrateForPreset(quality, fps);
   const nativeBroadcastMetaRef = useRef<{
     width: number;
     height: number;
@@ -1461,7 +1480,7 @@ export function BroadcastView({
         fps,
         supportedFps,
         manualBitrateMbps,
-        autoBitrateBps: getBitrateForPreset(quality, fps),
+        autoBitrateBps: displayAutoBitrateBps,
         minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
         maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
         currentBitrateBps: null,
@@ -1569,7 +1588,7 @@ export function BroadcastView({
       fps,
       supportedFps,
       manualBitrateMbps,
-      autoBitrateBps: getBitrateForPreset(quality, fps),
+      autoBitrateBps: displayAutoBitrateBps,
       minManualBitrateMbps: MIN_MANUAL_BITRATE_MBPS,
       maxManualBitrateMbps: effectiveMaxManualBitrateMbps,
       currentBitrateBps: liveDiag.bitrateBps,
@@ -2666,12 +2685,15 @@ export function BroadcastView({
       if (nativeP2p && !roomRef.current && !p2p) {
         try {
           const stats = await nativeP2p.getStats();
-          if (cancelled || !stats) return;
+          if (cancelled || !stats || nativeP2pSessionRef.current !== nativeP2p) return;
           const now = Date.now();
           const meta = nativeBroadcastMetaRef.current;
           const peers = Array.isArray(stats.peers)
             ? (stats.peers as Array<Record<string, unknown>>)
             : [];
+          setNativeDelivery(peers.slice(0, 4).map((p, i) =>
+            `#${i+1} · ${p.state ?? '—'} · ICE ${p.iceState ?? '—'} · Quadros enviados ${p.framesSent ?? '—'} · Descartes na fila de áudio ${p.audioQueueDroppedFrames ?? '—'}`
+          ).join(' | '));
           const connectedPeers = nativeP2p.getConnectedPeerCount();
           setViewerCount(connectedPeers);
 
@@ -2717,12 +2739,12 @@ export function BroadcastView({
             typeof stats.encodedFps === 'number' && stats.encodedFps > 0
               ? Math.round(stats.encodedFps)
               : null;
-          let instantSentFps: number | null = connectedPeers > 0 ? instantEncodeFps : 0;
+          let instantSentFps: number | null = connectedPeers > 0 ? null : 0;
           let instantBitrateBps =
             typeof stats.encodedBitrateMbps === 'number' && stats.encodedBitrateMbps > 0
               ? Math.round(stats.encodedBitrateMbps * 1_000_000)
               : null;
-          let instantCaptureFps: number | null = instantEncodeFps;
+          let instantCaptureFps: number | null = null;
 
           if (prev && dtSec >= 0.4) {
             const dEnc = encodedFrames - prev.encodedFrames;
@@ -2744,7 +2766,7 @@ export function BroadcastView({
             } else if (dxgiFramesCaptured > 0 && dDxgi >= 0) {
               instantCaptureFps = Math.round(dDxgi / dtSec);
             } else {
-              instantCaptureFps = instantEncodeFps;
+              instantCaptureFps = 0;
             }
           }
 
@@ -2781,27 +2803,31 @@ export function BroadcastView({
             typeof stats.targetBitrateMbps === 'number' && stats.targetBitrateMbps > 0
               ? stats.targetBitrateMbps
               : null;
-          const nativeTargetBps =
-            targetMbps !== null
-              ? Math.round(targetMbps * 1_000_000)
-              : resolveTargetBitrateBps(
-                  qualityRef.current,
-                  fpsRef.current,
-                  manualBitrateMbpsRef.current,
-                  effectiveMaxManualBitrateMbps,
-                );
-          const nativeBottleneck = classifyOriginBottleneck({
+          const config = blackBoostConfigRef.current;
+          const manual = manualBitrateMbpsRef.current;
+          const base = nativeBaseMbps(qualityRef.current, fpsRef.current, config);
+          const nativeTargetBps = Math.round((targetMbps ?? manual ?? base)*1e6);
+          const nativeBoostEval = nativeRateRef.current.sample(
+            peers, now, base, targetMbps, config, manual, connectedPeers,
+            (instantEncodeFps ?? 0) >= fpsRef.current * 0.95 &&
+            (instantSentFps ?? 0) >= fpsRef.current * 0.95 &&
+            (instantBitrateBps ?? 0) >= nativeTargetBps*0.8);
+          const networkLoss = nativeBoostEval.worst;
+          const nativeBottleneck = !prev ? 'unknown' :
+            instantCaptureFps === 0 && instantEncodeFps === 0 ? 'capture' :
+            instantEncodeFps === 0 && (instantCaptureFps ?? 0) > 0 ? 'gpu-encode' :
+            classifyOriginBottleneck({
             targetFps: fpsRef.current,
             trackSettingsFps: fpsRef.current,
-            mediaSourceFps: instantCaptureFps,
+            mediaSourceFps: instantCaptureFps == null ? null : Math.min(fpsRef.current, instantCaptureFps),
             encodeFps: instantEncodeFps,
-            sentFps: connectedPeers > 0 ? instantSentFps : instantEncodeFps,
+            sentFps: connectedPeers > 0 ? instantSentFps : null,
             framesEncoded: encodedFrames,
             encodeTimeMs: realAvgEncodeMs,
             encoderMode: encodedFrames > 0 ? 'hardware' : 'unknown',
-            qualityLimitationReason: poolDrops > 0 ? 'cpu' : 'none',
+            qualityLimitationReason: (networkLoss ?? 0) >= 0.03 ? 'bandwidth' : 'none',
             qualityLimitationDurationsDelta: null,
-            packetLossRate: null,
+            packetLossRate: networkLoss,
             sourceHeight: capH,
             txHeight: outH,
           });
@@ -2821,11 +2847,12 @@ export function BroadcastView({
             txHeight: outH,
             bitrateBps: instantBitrateBps,
             senderMaxBitrateBps: nativeTargetBps,
+            packetLossRate: networkLoss,
             framesEncoded: encodedFrames,
             encodeTimeMs: realAvgEncodeMs,
             encoderImplementation: encoderImpl,
             powerEfficientEncoder: encodedFrames > 0,
-            qualityLimitationReason: poolDrops > 0 ? 'cpu' : 'none',
+            qualityLimitationReason: (networkLoss ?? 0) >= 0.03 ? 'bandwidth' : 'none',
             framesDropped: poolDrops + totalPeerDrops,
             keyFramesEncoded: totalKeyFramesSent,
             activeLayersCount: 1,
@@ -2836,50 +2863,29 @@ export function BroadcastView({
           liveDiagRef.current = nativeDiag;
           setLiveDiag(nativeDiag);
 
-          // Unified BLACK BOOST control for BLACK ENGINE Native (applies real bitrate
-          // directly to Windows Media Foundation H.264 hardware encoder: AMD AMF / NVIDIA NVENC).
-          const nativeBaseBps = resolveTargetBitrateBps(
-            qualityRef.current,
-            fpsRef.current,
-            manualBitrateMbpsRef.current,
-            effectiveMaxManualBitrateMbps,
-          );
-          if (!bitrateControllerRef.current) {
-            bitrateControllerRef.current = new BroadcasterBitrateController(
-              nativeBaseBps,
-              {
-                quality: qualityRef.current,
-                fps: fpsRef.current,
-                manualBitrateMbps: manualBitrateMbpsRef.current,
-                blackBoostConfig: blackBoostConfigRef.current,
-                maxCustomBitrateMbps: effectiveMaxManualBitrateMbps,
-              },
-            );
-          }
-          const nativeBoostEval = bitrateControllerRef.current.evaluateExternalTransport({
-            transport: 'native',
-            actualBitrateBps: instantBitrateBps,
-            availableOutgoingBitrateBps: null,
-            rttMs: null,
-            jitterMs: null,
-            lossRate: totalPeerDrops > 0 ? 0.02 : 0,
-            bandwidthLimited: false,
-            encodeTimeMs: realAvgEncodeMs,
-            targetFps: fpsRef.current,
+          // Show the encoder's acknowledged target, never a pending write as applied.
+          const applied = nativeTargetBps/1e6;
+          const rrLabel = networkLoss === null ? 'Aguardando dados de rede'
+            : 'Maior perda média por espectador: ' + (networkLoss*100).toFixed(1) + '%';
+          const feedbackLabel = nativeBoostEval.viewers
+            ? rrLabel + ' · ' + nativeBoostEval.reporting + '/' + nativeBoostEval.viewers + ' com dados recentes'
+            : 'Aguardando espectador';
+          const telemetry: BlackBoostTelemetry = {
+            transport: 'native', mode: config.mode, enabled: manual === null,
+            baseTargetBitrateBps: (manual ?? base)*1e6, effectiveTargetBitrateBps: nativeTargetBps,
+            actualSendBitrateBps: null, // Encoded bytes are not measured per-peer wire bytes.
+            estimatedUploadCapacityBps: null, safeHeadroomBps: null,
+            boostScale: applied/(manual ?? base),
+            cappedBy: manual !== null ? 'custom-cap' : applied < base ? 'congestion' : 'none',
             bottleneck: nativeBottleneck,
-            now,
-          });
-          blackBoostTelemetryRef.current = nativeBoostEval.telemetry;
-          setBlackBoostTelemetry(nativeBoostEval.telemetry);
-          if (
-            manualBitrateMbpsRef.current === null &&
-            !reconfiguringRef.current &&
-            (nativeBoostEval.changed ||
-              (targetMbps !== null &&
-                Math.abs(nativeBoostEval.effectiveTargetMbps - targetMbps) >= 0.5))
-          ) {
+            statusLabel: (manual !== null ? 'Manual' : 'Automático') + ' · ' + feedbackLabel +
+              (Math.abs(applied-nativeBoostEval.effectiveTargetMbps)>=0.25
+                ? ' · Alvo solicitado: ' + nativeBoostEval.effectiveTargetMbps + ' Mbps' : ''),
+          };
+          blackBoostTelemetryRef.current = telemetry;
+          setBlackBoostTelemetry(telemetry);
+          if (manual === null && nativeBoostEval.write && !reconfiguringRef.current)
             void nativeP2p.setBitrateMbps(nativeBoostEval.effectiveTargetMbps);
-          }
 
           if (meta?.hasAudio && stats.audioActive === true) {
             const audioDiag: LiveAudioDiagnostics = {
@@ -3795,7 +3801,7 @@ export function BroadcastView({
     const scheduleNextPoll = () => {
       if (cancelled) return;
       const sessionMgr = encoderSessionRef.current;
-      const delayMs = sessionMgr && !sessionMgr.isSettled() ? 2000 : 5000;
+      const delayMs = nativeP2pSessionRef.current || (sessionMgr && !sessionMgr.isSettled()) ? 2000 : 5000;
       timeoutId = window.setTimeout(() => {
         void runPollCycle();
       }, delayMs);
@@ -6406,6 +6412,7 @@ export function BroadcastView({
       handled: boolean;
       fallbackReason: string | null;
     }> {
+      setNativeDelivery('');
       if (
         !bridge?.getExperimentalNativeEngineStatus ||
         !bridge?.startExperimentalNativeEngineSession ||
@@ -6637,19 +6644,9 @@ export function BroadcastView({
         const curFps = fpsRef.current;
         const preset = QUALITY_PRESETS[curQuality];
         const hostName = userName?.trim() || getOrCreateAutoHostName();
-        const targetBitrateMbps =
-          manualBitrateMbpsRef.current ??
-          Math.max(
-            2,
-            Math.round(
-              resolveTargetBitrateBps(
-                curQuality,
-                curFps,
-                null,
-                effectiveMaxManualBitrateMbps,
-              ) / 1_000_000,
-            ),
-          );
+        nativeRateRef.current = new DesktopNativeRate();
+        const targetBitrateMbps = manualBitrateMbpsRef.current ??
+          nativeBaseMbps(curQuality,curFps,blackBoostConfigRef.current);
         const displaySurface: 'monitor' | 'window' =
           payload.source.kind === 'screen' ? 'monitor' : 'window';
         const startRequestPayload = {
@@ -6776,14 +6773,14 @@ export function BroadcastView({
             onHelperError: (msg, fatal) => {
               setHardwareNotice(
                 fatal
-                  ? `BLACK ENGINE NATIVE interrompido: ${msg}. Encerre ou reinicie para usar Chromium/WebRTC.`
+                  ? `BLACK ENGINE NATIVE interrompido: ${msg}. Reinicie a transmissão.`
                   : `BLACK ENGINE NATIVE: ${msg}`,
               );
             },
             onHelperStopped: (reason) => {
               if (!endingRef.current && !isUserEndingRef.current) {
                 setHardwareNotice(
-                  `BLACK ENGINE NATIVE encerrado inesperadamente (${reason}). Reinicie a transmissão ou desative o motor nativo nas configurações.`,
+                  `BLACK ENGINE NATIVE encerrado inesperadamente (${reason}). Reinicie a transmissão.`,
                 );
               }
             },
@@ -6793,6 +6790,10 @@ export function BroadcastView({
         nativeP2pSessionRef.current = nativeSession;
 
         const connectRes = await nativeSession.connect();
+        if (endingRef.current || isUserEndingRef.current || nativeP2pSessionRef.current !== nativeSession) {
+          // Cleanup already owns the session. Never open another capture after Stop.
+          return { handled: true, fallbackReason: null };
+        }
         if (!connectRes.ok) {
           return await rollbackNativeAttempt(
             `BLACK ENGINE NATIVE falhou ao iniciar (${connectRes.error || 'erro desconhecido'}). Revertendo automaticamente para Chromium/WebRTC.`,
@@ -7345,19 +7346,9 @@ export function BroadcastView({
 
     const nativeP2p = nativeP2pSessionRef.current;
     if (nativeP2p) {
-      const targetMbps =
-        normalizedManual ??
-        Math.max(
-          2,
-          Math.round(
-            resolveTargetBitrateBps(
-              qualityRef.current,
-              fpsRef.current,
-              null,
-              effectiveMaxManualBitrateMbps,
-            ) / 1_000_000,
-          ),
-        );
+      nativeRateRef.current = new DesktopNativeRate();
+      const targetMbps = normalizedManual ??
+        nativeBaseMbps(qualityRef.current,fpsRef.current,blackBoostConfigRef.current);
       await nativeP2p.setBitrateMbps(targetMbps);
       return;
     }
@@ -8553,6 +8544,7 @@ export function BroadcastView({
                   <p className="text-xs text-[#A1A1AA]">
                     A captura D3D11 e a codificação H.264 em GPU acontecem fora do Chromium para reduzir impacto no jogo. A prévia local no host fica desativada nesse modo; os espectadores recebem o vídeo normalmente.
                   </p>
+                  {nativeDelivery && <p className="text-xs text-white/80">{nativeDelivery}</p>}
                   {nativeBroadcastMeta?.sourceName && (
                     <p className="text-xs font-mono-tabular text-[#D4D4D8]">
                       Fonte: {nativeBroadcastMeta.sourceName}
@@ -8743,7 +8735,7 @@ export function BroadcastView({
                   <span className="text-xs font-semibold font-mono-tabular text-white">
                     {manualBitrateMbps !== null
                       ? `${manualBitrateMbps} Mbps`
-                      : `Auto (${formatBitrate(getBitrateForPreset(quality, fps))})`}
+                      : `Auto (${formatBitrate(displayAutoBitrateBps)})`}
                   </span>
                   <button
                     type="button"
@@ -8775,7 +8767,7 @@ export function BroadcastView({
                       Math.max(
                         MIN_MANUAL_BITRATE_MBPS,
                         Math.round(
-                          getBitrateForPreset(quality, fps) / 1_000_000,
+                          displayAutoBitrateBps / 1_000_000,
                         ),
                       ),
                     )
@@ -8988,7 +8980,7 @@ export function BroadcastView({
             <DesktopLiveDiagnosticsCard
               configuredQuality={quality}
               configuredFps={fps}
-              configuredBitrateBps={resolveTargetBitrateBps(
+              configuredBitrateBps={nativeBroadcastMeta && manualBitrateMbps === null ? displayAutoBitrateBps : resolveTargetBitrateBps(
                 quality,
                 fps,
                 manualBitrateMbps,
@@ -9217,7 +9209,7 @@ export function BroadcastView({
                     Solicitado:{' '}
                     {manualBitrateMbps !== null
                       ? `${manualBitrateMbps} Mbps (manual)`
-                      : `${formatBitrate(getBitrateForPreset(quality, fps))} (auto)`}
+                      : `${formatBitrate(displayAutoBitrateBps)} (auto)`}
                   </span>
                 </div>
 
@@ -9768,7 +9760,7 @@ export function BroadcastView({
   const setupBitrateSummary =
     manualBitrateMbps !== null
       ? `${manualBitrateMbps} Mbps`
-      : `Auto (${formatBitrate(getBitrateForPreset(quality, fps))})`;
+      : `Auto (${formatBitrate(displayAutoBitrateBps)})`;
 
   return (
     <div
@@ -10178,6 +10170,12 @@ export function BroadcastView({
                 </button>
               </div>
 
+              {desktopPerfSupported && manualBitrateMbps === null && (
+                <p className="mb-2 text-xs text-zinc-400">
+                  O motor nativo começa com {formatBitrate(displayAutoBitrateBps)} e ajusta a taxa conforme a conexão.
+                </p>
+              )}
+              <BitrateOptions desktop={desktopPerfSupported} manual={manualBitrateMbps}>
               <div className="rounded-xl bg-[#070506] border border-white/[0.08] p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs text-[#A1A1AA]">
@@ -10186,7 +10184,7 @@ export function BroadcastView({
                   <span className="text-xs font-semibold font-mono-tabular text-white">
                     {manualBitrateMbps !== null
                       ? `${manualBitrateMbps} Mbps`
-                      : `Automático (${formatBitrate(getBitrateForPreset(quality, fps))})`}
+                      : `Automático (${formatBitrate(displayAutoBitrateBps)})`}
                   </span>
                 </div>
 
@@ -10203,7 +10201,7 @@ export function BroadcastView({
                       Math.max(
                         MIN_MANUAL_BITRATE_MBPS,
                         Math.round(
-                          getBitrateForPreset(quality, fps) / 1_000_000,
+                          displayAutoBitrateBps / 1_000_000,
                         ),
                       ),
                     )
@@ -10221,8 +10219,9 @@ export function BroadcastView({
               </div>
 
               <p className="mt-2 text-xs text-[#71717A]">
-                Use no máximo 70% do seu upload. Teste em speedtest.net.
+                {desktopPerfSupported ? 'O ajuste manual desativa a adaptação do motor nativo.' : 'Use no máximo 70% do seu upload. Teste em speedtest.net.'}
               </p>
+              </BitrateOptions>
             </div>
 
             {/* Outgoing Audio Control + Hardware Acceleration */}
@@ -10278,7 +10277,8 @@ export function BroadcastView({
                 </div>
               </div>
 
-              {/* Hardware acceleration quick status */}
+              {/* Desktop already exposes the hardware controls in the performance panel. */}
+              {!desktopPerfSupported && (
               <div className="rounded-xl border border-white/[0.08] bg-[#070506] px-4 py-3 flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <span className="block text-[11px] text-[#71717A]">
@@ -10302,6 +10302,7 @@ export function BroadcastView({
                   </button>
                 )}
               </div>
+              )}
             </div>
           </div>
 

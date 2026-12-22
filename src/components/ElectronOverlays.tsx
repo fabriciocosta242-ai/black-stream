@@ -1,3 +1,4 @@
+import { MiniTabSelection } from '../lib/desktopVideoRecovery';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
@@ -1020,6 +1021,8 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
     return () => window.clearTimeout(t);
   }, [copiedBroadcastCode]);
 
+  const tabSelection = useRef(new MiniTabSelection());
+  const paintedFrames = useRef(0);
   const activeTabRef = useRef<MiniBlackActiveTab>(activeTab);
   activeTabRef.current = activeTab;
   const flushPendingPacketRef = useRef<(() => void) | null>(null);
@@ -1035,9 +1038,10 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
       if (next.windowMode) {
         setWindowMode(next.windowMode);
       }
-      if (next.activeTab && next.activeTab !== activeTabRef.current) {
+      const acceptTab = tabSelection.current.accept(next.activeTab, performance.now());
+      if (acceptTab && next.activeTab && next.activeTab !== activeTabRef.current) {
         setActiveTab(next.activeTab);
-      } else if (!next.activeTab && next.roomName && next.roomName !== lastRoomRef.current) {
+      } else if (acceptTab && !next.activeTab && next.roomName && next.roomName !== lastRoomRef.current) {
         setActiveTab('player');
       }
       if ((next.roomName ?? null) !== lastRoomRef.current) {
@@ -1085,7 +1089,7 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
         let current: import('../lib/overlayHotkey').MiniBlackBinaryFramePacket | null = packet;
         while (current && !disposed) {
           pendingBinaryPacketRef.current = null;
-          const canvas = canvasRef.current;
+          const canvas: HTMLCanvasElement | null = canvasRef.current;
           const seq = current.sequence;
           if (!canvas) {
             pendingBinaryPacketRef.current = current;
@@ -1106,9 +1110,16 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
             const blob = new Blob([blobPart], {
               type: current.mimeType || 'image/jpeg',
             });
-            const bitmap = await createImageBitmap(blob);
+            const room = lastRoomRef.current;
+            const bitmap = await createImageBitmap(blob).catch(() => null);
+            if (!bitmap) {
+              bridge.sendElectronMiniBlackFrameAck?.(seq);
+              current = pendingBinaryPacketRef.current;
+              continue;
+            }
             try {
-              if (!disposed && canvasRef.current) {
+              if (!disposed && room === lastRoomRef.current && canvas === canvasRef.current &&
+                  activeTabRef.current === 'player') {
                 const targetCanvas = canvasRef.current;
                 const drawW = bitmap.width || current.width;
                 const drawH = bitmap.height || current.height;
@@ -1132,6 +1143,10 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
                     ctx.imageSmoothingQuality = 'high';
                   }
                   ctx.drawImage(bitmap, 0, 0, drawW, drawH);
+                  paintedFrames.current++;
+                } else {
+                  current = pendingBinaryPacketRef.current;
+                  continue;
                 }
                 setHasBinaryFrame((prev) => (prev ? prev : true));
 
@@ -1241,18 +1256,21 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
     ) {
       return undefined;
     }
-    let lastObservedFrames = renderFpsCounterRef.current.frames;
+    let lastObservedFrames = paintedFrames.current;
     let stagnantTicks = 0;
+    let resets = 0;
     const timer = window.setInterval(() => {
-      const currentFrames = renderFpsCounterRef.current.frames;
+      const currentFrames = paintedFrames.current;
       if (currentFrames === lastObservedFrames && !binaryDecodeBusyRef.current) {
         stagnantTicks += 1;
-        if (stagnantTicks >= 2) {
+        if (stagnantTicks >= 2 && resets < 2) {
+          resets++;
           stagnantTicks = 0;
           window.blackStreamDesktop?.notifyMiniBlackReady?.();
         }
       } else {
         stagnantTicks = 0;
+        if (currentFrames !== lastObservedFrames) resets = 0;
         lastObservedFrames = currentFrames;
       }
     }, 1_500);
@@ -1384,11 +1402,13 @@ export function ElectronMiniBlackHud(props: ElectronMiniBlackHudProps) {
           : 'bg-[#EF4444] animate-pulse';
 
   const handleSelectWatchStream = (roomName: string, streamMode?: string) => {
+    tabSelection.current.select('player', performance.now());
     setActiveTab('player');
     sendCmd('watch-stream', { roomName, streamMode: streamMode || 'friends' });
   };
 
   const handleSelectTab = (nextTab: MiniBlackActiveTab) => {
+    tabSelection.current.select(nextTab, performance.now());
     setActiveTab(nextTab);
     sendCmd('set-tab', nextTab);
   };

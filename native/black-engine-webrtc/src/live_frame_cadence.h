@@ -42,7 +42,7 @@ class LiveFrameCadence {
     // consecutive slots after a jitter spike.
     if (nowMs - lastEmitMs_ < periodMs_ * 0.5) return false;
     const auto elapsedSlots = static_cast<std::uint64_t>(
-        std::max(0.0, std::floor((nowMs + leadMs_ - originMs_) / periodMs_)));
+        std::max(0.0, std::floor((nowMs - originMs_) / periodMs_)));
     nextSlot_ = std::max(nextSlot_ + 1, elapsedSlots + 1);
     lastEmitMs_ = nowMs;
     return true;

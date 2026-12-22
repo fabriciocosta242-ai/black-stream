@@ -510,7 +510,7 @@ describe('v1.0.6 Teste E — Preservação de WASAPI v1.0.5, isolamento Web v1.0
     const pkg = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'),
     ) as { version: string };
-    assert.equal(pkg.version, '1.0.7');
+    assert.equal(pkg.version, '1.0.8');
 
     // Web download link in Sidebar.tsx points to official v1.0.6 release
     const sidebarSrc = fs.readFileSync(

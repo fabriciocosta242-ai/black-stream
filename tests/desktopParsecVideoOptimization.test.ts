@@ -463,7 +463,7 @@ async function runTests() {
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'),
     );
-    assert.equal(pkg.version, '1.0.7', 'Development version must be 1.0.7');
+    assert.equal(pkg.version, '1.0.8', 'Development version must be 1.0.8');
     console.log('✓ 8. Electron powerSaveBlocker, Desktop isolation & version 1.0.7 verified');
   }
 

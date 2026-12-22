@@ -91,6 +91,10 @@
 #include <thread>
 #include <variant>
 #include <vector>
+#include "desktop_media_timing.h"
+#include "desktop_ice.h"
+#include "desktop_receiver_feedback.h"
+#include "desktop_send_spacing.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -106,7 +110,7 @@ constexpr const char* kHelperVersion =
 #ifdef BLACK_ENGINE_WEBRTC_VERSION
     BLACK_ENGINE_WEBRTC_VERSION;
 #else
-    "1.0.7";
+    "1.0.8";
 #endif
 
 constexpr const char* kLibDataChannelVersion =
@@ -1140,13 +1144,13 @@ class NativeH264EncoderPipeline {
         const int wantedMonitor = std::max(0, cfg_.monitorIndex);
         for (UINT aIdx = 0; !chosenAdapter; ++aIdx) {
           ComPtr<IDXGIAdapter1> cand;
-          if (factory->EnumAdapters1(aIdx, &cand) == DXGI_ERROR_NOT_FOUND) break;
+          if (FAILED(factory->EnumAdapters1(aIdx, &cand)) || !cand) break;
           DXGI_ADAPTER_DESC1 ad{};
           if (FAILED(cand->GetDesc1(&ad))) continue;
           if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
           for (UINT oIdx = 0;; ++oIdx) {
             ComPtr<IDXGIOutput> out;
-            if (cand->EnumOutputs(oIdx, &out) == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(cand->EnumOutputs(oIdx, &out)) || !out) break;
             if (globalMonitorIdx == wantedMonitor) {
               chosenAdapter = cand;
               dxgiMatchedOutputIndex = oIdx;
@@ -1163,7 +1167,7 @@ class NativeH264EncoderPipeline {
         SIZE_T bestVram = (cfg_.gpuPreference == "integrated") ? SIZE_MAX : 0;
         for (UINT idx = 0;; ++idx) {
           ComPtr<IDXGIAdapter1> cand;
-          if (factory->EnumAdapters1(idx, &cand) == DXGI_ERROR_NOT_FOUND) break;
+          if (FAILED(factory->EnumAdapters1(idx, &cand)) || !cand) break;
           DXGI_ADAPTER_DESC1 ad{};
           if (FAILED(cand->GetDesc1(&ad))) continue;
           if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
@@ -1291,7 +1295,7 @@ class NativeH264EncoderPipeline {
           const LUID failedLuid = adapterLuid_;
           for (UINT altIdx = 0; !recoveredOnAltAdapter; ++altIdx) {
             ComPtr<IDXGIAdapter1> altAdapter;
-            if (altFactory->EnumAdapters1(altIdx, &altAdapter) == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(altFactory->EnumAdapters1(altIdx, &altAdapter)) || !altAdapter) break;
             if (!altAdapter) continue;
             DXGI_ADAPTER_DESC1 ad{};
             if (FAILED(altAdapter->GetDesc1(&ad))) continue;
@@ -1376,7 +1380,7 @@ class NativeH264EncoderPipeline {
           if (SUCCEEDED(savedCapDev->CreateTexture2D(&stgDesc, nullptr, &stagingTex)) && stagingTex) {
             for (UINT altIdx = 0; !recoveredOnAltAdapter; ++altIdx) {
               ComPtr<IDXGIAdapter1> altAdapter;
-              if (altFactory->EnumAdapters1(altIdx, &altAdapter) == DXGI_ERROR_NOT_FOUND) break;
+              if (FAILED(altFactory->EnumAdapters1(altIdx, &altAdapter)) || !altAdapter) break;
               if (!altAdapter) continue;
               DXGI_ADAPTER_DESC1 ad{};
               if (FAILED(altAdapter->GetDesc1(&ad))) continue;
@@ -1526,7 +1530,8 @@ class NativeH264EncoderPipeline {
     // conversion/queue admission succeeds. The next real source arrival can
     // retry the slot after transient pool pressure. Never synthesize frames.
     auto proposedCadence = cadence_;
-    const bool commitOnQueue = cfg_.fps > 60 && isAsync_ && cfg_.source != "synthetic";
+    // Both capture APIs can hit pool pressure even at 60 FPS.
+    const bool commitOnQueue = isAsync_ && cfg_.source != "synthetic";
     auto& activeCadence = commitOnQueue ? proposedCadence : cadence_;
     if (cfg_.source != "synthetic" &&
         !activeCadence.ShouldEmit(captureEndMs, sourceFramePending_,
@@ -1935,9 +1940,8 @@ class NativeH264EncoderPipeline {
       return false;
     }
 
-    // BLACK_STREAM_REV03: allow genuine WGC frames above 60 FPS.
-    // Keep the existing session defaults for 30/60 FPS and older Windows.
-    if (cfg_.fps > 60) {
+    // Ask for enough real arrivals at 60 Hz too. Older Windows keeps its default.
+    if (cfg_.fps >= 60) {
       ComPtr<WGC::IGraphicsCaptureSession5> fastSession;
       const HRESULT queryHr = wgcSession_.As(&fastSession);
       wgcEventMode_ += "|REV03-query=" + FormatHr(queryHr);
@@ -1948,7 +1952,7 @@ class NativeH264EncoderPipeline {
         const HRESULT beforeHr = fastSession->get_MinUpdateInterval(&before);
         // 1 ms is the supported floor; the existing encoder cadence
         // still limits encoded output to the configured target FPS.
-        requested.Duration = 10000;
+        requested.Duration = cfg_.fps == 60 ? 80000 : 10000;
         const HRESULT setHr = fastSession->put_MinUpdateInterval(requested);
         const HRESULT afterHr = fastSession->get_MinUpdateInterval(&after);
         wgcEventMode_ += "|before=" + FormatHr(beforeHr) + ":" +
@@ -2407,7 +2411,7 @@ class NativeH264EncoderPipeline {
         // REV04 high-FPS first attempt: let the driver see CBR/HRD before
         // negotiating the media types and opening the hardware session.
         // Compatibility pass below does not make these early requests.
-        const bool earlyRateControl = cfg_.fps > 60 && pass == 0;
+        const bool earlyRateControl = cfg_.fps >= 60 && pass == 0;
         const ULONG requestedBps = static_cast<ULONG>(std::llround(cfg_.bitrateMbps * 1000000.0));
         ComPtr<ICodecAPI> earlyCodec;
         std::string candidateRateControl = "legacy-order";
@@ -3315,8 +3319,7 @@ class NativeOpusAudioBridge {
 
       clientSock_ = cli;
       clientConnected_.store(true, std::memory_order_release);
-      accumPcm.clear();
-      hasRtpTs = false;
+      accumPcm.clear();  // Keep the session RTP timeline across pipe reconnects.
 
       // Read binary PCM packets: [uint32 sampleRate][uint32 channels][uint32 frameCount][float32 interleaved...]
       while (!stop_.load(std::memory_order_acquire)) {
@@ -3353,7 +3356,7 @@ class NativeOpusAudioBridge {
         // Bound accumulated PCM to max 60 ms to guarantee low latency
         if (accumPcm.size() > frameFloats * 3) {
           accumPcm.erase(accumPcm.begin(), accumPcm.end() - static_cast<ptrdiff_t>(frameFloats * 2));
-          hasRtpTs = false;
+          // Preserve the RTP clock when trimming an oversized PCM burst.
         }
 
         while (accumPcm.size() >= frameFloats && !stop_.load(std::memory_order_acquire)) {
@@ -3368,15 +3371,8 @@ class NativeOpusAudioBridge {
 
           const double elapsedMs = std::max(0.0, NowMs() - sessionStartMs_);
           const uint32_t wallRtpTs = static_cast<uint32_t>(std::llround(elapsedMs * 48.0));
-          if (!hasRtpTs) {
-            nextRtpTs = wallRtpTs;
-            hasRtpTs = true;
-          } else {
-            const int32_t drift = static_cast<int32_t>(wallRtpTs - nextRtpTs);
-            if (std::abs(drift) > 4800) {  // > 100 ms drift -> resync smoothly to shared wallclock
-              nextRtpTs = wallRtpTs;
-            }
-          }
+          nextRtpTs = blackstream::NextAudioTimestamp(nextRtpTs, wallRtpTs, hasRtpTs);
+          hasRtpTs = true;
 
           auto audioFrame = std::make_shared<EncodedAudioFrame>();
           audioFrame->opusPayload.assign(opusBuf, opusBuf + encodedLen);
@@ -3579,6 +3575,8 @@ class RtpPacketCounterHandler final : public rtc::MediaHandler {
   std::atomic<uint64_t> rtpPacketsIn{0};
   std::atomic<uint64_t> rtpBytesIn{0};
   std::atomic<uint64_t> rtcpPacketsIn{0};
+  uint32_t videoSsrc = 0;
+  blackstream::ReceiverFeedback feedback;
 
   void outgoing(rtc::message_vector& messages, const rtc::message_callback& /*send*/) override {
     for (const auto& msg : messages) {
@@ -3597,6 +3595,8 @@ class RtpPacketCounterHandler final : public rtc::MediaHandler {
         rtpBytesIn.fetch_add(static_cast<uint64_t>(msg->size()), std::memory_order_relaxed);
       } else if (msg->type == rtc::Message::Control) {
         rtcpPacketsIn.fetch_add(1, std::memory_order_relaxed);
+        if (videoSsrc) feedback.Observe(reinterpret_cast<const uint8_t*>(msg->data()),
+                                         msg->size(), videoSsrc, NowMs());
       }
     }
   }
@@ -3842,6 +3842,7 @@ struct PeerSession : public std::enable_shared_from_this<PeerSession> {
         }
       });
       txCounter = std::make_shared<RtpPacketCounterHandler>();
+      txCounter->videoSsrc = ssrc;
 
       // Outgoing order (HEAD -> TAIL -> transport):
       //   H264RtpPacketizer -> RtcpSrReporter -> RtcpNackResponder -> PliHandler -> RtpPacketCounterHandler
@@ -3949,6 +3950,10 @@ struct PeerSession : public std::enable_shared_from_this<PeerSession> {
 
   void StartSenderThread() {
     senderThread = std::thread([this] {
+      HighResWaitableTimer videoTimer;
+      double previousSendMs = -1;
+      uint32_t previousTimestamp = 0;
+      bool backlog = false;
       while (!stopWorker.load(std::memory_order_acquire)) {
         std::shared_ptr<const EncodedVideoFrame> frame;
         {
@@ -3960,6 +3965,7 @@ struct PeerSession : public std::enable_shared_from_this<PeerSession> {
           if (queue.empty()) continue;
           frame = std::move(queue.front());
           queue.pop_front();
+          backlog = queue.size() > 1;
           queuedBytes -= frame->annexB.size();
         }
         auto localTrack = track;
@@ -3977,11 +3983,25 @@ struct PeerSession : public std::enable_shared_from_this<PeerSession> {
           needsIdrSync.store(false, std::memory_order_release);
         }
 
-        std::vector<uint8_t> payload =
-            frame->isKeyFrame && buildKeyFramePayload ? buildKeyFramePayload(*frame) : frame->annexB;
+        // The shared frame stays alive through send. Only IDRs need a private payload.
+        std::vector<uint8_t> keyPayload;
+        const bool rebuild = frame->isKeyFrame && buildKeyFramePayload;
+        if (rebuild) keyPayload = buildKeyFramePayload(*frame);
+        const auto& payload = rebuild ? keyPayload : frame->annexB;
         if (payload.empty()) continue;
 
         try {
+          if (previousSendMs >= 0) {
+            const double wait = blackstream::VideoSpacingMs(previousTimestamp, frame->rtpTimestamp90k,
+                NowMs() - previousSendMs, frame->isKeyFrame, backlog);
+            if (wait > 0) {
+              videoTimer.WaitMs(wait);
+              if (stopWorker.load(std::memory_order_acquire)) break;
+              if (!trackOpen.load() || needsIdrSync.load() || !localTrack->isOpen()) continue;
+            }
+          }
+          previousSendMs = NowMs();
+          previousTimestamp = frame->rtpTimestamp90k;
           localCfg->timestamp = frame->rtpTimestamp90k;
           const uint64_t pktsBefore = localCounter ? localCounter->rtpPacketsOut.load(std::memory_order_acquire) : 0;
           const bool sentOk = localTrack->send(
@@ -4584,7 +4604,7 @@ class NativeWebRtcServer {
     RtcDiagnosticLogger::Instance().Configure(/*emitJsonEvents=*/true, verboseRtc_);
     std::ostringstream readyOs;
     readyOs << "{\"event\":\"ready\",\"version\":\"" << kHelperVersion
-            << "\",\"nativeRevision\":\"REV04\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
+            << "\",\"nativeRevision\":\"REV08-RC3\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
             << "\",\"tlsBackend\":\"" << kTlsBackendName
             << "\",\"tlsLibraryVersion\":\"" << JsonEscape(GetTlsLibraryVersion())
             << "\",\"opusCompiled\":" << (kHasOpusAudio ? "true" : "false")
@@ -4664,6 +4684,17 @@ class NativeWebRtcServer {
     }
     if (ExtractJsonDouble(line, "audioBitrateKbps", num)) cfg.audioBitrateKbps = static_cast<int>(num);
     iceServers_ = ExtractJsonStringArray(line, "iceServers");
+    if (!iceServers_.empty()) {
+      rtc::Configuration check;
+      for (const auto& url : iceServers_) {
+        try { if (blackstream::AddDesktopIce(check.iceServers, url)) break; }
+        catch (...) { /* do not log credentials */ }
+      }
+      if (check.iceServers.empty()) {
+        EmitJsonLine(R"({"event":"error","code":"ICE_CONFIG_INVALID","message":"No valid ICE servers"})");
+        return;
+      }
+    }
 
     std::string err;
     auto onEncoded = [this](const std::shared_ptr<const EncodedVideoFrame>& frame) {
@@ -4739,6 +4770,42 @@ class NativeWebRtcServer {
       if (SUCCEEDED(roHr)) RoUninitialize();
     });
 
+    // BEGIN_STREAMING can succeed on a driver that never outputs video.
+    // Require real H.264 output before reporting success to the host.
+    const double deadline = NowMs() + 2500.0;
+    while (running_.load() && encodedFrames_.load() == 0 && NowMs() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!running_.load() || encodedFrames_.load() == 0) {
+      const bool captured = pipeline_.WgcFramesCaptured() || pipeline_.DxgiFramesCaptured();
+      // Retry only a different physical device, in a fresh helper process.
+      std::string retryGpu;
+      if (captured && cfg.source == "wgc-window" && cfg.gpuPreference == "auto") {
+        ComPtr<IDXGIFactory1> factory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+          const auto current = pipeline_.AdapterLuid();
+          SIZE_T low = SIZE_MAX, high = 0, active = 0;
+          bool found = false;
+          for (UINT index = 0;; ++index) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (FAILED(factory->EnumAdapters1(index, &adapter))) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+            low = std::min(low, desc.DedicatedVideoMemory);
+            high = std::max(high, desc.DedicatedVideoMemory);
+            if (desc.AdapterLuid.HighPart == current.HighPart && desc.AdapterLuid.LowPart == current.LowPart) {
+              found = true;
+              active = desc.DedicatedVideoMemory;
+            }
+          }
+          if (found && low < high) retryGpu = active < high ? "dedicated" : "integrated";
+        }
+      }
+      StopSession();
+      EmitJsonLine(captured
+        ? std::string(R"({"event":"error","code":"NO_VIDEO_OUTPUT","message":"No encoded video after capture","retryGpu":")") + retryGpu + R"("})"
+        : R"({"event":"error","code":"NO_CAPTURE","message":"No first capture frame"})");
+      return;
+    }
     std::ostringstream os;
     os << "{\"event\":\"started\",\"ok\":true,\"source\":\"" << JsonEscape(cfg.source)
        << "\",\"tlsBackend\":\"" << kTlsBackendName
@@ -4754,7 +4821,7 @@ class NativeWebRtcServer {
        << ",\"attemptedEncoders\":\"" << JsonEscape(pipeline_.AttemptedEncoders())
        << "\",\"wgcEventMode\":\"" << JsonEscape(pipeline_.WgcEventMode())
        << "\",\"rateControlInit\":\"" << JsonEscape(pipeline_.RateControlInit())
-       << "\",\"nativeRevision\":\"REV04\""
+       << "\",\"nativeRevision\":\"REV08-RC3\""
        << ",\"captureWidth\":" << pipeline_.CaptureWidth()
        << ",\"captureHeight\":" << pipeline_.CaptureHeight()
        << ",\"width\":" << cfg.width
@@ -4795,7 +4862,7 @@ class NativeWebRtcServer {
     for (const auto& s : peerIceServers) {
       if (s.empty()) continue;
       try {
-        cfg.iceServers.emplace_back(s);
+        blackstream::AddDesktopIce(cfg.iceServers, s);
       } catch (...) {
         // Never expose TURN URLs or credentials in diagnostic output.
         peer->RecordSignalingError("ICE_SERVER_INVALID", "Invalid ICE server entry");
@@ -5015,7 +5082,7 @@ class NativeWebRtcServer {
        << ",\"targetFps\":" << pipeline_.TargetFps()
        << ",\"targetBitrateMbps\":" << pipeline_.CurrentTargetBitrateMbps()
        << ",\"bitrateUpdateFailures\":" << pipeline_.BitrateUpdateFailures()
-       << ",\"nativeRevision\":\"REV04\""
+       << ",\"nativeRevision\":\"REV08-RC3\""
        << ",\"rateControlInit\":\"" << JsonEscape(pipeline_.RateControlInit()) << "\""
        << ",\"encoderInputFailures\":" << pipeline_.EncoderInputFailures()
        << ",\"encodedBytesTotal\":" << pipeline_.EncodedBytesTotal()
@@ -5055,6 +5122,7 @@ class NativeWebRtcServer {
         route = ClassifyIceRoute(static_cast<std::string>(lc), static_cast<std::string>(rc));
       }
       const size_t buffered = p->track ? p->track->bufferedAmount() : 0;
+      const auto rr = p->txCounter ? p->txCounter->feedback.Read() : blackstream::ReceiverFeedback::Snapshot{};
       const uint64_t rtpPacketsSent = p->txCounter ? p->txCounter->rtpPacketsOut.load() : 0;
       const uint64_t rtpBytesSent = p->txCounter ? p->txCounter->rtpBytesOut.load() : 0;
       const uint64_t audioRtpPacketsSent = p->audioTxCounter ? p->audioTxCounter->rtpPacketsOut.load() : 0;
@@ -5079,6 +5147,9 @@ class NativeWebRtcServer {
          << "\",\"gatheringState\":\"" << GatheringStateToString(static_cast<rtc::PeerConnection::GatheringState>(p->gatheringState.load()))
          << "\",\"iceRouteType\":\"" << route
          << "\",\"remoteDescriptionApplied\":" << (remoteApplied ? "true" : "false")
+         << ",\"videoReports\":" << rr.reports
+         << ",\"videoLossUnits\":" << rr.lossUnits
+         << ",\"videoReportAgeMs\":" << (rr.reports ? std::max(0.0, NowMs() - rr.lastMs) : -1.0)
          << ",\"localCandidatesEmitted\":" << p->localCandidatesEmitted.load()
          << ",\"remoteCandidatesReceived\":" << p->remoteCandidatesReceived.load()
          << ",\"remoteCandidatesQueued\":" << p->remoteCandidatesQueued.load()
@@ -5197,7 +5268,7 @@ int main(int argc, char** argv) {
     } else if (arg == "--version") {
       std::ostringstream os;
       os << "{\"ok\":true,\"version\":\"" << kHelperVersion
-         << "\",\"nativeRevision\":\"REV04\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
+         << "\",\"nativeRevision\":\"REV08-RC3\",\"backend\":\"libdatachannel-cpp-helper\",\"libdatachannelVersion\":\"" << kLibDataChannelVersion
          << "\",\"tlsBackend\":\"" << kTlsBackendName
          << "\",\"tlsLibraryVersion\":\"" << JsonEscape(GetTlsLibraryVersion())
          << "\",\"opusCompiled\":" << (kHasOpusAudio ? "true" : "false")

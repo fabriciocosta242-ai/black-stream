@@ -533,7 +533,7 @@ test('ETAPA G: Capability-gated 60 / 90 / 120 FPS readiness strictly enforces fr
 
 test('Scope & Release Guard: version stays 1.0.7 and public Site download URL remains v1.0.6', () => {
   const pkg = JSON.parse(readProjectFile('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.0.7');
+  assert.equal(pkg.version, '1.0.8');
   const sidebarSrc = readProjectFile('src/components/Sidebar.tsx');
   assert.ok(
     sidebarSrc.includes(

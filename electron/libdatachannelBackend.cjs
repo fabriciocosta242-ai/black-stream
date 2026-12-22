@@ -463,6 +463,7 @@ class LibDataChannelHelperBackend extends EventEmitter {
 
     if (evt.event === 'stats') {
       this.lastHelperStats = evt;
+      this._checkNativeDelivery(evt);
       while (this.pendingStatsResolvers.length > 0) {
         const resolve = this.pendingStatsResolvers.shift();
         if (resolve) resolve(evt);
@@ -564,6 +565,9 @@ class LibDataChannelHelperBackend extends EventEmitter {
       );
     }
 
+    const formattedIce = formatIceServersForHelper(config.iceServers || []);
+    if (config.iceServers?.length && !formattedIce.length)
+      throw new Error('Nenhum servidor ICE válido para a transmissão nativa.');
     const enableAudio = Boolean(config.enableAudio);
     const audioPipeToken = enableAudio ? crypto.randomBytes(16).toString('hex') : '';
     if (config.gpuPreference === 'cpu') {
@@ -584,6 +588,8 @@ class LibDataChannelHelperBackend extends EventEmitter {
     };
     this.knownPeers.clear();
     this.peerSignaling.clear();
+    this.encoderProgress = null;
+    this.lastViewerRefreshAt = 0;
     this.signalingTrace = [];
     this.helperErrors = [];
     this.rtcLogs = [];
@@ -658,7 +664,7 @@ class LibDataChannelHelperBackend extends EventEmitter {
       const sendStartCmd = () => {
         if (sentStart) return;
         sentStart = true;
-        const formattedIce = formatIceServersForHelper(config.iceServers || []);
+
         const sent = this._sendCommand({
           cmd: 'start',
           source,
@@ -689,11 +695,18 @@ class LibDataChannelHelperBackend extends EventEmitter {
           const parsed = parseJsonLine(line);
           if (parsed) {
             if (parsed.event === 'ready') {
+              if (parsed.version !== BLACK_ENGINE_WEBRTC_META.version) {
+                finishErr(new Error('Motor de vídeo desatualizado. Recompile o módulo nativo.'));
+                return;
+              }
               sendStartCmd();
             } else if (parsed.event === 'started' && parsed.ok) {
               finishOk(parsed);
             } else if (!settled && parsed.event === 'error') {
-              finishErr(new Error(redactSensitiveText(parsed.message || parsed.code || 'PIPELINE_INIT_FAILED')));
+              const failure = new Error(redactSensitiveText(parsed.message || parsed.code || 'PIPELINE_INIT_FAILED'));
+              if (parsed.code === 'NO_VIDEO_OUTPUT' && ['dedicated', 'integrated'].includes(parsed.retryGpu))
+                failure.retryGpu = parsed.retryGpu;
+              finishErr(failure);
             } else {
               this._handleHelperEvent(parsed);
             }
@@ -784,6 +797,72 @@ class LibDataChannelHelperBackend extends EventEmitter {
     return flushed;
   }
 
+  // Use the existing diagnostics poll. No timers survive peer/session teardown.
+  _checkNativeDelivery(stats, now = Date.now()) {
+    if (!this.isRunning() || !Array.isArray(stats.peers)) return;
+    let requested = false;
+    // One encoder is shared by all viewers. Only nudge it when fresh input
+    // continues after a successful start. Never tear down WASAPI or ICE.
+    const fresh = stats.freshFramesSubmitted;
+    const encoded = stats.encodedFrames;
+    const progress = this.encoderProgress;
+    if (!Number.isSafeInteger(fresh) || !Number.isSafeInteger(encoded) || encoded <= 0 ||
+        !stats.peers.some(p => p?.remoteDescriptionApplied && p.state === 'connected' &&
+          this.knownPeers.has(p.peerId) && this.peerSignaling.has(p.peerId))) {
+      this.encoderProgress = null;
+    } else if (!progress || encoded !== progress.encoded || fresh < progress.fresh) {
+      this.encoderProgress = {fresh, encoded, since:now, attempts:0};
+    } else {
+      if (fresh === progress.fresh) progress.since = now;
+      else if (now - progress.since >= 3000 && progress.attempts < 2) {
+        progress.attempts++;
+        progress.since = now;
+        requested = this.requestKeyFrame();
+        this._recordTrace({dir:'recovery', kind:'encoder-keyframe', requested});
+      }
+      progress.fresh = fresh;
+    }
+    for (const p of stats.peers) {
+      const id = p?.peerId;
+      const st = this.peerSignaling.get(id);
+      if (!st || !this.knownPeers.has(id) || !p.remoteDescriptionApplied) continue;
+      const state = String(p.state).toLowerCase();
+      const ice = String(p.iceState).toLowerCase();
+      if (state === 'connected' || ice === 'connected' || ice === 'completed' ||
+          st.peerState === 'connected' || ['connected','completed'].includes(st.iceState) ||
+          p.framesSent > 0) st.established = true;
+      if (!st.established && !st.recoveryUsed && st.answerAt != null &&
+          now - st.answerAt >= 10000 && ['new','connecting','failed'].includes(state) &&
+          ['new','checking','failed','disconnected'].includes(ice)) {
+        st.recoveryUsed = true;
+        this._recordTrace({dir:'recovery', kind:'ice-reoffer', peerId:id});
+        void this.handleSignal({kind:'peer-hello', fromPeerId:id, forceRestart:true})
+          .catch(() => this._recordTrace({dir:'recovery', kind:'reoffer-failed', peerId:id}));
+        continue;
+      }
+      if (state !== 'connected' || !Number.isFinite(p.framesSent) ||
+          !Number.isFinite(stats.encodedFrames)) {
+        st.delivery = null;
+        continue;
+      }
+      const last = st.delivery;
+      if (!last || last.sent !== p.framesSent || stats.encodedFrames <= last.encoded) {
+        st.delivery = {sent:p.framesSent, encoded:stats.encodedFrames, since:now,
+          attempts:last?.sent === p.framesSent ? last.attempts : 0};
+        continue;
+      }
+      last.encoded = stats.encodedFrames;
+      if (now - last.since >= 2500 && last.attempts < 2) {
+        if (!requested) requested = this.requestKeyFrame();
+        if (requested) {
+          last.attempts++;
+          last.since = now;
+          this._recordTrace({dir:'recovery', kind:'video-keyframe', peerId:id});
+        }
+      }
+    }
+  }
+
   async handleSignal(envelope) {
     if (!this.isRunning() || !envelope || typeof envelope !== 'object') throw new Error('Sessão nativa indisponível.');
     const peerId = envelope.fromPeerId;
@@ -791,6 +870,17 @@ class LibDataChannelHelperBackend extends EventEmitter {
 
     if (envelope.kind === 'peer-bye') {
       await this.removePeer(peerId);
+      return null;
+    }
+
+    if (envelope.kind === 'peer-hello' && envelope.reason === 'video-refresh') {
+      const state = this.peerSignaling.get(peerId);
+      if (this.knownPeers.has(peerId) && state &&
+          (state.peerState === 'connected' || ['connected', 'completed'].includes(state.iceState))) {
+        const now = Date.now();
+        if (now - (this.lastViewerRefreshAt ?? 0) >= 2500 && this.requestKeyFrame())
+          this.lastViewerRefreshAt = now;
+      }
       return null;
     }
 
@@ -834,6 +924,7 @@ class LibDataChannelHelperBackend extends EventEmitter {
         this.knownPeers.add(peerId);
         const nextState = this._getOrCreatePeerState(peerId);
         nextState.createdAt = Date.now();
+        nextState.recoveryUsed = Boolean(existingState?.recoveryUsed);
         this._recordTrace({
           dir: 'viewer->helper',
           kind: 'peer-hello',
@@ -885,6 +976,7 @@ class LibDataChannelHelperBackend extends EventEmitter {
         sdp: envelope.sdp.sdp,
       });
       if (sent) {
+        st.answerAt ??= Date.now();
         st.remoteSdpApplied = true;
         this._flushPendingRemoteCandidates(peerId);
       } else {
@@ -973,6 +1065,8 @@ class LibDataChannelHelperBackend extends EventEmitter {
     this.runtimeInfo = null;
     this.knownPeers.clear();
     this.peerSignaling.clear();
+    this.encoderProgress = null;
+    this.lastViewerRefreshAt = 0;
     this._flushPendingStatsResolvers(this.lastHelperStats);
     if (!child) return;
 
